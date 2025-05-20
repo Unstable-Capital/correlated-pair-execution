@@ -1,0 +1,10 @@
+.env
+
+# Ignore all JSON files…
+*.json
+
+# …but explicitly keep these two
+!package.json
+!package-lock.json
+
+node_modules/
