@@ -2,27 +2,13 @@
 
 // Configuration (CJS)
 const { wsUrl, poolAddress, poolAbi } = require("../config/websocketConfig");
-
-// Lazy‐load ethers exports (ESM)
-let WebSocketProvider, Contract;
-let ethersLoaded = false;
-async function loadEthers() {
-  if (!ethersLoaded) {
-    const mod = await import("ethers");
-    WebSocketProvider = mod.WebSocketProvider;
-    Contract         = mod.Contract;
-    ethersLoaded     = true;
-  }
-}
+const { WebSocketProvider, Contract } = require("ethers");
 
 /**
  * Subscribes to Uniswap Swap events via WebSocket.
  * @param {Function} onSwap - callback invoked with a parsed swap object
  */
 async function subscribeSwaps(onSwap) {
-  // Ensure ethers exports are loaded
-  await loadEthers();
-
   // Create a WebSocket provider
   const provider = new WebSocketProvider(wsUrl);
 

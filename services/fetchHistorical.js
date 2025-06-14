@@ -5,25 +5,13 @@ const {
   fetchParams,
   fields
 } = require("../config/historicalConfig");
-
-// Lazy-loaded graphql-request client
-let request, gql;
-let graphqlLoaded = false;
-async function loadGraphQL() {
-  if (!graphqlLoaded) {
-    const mod = await import('graphql-request');
-    request = mod.request;
-    gql = mod.gql;
-    graphqlLoaded = true;
-  }
-}
+const { request, gql } = require("graphql-request");
 
 /**
  * Fetches a single page of swaps from The Graph,
  * filtering for swaps with timestamp >= timestampGte.
  */
 async function fetchSwaps(skip, first, timestampGte) {
-  await loadGraphQL();
   const query = gql`
     query swaps(
       $first: Int!,

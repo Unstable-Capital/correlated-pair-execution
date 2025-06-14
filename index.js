@@ -23,13 +23,18 @@ function computeSignal(data, latestSwap) {
 }
 
 async function main() {
-  // Historical swap data
+  // Historical swap data from TheGraph.
+  // Disk: stored in DATA_FILE
+  // Memory: same data returned as historicalSwaps
   let historicalSwaps = await fetchHistorical(DATA_FILE);
   console.log(`Loaded ${historicalSwaps.length} historical swaps.`);
 
   // Historical Lido data
+  // Disk: stored in DATA_FILE
+  // Memory: same data returned as historicalSwaps
   let rawLido = await fetchHistoricalLido(LIDO_FILE);
   console.log(`Loaded ${rawLido.length} historical Lido records.`);
+  
   // Normalize and compute price
   const historicalLido = rawLido.map(rec => ({
     timestamp: rec.blockTime,

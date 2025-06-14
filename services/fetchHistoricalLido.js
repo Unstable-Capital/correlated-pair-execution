@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { lidoSubgraphUrl, fetchParams } = require('../config/historicalConfig');
+const { request, gql } = require('graphql-request');
 
 // GraphQL query for Lido transfers with time filter
 const QUERY = (gql) => gql`
@@ -40,26 +41,13 @@ const QUERY = (gql) => gql`
   }
 `;
 
-// lazy load graphql-request
-let requestFn, gqlFn;
-let graphqlLoaded = false;
-async function loadGraphQL() {
-  if (!graphqlLoaded) {
-    const mod = await import('graphql-request');
-    requestFn = mod.request;
-    gqlFn = mod.gql;
-    graphqlLoaded = true;
-  }
-}
-
 /**
  * Fetch a page of Lido transfer events
  */
 async function fetchTransfers(skip, first, timestampGte) {
-  await loadGraphQL();
-  const query = QUERY(gqlFn);
+  const query = QUERY(gql);
   const vars = { first, skip, timestampGte };
-  const res = await requestFn(lidoSubgraphUrl, query, vars);
+  const res = await request(lidoSubgraphUrl, query, vars);
   return res.lidoTransfers || [];
 }
 
