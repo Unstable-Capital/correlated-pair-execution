@@ -1,9 +1,7 @@
-// services/fetchHistoricalLido.js
-const fs = require('fs');
-const path = require('path');
-const os = require('os');
-const { lidoSubgraphUrl, fetchParams } = require('../config/historicalConfig');
-const { request, gql } = require('graphql-request');
+import fs from 'fs';
+import os from 'os';
+import { lidoSubgraphUrl, fetchParams } from '../config/historicalConfig.js';
+import { request, gql }  from 'graphql-request';
 
 // GraphQL query for Lido transfers with time filter
 const QUERY = (gql) => gql`
@@ -56,7 +54,7 @@ async function fetchTransfers(skip, first, timestampGte) {
  * Stops once a batch is empty or all returned items have blockTime < threshold
  * @param {string} outFile path to output ndjson file
  */
-async function fetchHistoricalLido(outFile) {
+export async function fetchHistoricalLido(outFile) {
   const { first, threads, timeWindowDays } = fetchParams;
   const now = Math.floor(Date.now() / 1000);
   const timestampGte = now - timeWindowDays * 24 * 3600;
@@ -94,5 +92,3 @@ async function fetchHistoricalLido(outFile) {
 
   return all;
 }
-
-module.exports = { fetchHistoricalLido };

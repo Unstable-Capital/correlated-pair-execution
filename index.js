@@ -1,12 +1,12 @@
-require("dotenv").config();
-const path = require("path");
-const fs   = require("fs");
-const os   = require("os");
-const { fetchHistorical } = require("./services/fetchHistorical");
-const { fetchHistoricalLido } = require("./services/fetchHistoricalLido");
-const { subscribeSwaps  } = require("./services/subscribeSwap");
-const { Executor       } = require("./services/executor");
-const { fetchParams    } = require("./config/historicalConfig");
+import "dotenv/config";
+import path from "path";
+import fs from "fs";
+import os from "os";
+import { fetchHistorical } from "./services/fetchHistorical.js";
+import { fetchHistoricalLido } from "./services/fetchHistoricalLido.js";
+import { subscribeSwaps  } from "./services/subscribeSwap.js";
+import { Executor       } from "./services/executor.js";
+import { fetchParams    } from "./config/historicalConfig.js";
 
 // where we persist our history
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, "history.ndjson");
@@ -30,14 +30,14 @@ async function main() {
   console.log(`Loaded ${historicalSwaps.length} historical swaps.`);
 
   // Historical Lido data
-  // Disk: stored in DATA_FILE
-  // Memory: same data returned as historicalSwaps
+  // Disk: stored in LIDO_FILE
+  // Memory: same data returned as rawLido
   let rawLido = await fetchHistoricalLido(LIDO_FILE);
   console.log(`Loaded ${rawLido.length} historical Lido records.`);
-  
+
   // Normalize and compute price
   const historicalLido = rawLido.map(rec => ({
-    timestamp: rec.blockTime,
+    timestamp: Number(rec.blockTime),
     totalPooledEther: Number(rec.totalPooledEther),
     totalShares:       Number(rec.totalShares),
     lidoPrice:         rec.totalShares ? Number(rec.totalPooledEther) / Number(rec.totalShares) : 0

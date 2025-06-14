@@ -1,14 +1,12 @@
-// services/subscribeSwap.js
-
 // Configuration (CJS)
-const { wsUrl, poolAddress, poolAbi } = require("../config/websocketConfig");
-const { WebSocketProvider, Contract } = require("ethers");
+import { wsUrl, poolAddress, poolAbi } from "../config/websocketConfig.js";
+import { WebSocketProvider, Contract } from "ethers";
 
 /**
  * Subscribes to Uniswap Swap events via WebSocket.
  * @param {Function} onSwap - callback invoked with a parsed swap object
  */
-async function subscribeSwaps(onSwap) {
+export async function subscribeSwaps(onSwap) {
   // Create a WebSocket provider
   const provider = new WebSocketProvider(wsUrl);
 
@@ -64,5 +62,3 @@ async function subscribeSwaps(onSwap) {
     }
   );
 }
-
-module.exports = { subscribeSwaps };

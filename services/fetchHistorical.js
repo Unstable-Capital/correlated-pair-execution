@@ -1,11 +1,6 @@
-const fs = require("fs");
-const {
-  subgraphUrl,
-  poolAddress,
-  fetchParams,
-  fields
-} = require("../config/historicalConfig");
-const { request, gql } = require("graphql-request");
+import fs from 'fs';
+import { subgraphUrl, poolAddress, fetchParams, fields } from '../config/historicalConfig.js';
+import { request, gql } from "graphql-request";
 
 /**
  * Fetches a single page of swaps from The Graph,
@@ -42,7 +37,7 @@ async function fetchSwaps(skip, first, timestampGte) {
  *
  * @param {string} filePath Output file path (NDJSON—one JSON object per line)
  */
-async function fetchHistorical(filePath) {
+export async function fetchHistorical(filePath) {
   const { first, timeWindowDays, threads } = fetchParams;
   const now = Math.floor(Date.now() / 1000);
   const timestampGte = now - timeWindowDays * 24 * 3600;
@@ -88,4 +83,3 @@ async function fetchHistorical(filePath) {
   return allSwaps;
 }
 
-module.exports = { fetchHistorical };

@@ -1,26 +1,26 @@
-const fs = require("fs");
-const path = require("path");
-const os = require("os");
-const EventEmitter = require("events");
-const { JsonRpcProvider, Contract } = require("ethers");
+import fs from 'fs';
+import path from 'path';
+import os from 'os';
+import EventEmitter from 'events';
+import { JsonRpcProvider, Contract } from "ethers";
+import { rpcUrl, lidoAddress, lidoImplAbi } from '../config/rpcConfig.js';
 
 const CLEAN_FILE = process.env.CLEAN_FILE || path.join(process.cwd(), "cleanHistory.ndjson");
-const { rpcUrl, lidoAddress, lidoImplAbi } = require("../config/rpcConfig");
 
-class Executor extends EventEmitter {
+export class Executor extends EventEmitter {
   /**
    * @param {Array<Object>} swaps             shared swap history array
-   * @param {Array<Object>} historicalLido    shared Lido price history
+   * @param {Array<Object>} lido    shared Lido price history
    * @param {Function}      signalFn          (data, swap) => void
    */
-  constructor(swaps, historicalLido, signalFn) {
+  constructor(swaps, lido, signalFn) {
     super();
     console.log(
-      `[Executor] Initializing with ${swaps.length} swaps and ${historicalLido.length} Lido records`
+      `[Executor] Initializing with ${swaps.length} swaps and ${lido.length} Lido records`
     );
 
     swaps.forEach(s => (s.timestamp = Number(s.timestamp)));
-    this.data = { swaps, lido: historicalLido };
+    this.data = { swaps, lido };
     this.signalFn = signalFn;
 
     this.lido = null;
@@ -88,14 +88,14 @@ class Executor extends EventEmitter {
   /**
    * Build per-minute clean data merging swaps and historical Lido
    */
-  buildCleanData(swaps, historicalLido) {
+  buildCleanData(swaps, lido) {
     const swapBuckets = {};
     swaps.forEach(s => {
       const m = Math.floor(s.timestamp / 60) * 60;
       (swapBuckets[m] = swapBuckets[m] || []).push(s);
     });
     const lidoBuckets = {};
-    historicalLido.forEach(r => {
+    lido.forEach(r => {
       const m = Math.floor(r.timestamp / 60) * 60;
       (lidoBuckets[m] = lidoBuckets[m] || []).push(r);
     });
@@ -196,5 +196,3 @@ class Executor extends EventEmitter {
     this.signalFn(this.data);
   }
 }
-
-module.exports = { Executor };
