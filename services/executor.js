@@ -2,183 +2,156 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const EventEmitter = require("events");
+const { JsonRpcProvider, Contract } = require("ethers");
 
 const CLEAN_FILE = process.env.CLEAN_FILE || path.join(process.cwd(), "cleanHistory.ndjson");
+const { rpcUrl, lidoAddress, lidoImplAbi } = require("../config/rpcConfig");
 
 class Executor extends EventEmitter {
   /**
-   * @param {Array<Object>} initialData  shared historicalData array
-   * @param {Function}      signalFn     (data, newSwap?) => { … }
+   * @param {Array<Object>} swaps             shared swap history array
+   * @param {Array<Object>} historicalLido    shared Lido price history
+   * @param {Function}      signalFn          (data, swap) => void
    */
-  constructor(initialData, signalFn) {
+  constructor(swaps, historicalLido, signalFn) {
     super();
-    console.log("[Executor] Initializing with", initialData.length, "raw records");
+    console.log(
+      `[Executor] Initializing with ${swaps.length} swaps and ${historicalLido.length} Lido records`
+    );
 
-    // normalize timestamps in-place so subscribeSwaps pushes to same array
-    initialData.forEach(s => { s.timestamp = Number(s.timestamp); });
-    this.data = initialData;
+    // normalize swap timestamps
+    swaps.forEach(s => s.timestamp = Number(s.timestamp));
+    this.data = { swaps, lido: historicalLido };
     this.signalFn = signalFn;
+
+    // prepare Lido contract & initial price
+    this.lido = null;
+    this.lidoPrice = 0;
+    this.ready = this.initLido();
 
     // build initial clean data
     console.log("[Executor] Building initial clean data…");
-    this.cleanData = this.buildCleanData(this.data);
-    console.log("[Executor] Initial cleanData length =", this.cleanData.length);
+    this.cleanData = this.buildCleanData(this.data.swaps);
 
     // reset clean log
     console.log(`[Executor] Resetting clean log at ${CLEAN_FILE}`);
     fs.writeFileSync(CLEAN_FILE, "", "utf8");
-    this.cleanData.forEach(entry => fs.appendFileSync(CLEAN_FILE, JSON.stringify(entry) + os.EOL, "utf8"));
+    this.cleanData.forEach(entry =>
+      fs.appendFileSync(CLEAN_FILE, JSON.stringify(entry) + os.EOL, "utf8")
+    );
     console.log("[Executor] Initial clean data written to disk");
 
-    // new swap handler
-    this.on("newSwap", swap => {
-      console.log(`[Executor] newSwap event @${swap.timestamp}`);
-      // swap already pushed into this.data by subscribeSwaps
+    // on new swap: refresh Lido and update clean entries
+    this.on("newSwap", async swap => {
+      console.log(`[Executor] newSwap @ ${swap.timestamp}`);
+      this.data.swaps.push(swap);
+      await this.ready;
+      await this.updateLidoData(swap.timestamp);
+      console.log(`[Executor] Updated Lido data @ ${swap.timestamp}`);
       this.updateCleanForSwap(swap);
       console.log("[Executor] After updateCleanForSwap, cleanData length =", this.cleanData.length);
       this.signalFn(this.data, swap);
     });
 
-    // align minute tick
+    // schedule minute tick aligned
     const now = Date.now();
-    const delay = 60_000 - (now % 60_000);
-    console.log(`[Executor] Scheduling first minuteTick in ${delay}ms`);
+    const delay = 60000 - (now % 60000);
+    console.log(`[Executor] Scheduling minuteTick in ${delay}ms`);
     setTimeout(() => {
       this.handleMinuteTick();
-      setInterval(() => this.handleMinuteTick(), 60_000);
+      setInterval(() => this.handleMinuteTick(), 60000);
     }, delay);
   }
 
-  buildCleanData(data) {
-    console.log("[Executor] buildCleanData() with", data.length, "records");
-    if (!data.length) return [];
+  /** Initialize Lido contract */
+  async initLido() {
+    const provider = new JsonRpcProvider(rpcUrl);
+    this.lido = new Contract(lidoAddress, lidoImplAbi, provider);
+    const now = Math.floor(Date.now() / 1000);
+    await this.updateLidoData(now);
+  }
 
-    const byMin = {};
-    data.forEach(s => {
+  /** Fetch and record Lido data */
+  async updateLidoData(timestamp) {
+    const [pooled, shares] = await Promise.all([
+      this.lido.getTotalPooledEther(),
+      this.lido.getTotalShares()
+    ]);
+    const totalPooledEther = Number(pooled.toString());
+    const totalShares = Number(shares.toString());
+    this.lidoPrice = totalShares ? totalPooledEther / totalShares : 0;
+    this.data.lido.push({ timestamp, totalPooledEther, totalShares, lidoPrice: this.lidoPrice });
+  }
+
+  /** Build per-minute clean data with swap and Lido price */
+  buildCleanData(swaps) {
+    const buckets = {};
+    swaps.forEach(s => {
       const m = Math.floor(s.timestamp / 60) * 60;
-      (byMin[m] = byMin[m] || []).push(s);
+      (buckets[m] = buckets[m] || []).push(s);
     });
-
-    const minutes = Object.keys(byMin).map(Number).sort((a, b) => a - b);
-    console.log("[Executor] Minutes buckets:", minutes.length);
+    const minutes = Object.keys(buckets).map(Number).sort((a,b) => a - b);
 
     const clean = [];
-    let last = null;
-
-    minutes.forEach((m, i) => {
-      const rec = this.aggregateMinute(m, byMin[m]);
+    let lastRec = null;
+    minutes.forEach(m => {
+      const rec = this.aggregateMinute(m, buckets[m]);
       clean.push(rec);
-      last = rec;
-      const next = minutes[i + 1];
-      if (next && next - m > 60) {
-        console.log(`[Executor] Gap: ${m} → ${next}, filling...`);
-        for (let gap = m + 60; gap < next; gap += 60) {
-          clean.push({ timestamp: gap, amount0: 0, amount1: 0, amountUSD: 0, price: last.price });
-        }
-      }
+      lastRec = rec;
     });
-
-    if (last) {
-      const nowSec = Math.floor(Date.now() / 1000);
-      const currentMin = Math.floor(nowSec / 60) * 60;
-      if (currentMin > last.timestamp) {
-        console.log(`[Executor] Extending from ${last.timestamp} to ${currentMin}`);
-        for (let gap = last.timestamp + 60; gap <= currentMin; gap += 60) {
-          clean.push({ timestamp: gap, amount0: 0, amount1: 0, amountUSD: 0, price: last.price });
-        }
-      }
+    // extend to now, carrying last Lido price
+    const nowMin = Math.floor(Date.now()/1000/60)*60;
+    let prev = lastRec;
+    let lastMin = minutes[minutes.length-1] || nowMin;
+    for (let gap = lastMin + 60; gap <= nowMin; gap += 60) {
+      const rec = { timestamp: gap, amount0:0, amount1:0, amountUSD:0, price: prev.price, lidoPrice: this.lidoPrice };
+      clean.push(rec);
+      prev = rec;
     }
-
-    console.log("[Executor] buildCleanData() produced", clean.length, "entries");
     return clean;
   }
 
   aggregateMinute(minuteTs, swaps) {
-    const sum0   = swaps.reduce((a, s) => a + Math.abs(s.amount0),   0);
-    const sum1   = swaps.reduce((a, s) => a + Math.abs(s.amount1),   0);
-    const sumUSD = swaps.reduce((a, s) => a + Math.abs(s.amountUSD), 0);
-    const price  = sum1 === 0 ? 0 : sum0 / sum1;
-    return { timestamp: minuteTs, amount0: sum0, amount1: sum1, amountUSD: sumUSD, price };
+    const sum0   = swaps.reduce((a,s)=>a+Math.abs(s.amount0),0);
+    const sum1   = swaps.reduce((a,s)=>a+Math.abs(s.amount1),0);
+    const sumUSD = swaps.reduce((a,s)=>a+Math.abs(s.amountUSD),0);
+    const price  = sum1 ? sum0/sum1 : 0;
+    return { timestamp: minuteTs, amount0: sum0, amount1: sum1, amountUSD: sumUSD, price, lidoPrice: this.lidoPrice };
   }
 
+  /** Update clean entries for a new swap */
   updateCleanForSwap(swap) {
-    const m = Math.floor(swap.timestamp / 60) * 60;
-    const prior = m - 60;
-    console.log(`[Executor] updateCleanForSwap: ${prior}, ${m}`);
-
-    [prior, m].forEach(ts => {
-      const bucket = this.data.filter(s => Math.floor(s.timestamp / 60) * 60 === ts);
-      console.log(`  bucket ${ts}: ${bucket.length}`);
+    const m = Math.floor(swap.timestamp/60)*60;
+    [m-60, m].forEach(ts => {
+      const bucket = this.data.swaps.filter(s=>Math.floor(s.timestamp/60)*60===ts);
       if (!bucket.length) return;
-      const rec = this.aggregateMinute(ts, bucket);
-      console.log(`  rec: ${JSON.stringify(rec)}`);
-
-      const idx = this.cleanData.findIndex(c => c.timestamp === ts);
-      const existing = this.cleanData[idx];
-      const changed = !existing ||
-        existing.amount0   !== rec.amount0   ||
-        existing.amount1   !== rec.amount1   ||
-        existing.amountUSD !== rec.amountUSD ||
-        existing.price     !== rec.price;
-      console.log(`  changed? ${changed}`);
-
-      if (changed) {
-        if (idx >= 0) this.cleanData[idx] = rec;
-        else {
-          const pos = this.cleanData.findIndex(c => c.timestamp > ts);
-          if (pos === -1) this.cleanData.push(rec);
-          else this.cleanData.splice(pos, 0, rec);
-        }
-        console.log(`  Append to ${CLEAN_FILE}`);
-        fs.appendFileSync(CLEAN_FILE, JSON.stringify(rec) + os.EOL, "utf8");
-
-        // log last 6 cleanData records
-        console.log("[Executor] Last 6 cleanData records:");
-        this.cleanData.slice(-6).forEach(r => console.log(`  ${JSON.stringify(r)}`));
-      }
+      const rec = this.aggregateMinute(ts,bucket);
+      const idx = this.cleanData.findIndex(c=>c.timestamp===ts);
+      if (idx>=0) this.cleanData[idx]=rec;
+      else this.cleanData.push(rec);
+      fs.appendFileSync(CLEAN_FILE, JSON.stringify(rec)+os.EOL,"utf8");
     });
   }
 
-  handleMinuteTick() {
-    console.log("[Executor] handleMinuteTick()");
-    this.signalFn(this.data);
-    const nowSec = Math.floor(Date.now()/1000);
-    const currentMin = Math.floor(nowSec/60)*60;
-    const priorMin = currentMin - 60;
-    console.log(` minuteTick for: ${priorMin},${currentMin}`);
-
-    [priorMin, currentMin].forEach(ts => {
-      const bucket = this.data.filter(s => Math.floor(s.timestamp/60)*60 === ts);
-      console.log(`  bucket ${ts}: ${bucket.length}`);
-      if (bucket.length) {
-        this.updateCleanForSwap({ timestamp: ts });
-      } else {
-        const prev = this.cleanData.slice().reverse().find(c => c.timestamp < ts);
-        if (prev) {
-          const rec = { timestamp: ts, amount0: 0, amount1: 0, amountUSD: 0, price: prev.price };
-
-          // memory update: replace or append
-          const idx = this.cleanData.findIndex(c => c.timestamp === ts);
-          if (idx >= 0) {
-            this.cleanData[idx] = rec;
-            console.log(`  Updated cleanData[${idx}] for gap minute ${ts}`);
-          } else {
-            this.cleanData.push(rec);
-            console.log(`  Pushed new cleanData for gap minute ${ts}`);
-          }
-
-          // always append to file (duplicate allowed)
-          console.log(`  Append extension rec to ${CLEAN_FILE}`);
-          fs.appendFileSync(CLEAN_FILE, JSON.stringify(rec) + os.EOL, "utf8");
-
-          // log last 6 cleanData records after extension
-          console.log("[Executor] Last 6 cleanData records:");
-          this.cleanData.slice(-6).forEach(r => console.log(`  ${JSON.stringify(r)}`));
-        } else {
-          console.log(` no prior for ${ts}`);
-        }
+  /** Handle minute-aligned ticks */
+  async handleMinuteTick() {
+    await this.ready;
+    const now = Math.floor(Date.now()/1000);
+    const nowMin = Math.floor(now/60)*60;
+    // refresh Lido each minute
+    await this.updateLidoData(now);
+    console.log(`[Executor] MinuteTick Lido @${nowMin} price=${this.lidoPrice}`);
+    // clean data tick (no new swaps): extend last swap price, but record cleanData entry
+    const prevMin = nowMin - 60;
+    [prevMin, nowMin].forEach(ts => {
+      if (!this.cleanData.find(c=>c.timestamp===ts)) {
+        const last = this.cleanData.slice(-1)[0];
+        const rec = { timestamp: ts, amount0:0, amount1:0, amountUSD:0, price:last.price, lidoPrice: this.lidoPrice };
+        this.cleanData.push(rec);
+        fs.appendFileSync(CLEAN_FILE, JSON.stringify(rec)+os.EOL,"utf8");
       }
     });
+    this.signalFn(this.data);
   }
 }
 

@@ -29,7 +29,7 @@ async function subscribeSwaps(onSwap) {
   // Contract tied to the provider
   const pool = new Contract(poolAddress, poolAbi, provider);
 
-  // Reconnect logic (if supported by your ethers version)
+  // Reconnect logic
   if (provider.websocket) {
     provider.websocket.on("open", () => {
       console.log("WS connected, listening for Swap events…");
@@ -44,7 +44,6 @@ async function subscribeSwaps(onSwap) {
     );
   }
 
-  // ←─── CHANGED HERE ───→
   // Destructure *all* Swap params PLUS the event object:
   pool.on(
     "Swap",
