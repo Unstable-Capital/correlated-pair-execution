@@ -6,7 +6,6 @@ import { fetchHistorical } from "./services/fetchHistorical.js";
 import { fetchHistoricalLido } from "./services/fetchHistoricalLido.js";
 import { subscribeSwaps  } from "./services/subscribeSwap.js";
 import { Executor       } from "./services/executor.js";
-import { fetchParams    } from "./config/historicalConfig.js";
 
 // where we persist our history
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, "history.ndjson");
@@ -50,16 +49,9 @@ async function main() {
   const executor = new Executor(historicalSwaps, historicalLido, computeSignal);
 
   // compute window size in seconds
-  const windowSecs = fetchParams.timeWindowDays * 24 * 3600;
+  
 
   subscribeSwaps(async swap => {
-    historicalSwaps.push(swap);
-    // drop older than cutoff...
-    const cutoff = Math.floor(Date.now()/1000) - windowSecs;
-    const firstInRange = historicalSwaps.findIndex(s => s.timestamp >= cutoff);
-    if (firstInRange > 0) historicalSwaps.splice(0, firstInRange);
-
-    fs.appendFileSync(DATA_FILE, JSON.stringify(swap) + os.EOL);
     executor.emit("newSwap", swap);
   });
 }

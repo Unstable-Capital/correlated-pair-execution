@@ -4,6 +4,7 @@ import os from 'os';
 import EventEmitter from 'events';
 import { JsonRpcProvider, Contract } from 'ethers';
 import { rpcUrl, lidoAddress, lidoImplAbi } from '../config/rpcConfig.js';
+import { fetchParams    } from "../config/historicalConfig.js";
 
 const CLEAN_FILE = process.env.CLEAN_FILE || path.join(process.cwd(), 'cleanHistory.ndjson');
 const LIDO_FILE = process.env.LIDO_FILE || path.join(process.cwd(), 'lidoHistory.ndjson');
@@ -62,9 +63,16 @@ export class Executor extends EventEmitter {
     // round swap timestamp to nearest whole minute
     const m = Math.floor(swap.timestamp / 60) * 60;
     swap.timestamp = m;
-
     this.data.swaps.push(swap);
-    fs.appendFileSync(CLEAN_FILE, JSON.stringify(swap) + os.EOL, 'utf8');
+
+    // drop older than cutoff to keep the memory always 7 days of data
+    const windowSecs = fetchParams.timeWindowDays * 24 * 3600;
+    const cutoff = Math.floor(Date.now()/1000) - windowSecs;
+    const firstInRange = this.data.swaps.findIndex(s => s.timestamp >= cutoff);
+    if (firstInRange > 0) this.data.swaps.splice(0, firstInRange);
+
+    // append the new swap to the file (file is not truncated to 7 days of data but keeps growing)
+    fs.appendFileSync(DATA_FILE, JSON.stringify(swap) + os.EOL, 'utf8');
     console.log(
       `[Executor] newSwap @ ${swap.timestamp} (rounded to minute) pushed to memory and file`
     );
