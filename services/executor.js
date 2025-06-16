@@ -33,7 +33,7 @@ export class Executor extends EventEmitter {
 
     this.on('newSwap', async swap => {
       console.log(`[Executor] new swap @ ${swap.timestamp}`);
-      await this.updateSwapData(swap);
+      await this.updateSwapData(swap); // this function rounds the swap timestamp to the nearest past whole minute in place
       await this.ready;
       await this.updateLidoData(swap.timestamp);
       this.updateCleanForSwap(swap);
@@ -53,21 +53,27 @@ export class Executor extends EventEmitter {
   async initLido() {
     const provider = new JsonRpcProvider(rpcUrl);
     this.lido = new Contract(lidoAddress, lidoImplAbi, provider);
-    const now = Math.floor(Date.now() / 1000); // on the whole seconds but not whole minutes, fine because we haven't built clean data yet, which will round to the whole minute
+    const now = Math.floor(Date.now() / 1000); // round milliseconds to whole seconds
     await this.updateLidoData(now);
   }
 
-  /** Append new swap to in-memory and swap history file */
+  /** Append new swap (rounded to minute) to memory and file */
   async updateSwapData(swap) {
+    // round swap timestamp to nearest whole minute
+    const m = Math.floor(swap.timestamp / 60) * 60;
+    swap.timestamp = m;
+
     this.data.swaps.push(swap);
-    fs.appendFileSync(DATA_FILE, JSON.stringify(swap) + os.EOL, 'utf8');
+    fs.appendFileSync(CLEAN_FILE, JSON.stringify(swap) + os.EOL, 'utf8');
     console.log(
-      `[Executor] newSwap @ ${swap.timestamp} pushed to memory and file`
+      `[Executor] newSwap @ ${swap.timestamp} (rounded to minute) pushed to memory and file`
     );
   }
 
-  /** Fetch Lido on-chain, store snapshot in memory and file */
+  /** Fetch Lido on-chain, round to minute, store snapshot in memory and file */
   async updateLidoData(timestamp) {
+    // round timestamp to nearest whole minute
+    const m = Math.floor(timestamp / 60) * 60;
     const [pooled, shares] = await Promise.all([
       this.lido.getTotalPooledEther(),
       this.lido.getTotalShares()
@@ -75,8 +81,8 @@ export class Executor extends EventEmitter {
     const totalPooledEther = Number(pooled.toString());
     const totalShares = Number(shares.toString());
     const lidoPrice = totalShares ? totalPooledEther / totalShares : 0;
-    // set and push latest snapshot
-    this.newLido = { timestamp, totalPooledEther, totalShares, lidoPrice };
+
+    this.newLido = { timestamp: m, totalPooledEther, totalShares, lidoPrice };
     this.data.lido.push(this.newLido);
     fs.appendFileSync(
       LIDO_FILE,
@@ -84,7 +90,7 @@ export class Executor extends EventEmitter {
       'utf8'
     );
     console.log(
-      `[Executor] Updated Lido snapshot in memory and file @${timestamp}: ` +
+      `[Executor] Updated Lido snapshot @${m} (rounded to minute) in memory and file: ` +
       `pooled=${totalPooledEther}, shares=${totalShares}, price=${lidoPrice}`
     );
   }
