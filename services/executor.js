@@ -19,7 +19,6 @@ export class Executor extends EventEmitter {
       `[Executor] Initializing with ${swaps.length} swaps and ${lido.length} Lido records`
     );
 
-    swaps.forEach(s => (s.timestamp = Number(s.timestamp)));
     this.data = { swaps, lido };
     this.signalFn = signalFn;
 

@@ -27,14 +27,17 @@ async function main() {
   // Disk: stored in DATA_FILE
   // Memory: same data returned as historicalSwaps
   let historicalSwaps = await fetchHistorical(DATA_FILE);
-  console.log(`Loaded ${historicalSwaps.length} historical swaps.`);
+  console.log(`[Main] Loaded ${historicalSwaps.length} historical swaps.`);
 
   // Historical Lido data
   // Disk: stored in LIDO_FILE
   // Memory: same data returned as rawLido
   let rawLido = await fetchHistoricalLido(LIDO_FILE);
-  console.log(`Loaded ${rawLido.length} historical Lido records.`);
+  console.log(`[Main] Loaded ${rawLido.length} historical Lido records.`);
 
+  // Clean historical swaps
+  historicalSwaps.forEach(s => (s.timestamp = Number(s.timestamp)));
+  
   // Normalize and compute price
   const historicalLido = rawLido.map(rec => ({
     timestamp: Number(rec.blockTime),

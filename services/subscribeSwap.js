@@ -1,4 +1,3 @@
-// Configuration (CJS)
 import { wsUrl, poolAddress, poolAbi } from "../config/websocketConfig.js";
 import { WebSocketProvider, Contract } from "ethers";
 

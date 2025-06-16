@@ -59,7 +59,7 @@ export async function fetchHistoricalLido(outFile) {
   const now = Math.floor(Date.now() / 1000);
   const timestampGte = now - timeWindowDays * 24 * 3600;
   console.log(
-    `Backfilling Lido transfers from last ${timeWindowDays} days ` +
+    `[FetchHistoricalLido] Backfilling Lido transfers from last ${timeWindowDays} days ` +
     `(blockTime >= ${timestampGte}) with ${threads} workers`
   );
 
@@ -70,12 +70,12 @@ export async function fetchHistoricalLido(outFile) {
     while (true) {
       const mySkip = skip;
       skip += first;
-      console.log(`Worker ${id} fetching skip=${mySkip}`);
+      console.log(`[FetchHistoricalLido] Worker ${id} fetching skip=${mySkip}`);
       const batch = await fetchTransfers(mySkip, first, timestampGte);
       if (!batch.length) break;
       all.push(...batch);
     }
-    console.log(`Worker ${id} done`);
+    console.log(`[FetchHistoricalLido] Worker ${id} done`);
   }
 
   await Promise.all(
@@ -88,7 +88,7 @@ export async function fetchHistoricalLido(outFile) {
   // write NDJSON
   const stream = fs.createWriteStream(outFile, { flags: 'w', encoding: 'utf8' });
   all.forEach(rec => stream.write(JSON.stringify(rec) + os.EOL));
-  stream.end(() => console.log(`Wrote ${all.length} records to ${outFile}`));
+  stream.end(() => console.log(`[FetchHistoricalLido] Fetched total ${all.length} Lido records; data written (NDJSON) to ${outFile}`));
 
   return all;
 }

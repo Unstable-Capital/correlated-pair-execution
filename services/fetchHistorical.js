@@ -43,7 +43,7 @@ export async function fetchHistorical(filePath) {
   const timestampGte = now - timeWindowDays * 24 * 3600;
 
   console.log(
-    `Backfilling swaps from ${timeWindowDays} days ago ` +
+    `[FetchHistorical] Backfilling swaps from ${timeWindowDays} days ago ` +
       `(timestamp >= ${timestampGte}) with ${threads} workers`
   );
 
@@ -55,12 +55,12 @@ export async function fetchHistorical(filePath) {
     while (true) {
       const mySkip = skip;
       skip += first;
-      console.log(`Worker ${workerId} fetching skip=${mySkip}`);
+      console.log(`[FetchHistorical] Worker ${workerId} fetching skip=${mySkip}`);
       const batch = await fetchSwaps(mySkip, first, timestampGte);
       if (!batch || batch.length === 0) break;
       allSwaps.push(...batch);
     }
-    console.log(`Worker ${workerId} done`);
+    console.log(`[FetchHistorical] Worker ${workerId} done`);
   }
 
   // Launch and await all workers
@@ -76,7 +76,7 @@ export async function fetchHistorical(filePath) {
   }
   stream.end(() => {
     console.log(
-      `Fetched total ${allSwaps.length} swaps; data written (NDJSON) to ${filePath}`
+      `[FetchHistorical] Fetched total ${allSwaps.length} swaps; data written (NDJSON) to ${filePath}`
     );
   });
 
