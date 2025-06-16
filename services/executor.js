@@ -58,7 +58,7 @@ export class Executor extends EventEmitter {
     await this.updateLidoData(now);
   }
 
-  /** Append new swap (rounded to minute) to memory and file */
+  /** Append new swap to memory and file */
   async updateSwapData(swap) {
     this.data.swaps.push(swap);
 
@@ -68,7 +68,7 @@ export class Executor extends EventEmitter {
     // append the new swap to the file (file is not truncated to 7 days of data but keeps growing)
     fs.appendFileSync(SWAP_FILE, JSON.stringify(swap) + os.EOL, 'utf8');
     console.log(
-      `[Executor] newSwap @ ${swap.timestamp} (rounded to minute) pushed to memory and file`
+      `[Executor] newSwap @ ${swap.timestamp} pushed to memory and file`
     );
   }
 
@@ -94,7 +94,7 @@ export class Executor extends EventEmitter {
     this.removeOlderThanCutoff(this.data.lido);
 
     console.log(
-      `[Executor] Updated Lido snapshot @${m} (rounded to minute) in memory and file: ` +
+      `[Executor] Updated Lido snapshot @${timestamp} (rounded to minute) in memory and file: ` +
       `pooled=${totalPooledEther}, shares=${totalShares}, price=${lidoPrice}`
     );
   }
