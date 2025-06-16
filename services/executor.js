@@ -7,6 +7,7 @@ import { rpcUrl, lidoAddress, lidoImplAbi } from '../config/rpcConfig.js';
 
 const CLEAN_FILE = process.env.CLEAN_FILE || path.join(process.cwd(), 'cleanHistory.ndjson');
 const LIDO_FILE = process.env.LIDO_FILE || path.join(process.cwd(), 'lidoHistory.ndjson');
+const DATA_FILE = process.env.DATA_FILE || path.join(process.cwd(), 'history.ndjson');
 
 export class Executor extends EventEmitter {
   /**
@@ -59,7 +60,7 @@ export class Executor extends EventEmitter {
   /** Append new swap to in-memory and swap history file */
   async updateSwapData(swap) {
     this.data.swaps.push(swap);
-    fs.appendFileSync(CLEAN_FILE, JSON.stringify(swap) + os.EOL, 'utf8');
+    fs.appendFileSync(DATA_FILE, JSON.stringify(swap) + os.EOL, 'utf8');
     console.log(
       `[Executor] newSwap @ ${swap.timestamp} pushed to memory and file`
     );
@@ -149,11 +150,8 @@ export class Executor extends EventEmitter {
   /** Update merged clean record for the minute of a swap */
   updateCleanForSwap(swap) {
     const m = Math.floor(swap.timestamp / 60) * 60;
-    const swapBucket = this.data.swaps.filter(
+    const swapBucket = this.data.swaps.filter( // should contain the new swap data that's just pushed to this.data.swaps
       s => Math.floor(s.timestamp / 60) * 60 === m
-    );
-    const lidoBucket = this.data.lido.filter(
-      r => Math.floor(r.timestamp / 60) * 60 === m
     );
     const swapRec = this.aggregateMinute(m, swapBucket);
     const lidoRec = this.newLido; // this is updated whenever updateLidoData is called (on swap and every minute)
