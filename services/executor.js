@@ -8,7 +8,7 @@ import { fetchParams    } from "../config/historicalConfig.js";
 
 const CLEAN_FILE = process.env.CLEAN_FILE || path.join(process.cwd(), 'cleanHistory.ndjson');
 const LIDO_FILE = process.env.LIDO_FILE || path.join(process.cwd(), 'lidoHistory.ndjson');
-const DATA_FILE = process.env.DATA_FILE || path.join(process.cwd(), 'history.ndjson');
+const SWAP_FILE = process.env.SWAP_FILE || path.join(process.cwd(), 'history.ndjson');
 
 export class Executor extends EventEmitter {
   /**
@@ -69,7 +69,7 @@ export class Executor extends EventEmitter {
     this.removeOlderThanCutoff(this.data.swaps);
 
     // append the new swap to the file (file is not truncated to 7 days of data but keeps growing)
-    fs.appendFileSync(DATA_FILE, JSON.stringify(swap) + os.EOL, 'utf8');
+    fs.appendFileSync(SWAP_FILE, JSON.stringify(swap) + os.EOL, 'utf8');
     console.log(
       `[Executor] newSwap @ ${swap.timestamp} (rounded to minute) pushed to memory and file`
     );
