@@ -53,7 +53,7 @@ export class Executor extends EventEmitter {
   async initLido() {
     const provider = new JsonRpcProvider(rpcUrl);
     this.lido = new Contract(lidoAddress, lidoImplAbi, provider);
-    const now = Math.floor(Date.now() / 1000);
+    const now = Math.floor(Date.now() / 1000); // on the whole seconds but not whole minutes, fine because we haven't built clean data yet, which will round to the whole minute
     await this.updateLidoData(now);
   }
 
@@ -201,9 +201,10 @@ export class Executor extends EventEmitter {
   /** Handle clock-aligned ticks: fetch Lido and backfill clean data */
   async handleMinuteTick() {
     await this.ready;
-    const now = Math.floor(Date.now() / 1000);
-    await this.updateLidoData(now);
-    // update clean series for this new minute tick
+    const nowMs = Date.now();
+    // align to the nearest whole minute
+    const nowMin = Math.floor(nowMs / 1000 / 60) * 60;
+    await this.updateLidoData(nowMin);
     this.updateCleanOnMinute();
     this.signalFn(this.data);
   }
