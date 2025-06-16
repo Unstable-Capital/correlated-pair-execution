@@ -34,7 +34,7 @@ export class Executor extends EventEmitter {
 
     this.on('newSwap', async swap => {
       console.log(`[Executor] new swap @ ${swap.timestamp}`);
-      await this.updateSwapData(swap); // this function rounds the swap timestamp to the nearest past whole minute in place
+      await this.updateSwapData(swap);
       await this.ready;
       await this.updateLidoData(swap.timestamp);
       this.updateCleanForSwap(swap);
@@ -60,9 +60,6 @@ export class Executor extends EventEmitter {
 
   /** Append new swap (rounded to minute) to memory and file */
   async updateSwapData(swap) {
-    // round swap timestamp to nearest whole minute
-    const m = Math.floor(swap.timestamp / 60) * 60;
-    swap.timestamp = m;
     this.data.swaps.push(swap);
 
     // drop older than cutoff to keep the memory always 7 days of data
@@ -75,10 +72,8 @@ export class Executor extends EventEmitter {
     );
   }
 
-  /** Fetch Lido on-chain, round to minute, store snapshot in memory and file */
+  /** Fetch Lido on-chain, store snapshot in memory and file */
   async updateLidoData(timestamp) {
-    // round timestamp to nearest whole minute
-    const m = Math.floor(timestamp / 60) * 60;
     const [pooled, shares] = await Promise.all([
       this.lido.getTotalPooledEther(),
       this.lido.getTotalShares()
@@ -87,7 +82,7 @@ export class Executor extends EventEmitter {
     const totalShares = Number(shares.toString());
     const lidoPrice = totalShares ? totalPooledEther / totalShares : 0;
 
-    this.newLido = { timestamp: m, totalPooledEther, totalShares, lidoPrice };
+    this.newLido = { timestamp, totalPooledEther, totalShares, lidoPrice };
     this.data.lido.push(this.newLido);
     fs.appendFileSync(
       LIDO_FILE,
@@ -169,7 +164,11 @@ export class Executor extends EventEmitter {
       s => Math.floor(s.timestamp / 60) * 60 === m
     );
     const swapRec = this.aggregateMinute(m, swapBucket);
-    const lidoRec = this.newLido; // this is updated whenever updateLidoData is called (on swap and every minute)
+    const lidoRec = {  // this is updated whenever updateLidoData is called (on swap and every minute)
+      totalPooledEther: this.newLido.totalPooledEther, 
+      totalShares: this.newLido.totalShares, 
+      lidoPrice: this.newLido.lidoPrice
+    };
     const rec = { ...swapRec, ...lidoRec };
 
     // in-memory: replace or push
