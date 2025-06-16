@@ -6,6 +6,7 @@ import { JsonRpcProvider, Contract } from "ethers";
 import { rpcUrl, lidoAddress, lidoImplAbi } from '../config/rpcConfig.js';
 
 const CLEAN_FILE = process.env.CLEAN_FILE || path.join(process.cwd(), "cleanHistory.ndjson");
+const LIDO_FILE = process.env.LIDO_FILE || path.join(process.cwd(), "lidoHistory.ndjson");
 
 export class Executor extends EventEmitter {
   /**
@@ -82,6 +83,14 @@ export class Executor extends EventEmitter {
     this.lastTotalPooledEther = totalPooledEther;
     this.lastTotalShares = totalShares;
     this.data.lido.push({ timestamp, totalPooledEther, totalShares, lidoPrice: this.lidoPrice });
+    console.log(`[Executor] Updated Lido data at ${timestamp}: ` +
+      `totalPooledEther=${totalPooledEther}, totalShares=${totalShares}, lidoPrice=${this.lidoPrice}`);
+    // Write to file
+    fs.appendFileSync(
+      LIDO_FILE,
+      JSON.stringify({ timestamp, totalPooledEther, totalShares, lidoPrice: this.lidoPrice }) + os.EOL,
+      "utf8"
+    );
   }
 
   /**
@@ -91,7 +100,7 @@ export class Executor extends EventEmitter {
     const swapBuckets = {};
     swaps.forEach(s => {
       const m = Math.floor(s.timestamp / 60) * 60;
-      (swapBuckets[m] = swapBuckets[m] || []).push(s);
+      (swapBuckets[m] = swapBuckets[m] || []).push(s); // push the swap data to the bucket; if no bucket exists, initialize with empty array
     });
     const lidoBuckets = {};
     lido.forEach(r => {
@@ -105,6 +114,7 @@ export class Executor extends EventEmitter {
     const startMin = Math.min(...swapKeys, ...lidoKeys);
     const nowMin = Math.floor(Date.now() / 1000 / 60) * 60;
 
+    // generate all minutes, regardless of whether there's swap or Lido data or not
     const allMinutes = [];
     for (let t = startMin; t <= nowMin; t += 60) {
       allMinutes.push(t);
@@ -113,9 +123,16 @@ export class Executor extends EventEmitter {
     const clean = [];
     let lastRec = null;
     allMinutes.forEach(minTs => {
+      // for swap, if the minute has data, aggregate amount0, amount1, amountUSD, and calculate price as sum of absolute values of one amount0 divided by that of amount1
+      // if the minute has no data, use the last known record's price but fill other variables with 0 (because there's no volume)
+      // if there's no last known record, everything include price is set to 0
       const swapRec = swapBuckets[minTs]
         ? this.aggregateMinute(minTs, swapBuckets[minTs])
         : { timestamp: minTs, amount0: 0, amount1: 0, amountUSD: 0, price: lastRec ? lastRec.price : 0 };
+
+      // for Lido, if the minute has data, take totalPooledEther and totalShares as average value of all such occurrences in the minute
+      // lido price = average total shares / average total pooled ether
+      // if the minute has no data, use the last known record's values (for price, average total shares, and average total pooled ether), or 0 if there's no last known record
       const lidoRec = lidoBuckets[minTs]
         ? this.aggregateLidoMinute(minTs, lidoBuckets[minTs])
         : {
@@ -128,6 +145,7 @@ export class Executor extends EventEmitter {
       lastRec = rec;
     });
 
+    console.log(`[Executor] Clean data built with ${clean.length} records from ${swaps.length} raw swaps and ${lido.length} raw Lido records`);
     return clean;
   }
 
@@ -142,8 +160,9 @@ export class Executor extends EventEmitter {
     return { timestamp: minuteTs, totalPooledEther: avgPooled, totalShares: avgShares, lidoPrice };
   }
 
-  /** Existing helper: aggregate raw swaps */
+  /** aggregate raw swaps */
   aggregateMinute(minuteTs, swaps) {
+    // sum up all amounts and USD values in this minute, taking absolute value of all variables (ignore direction of trade, which can create negative values)
     const sum0 = swaps.reduce((a, s) => a + Math.abs(s.amount0), 0);
     const sum1 = swaps.reduce((a, s) => a + Math.abs(s.amount1), 0);
     const sumUSD = swaps.reduce((a, s) => a + Math.abs(s.amountUSD), 0);
