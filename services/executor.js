@@ -156,7 +156,7 @@ export class Executor extends EventEmitter {
       r => Math.floor(r.timestamp / 60) * 60 === m
     );
     const swapRec = this.aggregateMinute(m, swapBucket);
-    const lidoRec = this.aggregateLidoMinute(m, lidoBucket); // technically can also just take from this.newLido (instead of aggregating over the minute, which doesn't change accuracy that much)
+    const lidoRec = this.newLido; // this is updated whenever updateLidoData is called (on swap and every minute)
     const rec = { ...swapRec, ...lidoRec };
 
     // in-memory: replace or push
@@ -173,14 +173,43 @@ export class Executor extends EventEmitter {
     );
   }
 
+  // on every minute: update clean data using the latest Lido snapshot and carry swap data from the latest minute forward
+  updateCleanOnMinute() {
+    // clock-aligned tick without new swap: use last swap data and this.newLido
+    const m = Math.floor(this.newLido.timestamp / 60) * 60;
+    // get last clean entry for swap fields
+    const last = this.cleanData[this.cleanData.length - 1] || {};
+    const swapRec = { // only copy over price because no real volume incurred in data carried over
+      timestamp: m,
+      amount0: 0,
+      amount1: 0,
+      amountUSD: 0,
+      price: last.price || 0
+    };
+    const lidoRec = this.newLido;
+    const rec = { ...swapRec, ...lidoRec };
+
+    // in-memory: replace or push
+    const idx = this.cleanData.findIndex(c => c.timestamp === m);
+    if (idx >= 0) this.cleanData[idx] = rec;
+    else this.cleanData.push(rec);
+
+    // on-disk: append only
+    fs.appendFileSync(CLEAN_FILE, JSON.stringify(rec) + os.EOL, 'utf8');
+
+    console.log(`[Executor] Clean data in memory and file updated on minute @${m}`);
+  }
+
   /** Handle clock-aligned ticks: fetch Lido and backfill clean data */
   async handleMinuteTick() {
     await this.ready;
     const now = Math.floor(Date.now() / 1000);
     await this.updateLidoData(now);
+    // update clean series for this new minute tick
+    this.updateCleanOnMinute();
     this.signalFn(this.data);
   }
-
+  
   /** Aggregate Lido records within a minute */
   aggregateLidoMinute(minuteTs, records) {
     const sumPooled = records.reduce((a, r) => a + r.totalPooledEther, 0);
