@@ -66,10 +66,7 @@ export class Executor extends EventEmitter {
     this.data.swaps.push(swap);
 
     // drop older than cutoff to keep the memory always 7 days of data
-    const windowSecs = fetchParams.timeWindowDays * 24 * 3600;
-    const cutoff = Math.floor(Date.now()/1000) - windowSecs;
-    const firstInRange = this.data.swaps.findIndex(s => s.timestamp >= cutoff);
-    if (firstInRange > 0) this.data.swaps.splice(0, firstInRange);
+    this.removeOlderThanCutoff(this.data.swaps);
 
     // append the new swap to the file (file is not truncated to 7 days of data but keeps growing)
     fs.appendFileSync(DATA_FILE, JSON.stringify(swap) + os.EOL, 'utf8');
@@ -97,6 +94,10 @@ export class Executor extends EventEmitter {
       JSON.stringify(this.newLido) + os.EOL,
       'utf8'
     );
+
+    // drop older than cutoff to keep the memory always 7 days of data
+    this.removeOlderThanCutoff(this.data.lido);
+
     console.log(
       `[Executor] Updated Lido snapshot @${m} (rounded to minute) in memory and file: ` +
       `pooled=${totalPooledEther}, shares=${totalShares}, price=${lidoPrice}`
@@ -176,6 +177,9 @@ export class Executor extends EventEmitter {
     if (idx >= 0) this.cleanData[idx] = rec;
     else this.cleanData.push(rec);
 
+    // drop older than cutoff to keep the memory always 7 days of data
+    this.removeOlderThanCutoff(this.cleanData);
+
     // on-disk: append only
     fs.appendFileSync(CLEAN_FILE, JSON.stringify(rec) + os.EOL, 'utf8');
 
@@ -183,6 +187,14 @@ export class Executor extends EventEmitter {
       '[Executor] After updateCleanForSwap, cleanData length =',
       this.cleanData.length
     );
+  }
+
+  removeOlderThanCutoff(data) {
+    const windowSecs = fetchParams.timeWindowDays * 24 * 3600;
+    const cutoff = Math.floor(Date.now() / 1000) - windowSecs;
+    const firstInRange = data.findIndex(s => s.timestamp >= cutoff);
+    if (firstInRange > 0) data.splice(0, firstInRange);
+    return data;
   }
 
   // on every minute: update clean data using the latest Lido snapshot and carry swap data from the latest minute forward
