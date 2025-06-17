@@ -1,5 +1,6 @@
 import jStat from 'jstat';
 import { ethers } from 'ethers';
+import fs from 'fs';
 import { fetchParams } from '../config/signalConfig.js';
 
 // Placeholder: configure provider, signer, and contract instances
@@ -11,37 +12,44 @@ import { fetchParams } from '../config/signalConfig.js';
 let position = null;   // 'long_wsteth' or 'long_eth' or null
 let entryRatio = null; // ratio at entry
 
+let RATIO_FILE = process.env.RATIO_FILE || 'ratioHistory.ndjson';
+
 /**
  * Compute high/low thresholds and mean from historical ratio distribution.
  * @param {Array} cleanData   - minute-aligned merged data
  * @param {Number} windowDays - lookback window in days
  * @param {Number} highPct    - upper percentile (e.g. 95)
  * @param {Number} lowPct     - lower percentile (e.g. 5)
- * @returns {{mu: Number, thresholdHigh: Number, thresholdLow: Number, sortedRatios: Number[]}}
+ * @returns {{mu: Number, thresholdHigh: Number, thresholdLow: Number, ratios: Number[]}}
  */
 export function computeThresholds(cleanData, windowDays, highPct, lowPct) {
   const now = cleanData[cleanData.length - 1].timestamp;
-  const cutoff = now - windowDays * 24 * 60; // minutes
+  const cutoff = now - windowDays * 24 * 3600; // seconds
 
-  const sortedRatios = cleanData
-    .filter(r => r.timestamp >= cutoff)
-    .map(r => r.lidoPrice / r.price)
-    .sort((a,b) => a - b);
-  if (sortedRatios.length < 2) {
+  const ratios = cleanData
+    .filter(r => r.timestamp > cutoff) // filtered to 10080 records if window is 7 days
+    .map(r => r.lidoPrice / r.price);
+  if (ratios.length < 2) {
     console.log('[Signal] Insufficient history for threshold window');
-    return { mu: null, thresholdHigh: null, thresholdLow: null, sortedRatios: null };
+    return { mu: null, thresholdHigh: null, thresholdLow: null, ratios: null };
   }
 
-  const mu = jStat.mean(sortedRatios);
-  const sigma = jStat.stdev(sortedRatios, true);
+  // write sorted ratios to file for debugging
+  const sortedRatios = ratios.slice().sort((a, b) => a - b);
+  const stream = fs.createWriteStream(RATIO_FILE, { flags: 'w', encoding: 'utf8' });
+  sortedRatios.forEach(ratio => stream.write(ratio.toFixed(10) + '\n'));
+  console.log(`[Signal] Sorted ratios written to ${RATIO_FILE}`);
+
+  const mu = jStat.mean(ratios);
+  const sigma = jStat.stdev(ratios, true);
   const thresholdHigh = jStat.normal.inv(highPct / 100, mu, sigma);
   const thresholdLow  = jStat.normal.inv(lowPct  / 100, mu, sigma);
 
   console.log(
-    `[Signal] ${sortedRatios.length} ratios in signal window of ${windowDays} days, µ=${mu.toFixed(4)}, ` +
-    `low(${lowPct}%)=${thresholdLow.toFixed(4)}, high(${highPct}%)=${thresholdHigh.toFixed(4)}`
+    `[Signal] ${ratios.length} ratios in signal window of ${windowDays} days, µ=${mu.toFixed(10)}, ` +
+    `low(${lowPct}%)=${thresholdLow.toFixed(10)}, high(${highPct}%)=${thresholdHigh.toFixed(10)}`
   );
-  return { mu, thresholdHigh, thresholdLow, sortedRatios };
+  return { mu, thresholdHigh, thresholdLow, ratios };
 }
 
 /**
@@ -56,16 +64,16 @@ export async function executeMeanRevertSignal(cleanData) {
   let { highPct, lowPct, windowDays } = fetchParams;
 
   // derive thresholds + mean
-  const { mu, thresholdHigh, thresholdLow, sortedRatios } = computeThresholds(
+  const { mu, thresholdHigh, thresholdLow, ratios } = computeThresholds(
     cleanData, windowDays, highPct, lowPct
   );
   if (mu === null) return;
 
   // compute current ratio & percentile
-  const ratio = sortedRatios[sortedRatios.length - 1];
-  const rank = sortedRatios.findIndex(v => v >= ratio);
-  const pct = (rank / sortedRatios.length) * 100;
-  console.log(`[Signal] current price ratio=${ratio.toFixed(4)}, percentile=${pct.toFixed(1)}%`);
+  const ratio = ratios[ratios.length - 1];
+  const rank = ratios.sort((a, b) => a - b).findIndex(v => v >= ratio);
+  const pct = (rank / ratios.length) * 100;
+  console.log(`[Signal] current price ratio=${ratio.toFixed(10)}, percentile=${pct.toFixed(2)}%`);
 
   // entry / exit logic
   if (!position) {

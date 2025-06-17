@@ -34,7 +34,6 @@ export class Executor extends EventEmitter {
 
     // update raw data --> update clean data --> produce signal
     this.on('newSwap', async swap => {
-      console.log(`[Executor] new swap @ ${swap.timestamp}`);
       await this.updateSwapData(swap);
       await this.ready;
       await this.updateLidoData(swap.timestamp);
