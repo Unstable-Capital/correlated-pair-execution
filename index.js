@@ -6,20 +6,11 @@ import { fetchHistorical } from "./services/fetchHistorical.js";
 import { fetchHistoricalLido } from "./services/fetchHistoricalLido.js";
 import { subscribeSwaps  } from "./services/subscribeSwap.js";
 import { Executor       } from "./services/executor.js";
+import { executeMeanRevertSignal } from "./services/meanRevertSignal.js";
 
 // where we persist our history
 const SWAP_FILE = process.env.SWAP_FILE || path.join(__dirname, "history.ndjson");
 const LIDO_FILE = process.env.LIDO_FILE || path.join(__dirname, "lidoHistory.ndjson");
-
-// custom signal function (TODO replace with real logic)
-function computeSignal(data, latestSwap) {
-  console.log(
-    latestSwap
-      ? `Signal after new swap @ ${latestSwap.timestamp}`
-      : `Signal on minute tick`
-  );
-  return Math.random() * 2 - 1;
-}
 
 async function main() {
   // Historical swap data from TheGraph.
@@ -46,10 +37,7 @@ async function main() {
   }));
 
   // Start executor with both datasets
-  const executor = new Executor(historicalSwaps, historicalLido, computeSignal);
-
-  // compute window size in seconds
-  
+  const executor = new Executor(historicalSwaps, historicalLido, executeMeanRevertSignal);  
 
   subscribeSwaps(async swap => {
     executor.emit("newSwap", swap);

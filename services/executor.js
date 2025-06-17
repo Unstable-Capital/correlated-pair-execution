@@ -32,18 +32,20 @@ export class Executor extends EventEmitter {
     // initial merge of minute-by-minute data
     this.cleanData = this.buildCleanData(this.data.swaps, this.data.lido);
 
+    // update raw data --> update clean data --> produce signal
     this.on('newSwap', async swap => {
       console.log(`[Executor] new swap @ ${swap.timestamp}`);
       await this.updateSwapData(swap);
       await this.ready;
       await this.updateLidoData(swap.timestamp);
       this.updateCleanForSwap(swap);
-      this.signalFn(this.data, swap);
+      this.signalFn(this.cleanData);
     });
 
     const now = Date.now();
     const delay = 60000 - (now % 60000);
     console.log(`[Executor] Scheduling minuteTick in ${delay}ms`);
+    // trigger every minute after a delay to produce whole minute
     setTimeout(() => {
       this.handleMinuteTick();
       setInterval(() => this.handleMinuteTick(), 60000);
@@ -94,7 +96,7 @@ export class Executor extends EventEmitter {
     this.removeOlderThanCutoff(this.data.lido);
 
     console.log(
-      `[Executor] Updated Lido snapshot @${timestamp} (rounded to minute) in memory and file: ` +
+      `[Executor] Updated Lido snapshot @${timestamp} in memory and file: ` +
       `pooled=${totalPooledEther}, shares=${totalShares}, price=${lidoPrice}`
     );
   }
@@ -225,13 +227,14 @@ export class Executor extends EventEmitter {
 
   /** Handle clock-aligned ticks: fetch Lido and backfill clean data */
   async handleMinuteTick() {
+    // update raw data --> update clean data --> produce signal
     await this.ready;
     const nowMs = Date.now();
     // align to the nearest whole minute
     const nowMin = Math.floor(nowMs / 1000 / 60) * 60;
     await this.updateLidoData(nowMin);
     this.updateCleanOnMinute();
-    this.signalFn(this.data);
+    this.signalFn(this.cleanData);
   }
   
   /** Aggregate Lido records within a minute */
