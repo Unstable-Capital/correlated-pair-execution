@@ -3,8 +3,8 @@ import { privateKeyToAccount }   from 'viem/accounts';
 import 'dotenv/config';
 
 // load from env (and check)
-const PK  = process.env.PRIVATE_KEY;
-const RPC = process.env.RPC_URL;
+export const PK  = process.env.PRIVATE_KEY;
+export const RPC = process.env.RPC_URL;
 if (!PK)  throw new Error('Missing PRIVATE_KEY env-var');
 if (!RPC) throw new Error('Missing RPC_URL env-var');
 
