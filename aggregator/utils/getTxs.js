@@ -1,5 +1,5 @@
 import { encodeFunctionData } from 'viem';
-import { tokenApprovalAbi } from '../constants';
+import { tokenApprovalAbi } from '../constants.js';
 
 // fromAddress: `0x${string}`;
 // routerAddress: `0x${string}`;

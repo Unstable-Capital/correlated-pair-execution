@@ -1,9 +1,9 @@
 // Source: https://developers.paraswap.network/api/master
 
-import { sendTx } from '../utils/sendTx';
+import { sendTx } from '../utils/sendTx.js';
 // import { defillamaReferrerAddress } from '../constants';
 import { zeroAddress } from 'viem';
-import { getTxs } from '../utils/getTxs';
+import { getTxs } from '../utils/getTxs.js';
 
 // api docs have an outdated chain list, need to check https://app.paraswap.io/# to find supported networks
 export const chainToId = {

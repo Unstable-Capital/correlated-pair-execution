@@ -1,5 +1,4 @@
 import { estimateGas, sendTransaction, sendCalls } from 'wagmi/actions';
-import { config } from '../../WalletProvider';
 
 export async function sendTx(calls) {
 	try {

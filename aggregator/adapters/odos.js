@@ -1,5 +1,5 @@
-import { sendTx } from '../utils/sendTx';
-import { getTxs } from '../utils/getTxs';
+import { sendTx } from '../utils/sendTx.js';
+import { getTxs } from '../utils/getTxs.js';
 
 // https://api.odos.xyz/info/chains
 export const chainToId = {

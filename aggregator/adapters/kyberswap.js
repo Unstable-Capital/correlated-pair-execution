@@ -1,6 +1,5 @@
-import { ExtraData } from '../types';
-import { getTxs } from '../utils/getTxs';
-import { sendTx } from '../utils/sendTx';
+import { getTxs } from '../utils/getTxs.js';
+import { sendTx } from '../utils/sendTx.js';
 import { zeroAddress } from 'viem';
 
 // https://docs.kyberswap.com/kyberswap-solutions/kyberswap-aggregator/aggregator-api-specification/evm-swaps
@@ -57,20 +56,6 @@ export function approvalAddress() {
 const nativeToken = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
 const clientId = "llamaswap"
 
-/**
- * @typedef {Object} ExtraData
- * @property {string} userAddress
- * @property {string} slippage
- * @property {string} amountOut
- */
-
-/**
- * @param {string} chain
- * @param {string} from
- * @param {string} to
- * @param {string} amount
- * @param {Partial<ExtraData>} extra
- */
 export async function getQuote(chain, from, to, amount, extra = {}) {
 	const tokenFrom = from === zeroAddress ? nativeToken : from;
 	const tokenTo = to === zeroAddress ? nativeToken : to;
@@ -85,6 +70,8 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 			}
 		}
 	).then((r) => r.json());
+
+	console.log(quote);
 
 	const tx = extra.userAddress === zeroAddress ? null : await fetch(
 		`https://aggregator-api.kyberswap.com/${chainToId[chain]}/api/v1/route/build`,
@@ -103,6 +90,8 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 		}
 	).then((r) => r.json());
 
+	console.log(tx);
+
 	let gas = tx === null? quote.data.routeSummary.gas : tx.data.gas;
 
 	if(tx !== null){
@@ -116,7 +105,6 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 		estimatedGas: gas,
 		tokenApprovalAddress: routers[chain],
 		rawQuote: tx === null? {} : tx.data,
-		logo: 'https://assets.coingecko.com/coins/images/14899/small/RwdVsGcw_400x400.jpg?1618923851'
 	};
 }
 
