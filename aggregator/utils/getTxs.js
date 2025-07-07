@@ -26,6 +26,8 @@ export function getTxs({
 		...(value ? { value } : {})
 	};
 
+	// console.log(txObj);
+
 	const txs = [];
 
 	if (eip5792 && (eip5792.shouldRemoveApproval || !eip5792.isTokenApproved)) {

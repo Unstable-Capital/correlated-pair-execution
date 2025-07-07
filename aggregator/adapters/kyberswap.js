@@ -1,6 +1,7 @@
 import { getTxs } from '../utils/getTxs.js';
 import { sendTx } from '../utils/sendTx.js';
 import { zeroAddress } from 'viem';
+import { chainId } from '../../config/chainIdConfig.js';
 
 // https://docs.kyberswap.com/kyberswap-solutions/kyberswap-aggregator/aggregator-api-specification/evm-swaps
 export const chainToId = {
@@ -71,7 +72,7 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 		}
 	).then((r) => r.json());
 
-	console.log(quote);
+	// console.log(quote);
 
 	const tx = extra.userAddress === zeroAddress ? null : await fetch(
 		`https://aggregator-api.kyberswap.com/${chainToId[chain]}/api/v1/route/build`,
@@ -90,7 +91,7 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 		}
 	).then((r) => r.json());
 
-	console.log(tx);
+	// console.log(tx);
 
 	let gas = tx === null? quote.data.routeSummary.gas : tx.data.gas;
 
@@ -108,7 +109,7 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 	};
 }
 
-export async function swap({ tokens, fromAmount, fromAddress, from, rawQuote, eip5792 , chain}) {
+export async function swap({ tokens, fromAmount, fromAddress, from, rawQuote, eip5792, chain}) {
 	const txs = getTxs({
 		fromAddress: fromAddress,
 		routerAddress: rawQuote.routerAddress,
@@ -120,7 +121,9 @@ export async function swap({ tokens, fromAmount, fromAddress, from, rawQuote, ei
 		tokenApprovalAddress: routers[chain],
 	});
 
-	const tx = await sendTx(txs);
+	console.log(txs);
+
+	const tx = await sendTx(txs, chainId[chain]);
 
 	return tx;
 }

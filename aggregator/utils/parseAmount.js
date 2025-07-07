@@ -1,12 +1,12 @@
+/**
+ * Turn a decimal or scientific string (e.g. "0.01e18", "1.2e3", "5") into a bigint-string.
+ */
 export function parseAmount(val) {
-  if (/^\d+(?:\.\d+)?e[+-]?\d+$/i.test(val)) {
-    const [coef, expRaw] = val.split(/e/i);
-    const exp = parseInt(expRaw, 10);
-    const parts = coef.split('.')
-    const integer = parts[0]
-    const fraction = parts[1] || ''
-    const zeros = exp - fraction.length
-    return integer + fraction + '0'.repeat(zeros > 0 ? zeros : 0)
+  const num = Number(val);
+  if (Number.isNaN(num)) {
+    throw new Error(`Invalid amount: ${val}`);
   }
-  return val
+  // Convert to BigInt via shifting the decimal.
+  // e.g. Number("0.01e18") === 1e16, then BigInt(1e16) → 10000000000000000n
+  return BigInt(Math.floor(num)).toString();
 }
