@@ -26,7 +26,12 @@ async function main() {
   console.log(`[Main] Loaded ${rawLido.length} historical Lido records.`);
 
   // Clean historical swaps
-  historicalSwaps.forEach(s => (s.timestamp = Number(s.timestamp)));
+  historicalSwaps.forEach(s => {
+    s.timestamp = Number(s.timestamp);
+    // Calculate midPrice from sqrtPriceX96
+    const sqrtPrice = Number(s.sqrtPriceX96);
+    s.midPrice = Math.pow(sqrtPrice / Math.pow(2, 96), 2);
+  });
   
   // Normalize and compute price
   const historicalLido = rawLido.map(rec => ({

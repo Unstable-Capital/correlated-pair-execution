@@ -28,7 +28,7 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct) {
 
   const ratios = cleanData
     .filter(r => r.timestamp > cutoff) // filtered to 10080 records if window is 7 days
-    .map(r => r.lidoPrice / r.price);
+    .map(r => r.lidoPrice / r.lastMidPrice);
   if (ratios.length < 2) {
     console.log('[Signal] Insufficient history for threshold window');
     return { mu: null, thresholdHigh: null, thresholdLow: null, ratios: null };

@@ -131,7 +131,7 @@ export class Executor extends EventEmitter {
       // if there's no last known record, everything include price is set to 0
       const swapRec = swapBuckets[minTs]
         ? this.aggregateMinute(minTs, swapBuckets[minTs])
-        : { timestamp: minTs, amount0: 0, amount1: 0, amountUSD: 0, price: lastSwapRec?.price || 0 };
+        : { timestamp: minTs, amount0: 0, amount1: 0, amountUSD: 0, lastMidPrice: lastSwapRec?.price || 0, price: lastSwapRec?.price || 0 };
 
       // for Lido, if the minute has data, take totalPooledEther and totalShares as average value of all such occurrences in the minute
       // lido price = average total shares / average total pooled ether
@@ -208,6 +208,7 @@ export class Executor extends EventEmitter {
       amount0: 0,
       amount1: 0,
       amountUSD: 0,
+      lastMidPrice: last.lastMidPrice || 0,
       price: last.price || 0
     };
     const lidoRec = this.newLido;
@@ -253,6 +254,7 @@ export class Executor extends EventEmitter {
     const sum1 = swaps.reduce((a, s) => a + Math.abs(s.amount1), 0);
     const sumUSD = swaps.reduce((a, s) => a + Math.abs(s.amountUSD), 0);
     const price = sum1 ? sum0 / sum1 : 0;
-    return { timestamp: minuteTs, amount0: sum0, amount1: sum1, amountUSD: sumUSD, price };
+    const lastMidPrice = swaps[swaps.length - 1].midPrice;
+    return { timestamp: minuteTs, amount0: sum0, amount1: sum1, amountUSD: sumUSD, price, lastMidPrice };
   }
 }
