@@ -3,7 +3,7 @@ import path from 'path';
 import os from 'os';
 import EventEmitter from 'events';
 import { JsonRpcProvider, Contract } from 'ethers';
-import { rpcUrl, lidoAddress, lidoImplAbi } from '../config/rpcConfig.js';
+import { rpcUrlMainnet, lidoAddress, lidoImplAbi } from '../config/rpcConfig.js';
 import { fetchParams    } from "../config/historicalConfig.js";
 
 const CLEAN_FILE = process.env.CLEAN_FILE || path.join(process.cwd(), 'cleanHistory.ndjson');
@@ -53,7 +53,7 @@ export class Executor extends EventEmitter {
 
   /** Initialize Lido contract and fetch initial snapshot */
   async initLido() {
-    const provider = new JsonRpcProvider(rpcUrl);
+    const provider = new JsonRpcProvider(rpcUrlMainnet);
     this.lido = new Contract(lidoAddress, lidoImplAbi, provider);
     const now = Math.floor(Date.now() / 1000); // round milliseconds to whole seconds
     await this.updateLidoData(now);
@@ -131,7 +131,7 @@ export class Executor extends EventEmitter {
       // if there's no last known record, everything include price is set to 0
       const swapRec = swapBuckets[minTs]
         ? this.aggregateMinute(minTs, swapBuckets[minTs])
-        : { timestamp: minTs, amount0: 0, amount1: 0, amountUSD: 0, lastMidPrice: lastSwapRec?.price || 0, price: lastSwapRec?.price || 0 };
+        : { timestamp: minTs, amount0: 0, amount1: 0, amountUSD: 0, lastMidPrice: lastSwapRec?.lastMidPrice || 0, price: lastSwapRec?.price || 0 };
 
       // for Lido, if the minute has data, take totalPooledEther and totalShares as average value of all such occurrences in the minute
       // lido price = average total shares / average total pooled ether

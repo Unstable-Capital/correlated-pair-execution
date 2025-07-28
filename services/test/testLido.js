@@ -1,12 +1,12 @@
 import "dotenv/config";
 import { ethers } from "ethers";
-import { lidoImplAbi, lidoAddress, rpcUrl } from "../../config/rpcConfig.js";
+import { lidoImplAbi, lidoAddress, rpcUrlMainnet } from "../../config/rpcConfig.js";
 
 async function main() {
   console.log(lidoAddress);
-  console.log(rpcUrl);
+  console.log(rpcUrlMainnet);
   console.log(lidoImplAbi);
-  const provider = new ethers.JsonRpcProvider(rpcUrl);
+  const provider = new ethers.JsonRpcProvider(rpcUrlMainnet);
   const lido = new ethers.Contract(lidoAddress, lidoImplAbi, provider);
 
   try {
