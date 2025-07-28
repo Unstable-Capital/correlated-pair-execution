@@ -26,6 +26,7 @@ async function main() {
   console.log(`[Main] Loaded ${rawLido.length} historical Lido records.`);
 
   // Clean historical swaps
+  // Same logic needs to be implemented in updateSwapData
   historicalSwaps.forEach(s => {
     s.timestamp = Number(s.timestamp);
     // Calculate midPrice from sqrtPriceX96

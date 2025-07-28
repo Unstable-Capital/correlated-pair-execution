@@ -61,6 +61,11 @@ export class Executor extends EventEmitter {
 
   /** Append new swap to memory and file */
   async updateSwapData(swap) {
+    // Clean historical swaps
+    swap.timestamp = Number(swap.timestamp);
+    const sqrtPrice = Number(swap.sqrtPriceX96); // Calculate midPrice from sqrtPriceX96
+    swap.midPrice = 1 / (Math.pow(sqrtPrice / Math.pow(2, 96), 2));
+
     this.data.swaps.push(swap);
 
     // drop older than cutoff to keep the memory always 7 days of data
