@@ -30,7 +30,7 @@ async function main() {
     s.timestamp = Number(s.timestamp);
     // Calculate midPrice from sqrtPriceX96
     const sqrtPrice = Number(s.sqrtPriceX96);
-    s.midPrice = Math.pow(sqrtPrice / Math.pow(2, 96), 2);
+    s.midPrice = 1 / (Math.pow(sqrtPrice / Math.pow(2, 96), 2));
   });
   
   // Normalize and compute price
