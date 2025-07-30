@@ -1,5 +1,7 @@
-export const rpcUrl = process.env.RPC_URL;
-export const rpcUrlMainnet = process.env.RPC_URL_MAINNET;
+export const rpcUrl = {
+  base: process.env.RPC_URL_BASE,
+  mainnet: process.env.RPC_URL_MAINNET,
+};
 export const lidoAddress = process.env.LIDO_ADDRESS;
 
 // lido ABI for proxy at 0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84

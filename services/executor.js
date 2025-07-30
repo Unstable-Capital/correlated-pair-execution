@@ -3,7 +3,7 @@ import path from 'path';
 import os from 'os';
 import EventEmitter from 'events';
 import { JsonRpcProvider, Contract } from 'ethers';
-import { rpcUrlMainnet, lidoAddress, lidoImplAbi } from '../config/rpcConfig.js';
+import { rpcUrl, lidoAddress, lidoImplAbi } from '../config/rpcConfig.js';
 import { fetchParams    } from "../config/historicalConfig.js";
 
 const CLEAN_FILE = process.env.CLEAN_FILE || path.join(process.cwd(), 'cleanHistory.ndjson');
@@ -53,7 +53,7 @@ export class Executor extends EventEmitter {
 
   /** Initialize Lido contract and fetch initial snapshot */
   async initLido() {
-    const provider = new JsonRpcProvider(rpcUrlMainnet);
+    const provider = new JsonRpcProvider(rpcUrl['mainnet']);
     this.lido = new Contract(lidoAddress, lidoImplAbi, provider);
     const now = Math.floor(Date.now() / 1000); // round milliseconds to whole seconds
     await this.updateLidoData(now);

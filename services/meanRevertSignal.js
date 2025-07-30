@@ -2,9 +2,10 @@ import jStat from 'jstat';
 import { ethers } from 'ethers';
 import fs from 'fs';
 import { fetchParams } from '../config/signalConfig.js';
+import { rpcUrl } from '../config/rpcConfig.js';
 
 // Placeholder: configure provider, signer, and contract instances
-// const provider = new ethers.providers.JsonRpcProvider(RPC_URL);
+// const provider = new ethers.providers.JsonRpcProvider(RPC_URL_BASE);
 // const signer   = provider.getSigner(ADDRESS);
 // const uniswapContract = new ethers.Contract(UNI_POOL_ADDRESS, UNI_POOL_ABI, signer);
 // const lidoContract    = new ethers.Contract(LIDO_ADDRESS, LIDO_ABI, signer);
@@ -99,5 +100,63 @@ export async function executeMeanRevertSignal(cleanData) {
       // TODO: await lidoContract.withdraw(...);
       position = null;
     }
+  }
+}
+
+/**
+ * Check user's token balances and compare them.
+ * @param {string} chain - The blockchain network (e.g., 'mainnet', 'base')
+ * @param {string} token1Address - Address of first token
+ * @param {string} token2Address - Address of second token  
+ * @param {string} userAddress - User's wallet address
+ * @returns {Promise<boolean>} - True if token1 balance > token2 balance
+ */
+export async function checkPosition(chain, token1Address, token2Address, userAddress) {
+  try {
+    // ERC20 ABI for balanceOf function
+    const erc20Abi = [
+      "function balanceOf(address owner) view returns (uint256)",
+      "function decimals() view returns (uint8)",
+      "function symbol() view returns (string)"
+    ];
+
+    // Get provider based on chain
+    const chainRpcUrl = rpcUrl[chain];
+    if (!chainRpcUrl) {
+      throw new Error(`No RPC URL configured for chain: ${chain}. Available chains: ${Object.keys(rpcUrl).join(', ')}`);
+    }
+    const provider = new ethers.JsonRpcProvider(chainRpcUrl);
+    
+    // Create contract instances
+    const token1Contract = new ethers.Contract(token1Address, erc20Abi, provider);
+    const token2Contract = new ethers.Contract(token2Address, erc20Abi, provider);
+
+    // Get balances and token info
+    const [balance1, balance2, decimals1, decimals2, symbol1, symbol2] = await Promise.all([
+      token1Contract.balanceOf(userAddress),
+      token2Contract.balanceOf(userAddress),
+      token1Contract.decimals(),
+      token2Contract.decimals(),
+      token1Contract.symbol(),
+      token2Contract.symbol()
+    ]);
+
+    // Convert to human readable format
+    const balance1Formatted = ethers.formatUnits(balance1, decimals1);
+    const balance2Formatted = ethers.formatUnits(balance2, decimals2);
+
+    // Log balances
+    console.log(`[Position Check] ${symbol1} balance: ${balance1Formatted}`);
+    console.log(`[Position Check] ${symbol2} balance: ${balance2Formatted}`);
+
+    // Compare balances
+    const isToken1Greater = balance1 > balance2;
+    console.log(`[Position Check] ${symbol1} > ${symbol2}: ${isToken1Greater}`);
+
+    return isToken1Greater;
+
+  } catch (error) {
+    console.error('[Position Check] Error checking balances:', error);
+    return false;
   }
 }
