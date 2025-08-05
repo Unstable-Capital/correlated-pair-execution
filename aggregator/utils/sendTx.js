@@ -1,5 +1,5 @@
 import { ethers } from 'ethers';
-import { PK, RPC } from '../../config/walletConfig.js';
+import { SK, RPC } from '../../config/walletConfig.js';
 import { estimateGas, sendTransaction, sendCalls } from 'viem/actions';
 import { walletClient } from '../../config/walletConfig.js';
 
@@ -9,7 +9,7 @@ export async function sendTx(calls, chainId) {
   }
   // Set up provider and signer
   const provider = new ethers.JsonRpcProvider(RPC, chainId);
-  const signer = new ethers.Wallet(PK, provider);
+  const signer = new ethers.Wallet(SK, provider);
 
   let lastHash = '';
 	console.log("calls", calls);
