@@ -3,6 +3,8 @@ import { ethers } from 'ethers';
 import fs from 'fs';
 import { fetchParams } from '../config/signalConfig.js';
 import { rpcUrl } from '../config/rpcConfig.js';
+import { address } from '../config/addressConfig.js';
+import { PK } from '../config/walletConfig.js';
 
 // Placeholder: configure provider, signer, and contract instances
 // const provider = new ethers.providers.JsonRpcProvider(RPC_URL_BASE);
@@ -76,31 +78,51 @@ export async function executeMeanRevertSignal(cleanData) {
   const pct = (rank / ratios.length) * 100;
   console.log(`[Signal] current price ratio=${ratio.toFixed(10)}, percentile=${pct.toFixed(2)}%`);
 
-  // entry / exit logic
-  if (!position) {
-    if (ratio > thresholdHigh) {
-      console.log('➡️ Open LONG wstETH');
-      position = 'long_wsteth';
-      entryRatio = ratio;
-      // TODO: await uniswapContract.swapExactTokensForTokens(...);
-    } else if (ratio < thresholdLow) {
-      console.log('➡️ Open LONG ETH');
-      position = 'long_eth';
-      entryRatio = ratio;
-      // TODO: await lidoContract.deposit(...);
-    }
-  } else {
-    // exit on mean reversion
-    if (position === 'long_wsteth' && ratio <= mu) {
-      console.log('🛑 Close LONG wstETH; ratio reverted to µ');
-      // TODO: await uniswapContract.swapTokensForExactTokens(...);
-      position = null;
-    } else if (position === 'long_eth' && ratio >= mu) {
-      console.log('🛑 Close LONG ETH; ratio reverted to µ');
-      // TODO: await lidoContract.withdraw(...);
-      position = null;
-    }
+  // One sided strategy: long wsteth only
+  // TODO: for a two sided strategy, we need to enable shorting via borrowing
+
+  // Check wether we have a wsteth position
+  position = await checkPosition('base', address.base.wsteth, address.base.weth, PK);
+  console.log(`[Signal] position=${position}`);
+
+  // If we don't have a wsteth long position and the ratio is above threshold, open a long position
+  if (!position && ratio > thresholdHigh) {
+    console.log('➡️ Open LONG wstETH');
+    position = 'long_wsteth';
+    entryRatio = ratio;
+    // TODO: await uniswapContract.swapExactTokensForTokens(...);
+  } else if (position && ratio <= mu) {
+    // If we have a wsteth long position and the ratio is below mean, close the position
+    console.log('➡️ Close LONG wstETH');
+    position = null;
+    // TODO: await uniswapContract.swapExactTokensForTokens(...);
   }
+
+  // // entry / exit logic
+  // if (!position) {
+  //   if (ratio > thresholdHigh) {
+  //     console.log('➡️ Open LONG wstETH');
+  //     position = 'long_wsteth';
+  //     entryRatio = ratio;
+  //     // TODO: await uniswapContract.swapExactTokensForTokens(...);
+  //   } else if (ratio < thresholdLow) {
+  //     console.log('➡️ Open LONG ETH');
+  //     position = 'long_eth';
+  //     entryRatio = ratio;
+  //     // TODO: await lidoContract.deposit(...);
+  //   }
+  // } else {
+  //   // exit on mean reversion
+  //   if (position === 'long_wsteth' && ratio <= mu) {
+  //     console.log('🛑 Close LONG wstETH; ratio reverted to µ');
+  //     // TODO: await uniswapContract.swapTokensForExactTokens(...);
+  //     position = null;
+  //   } else if (position === 'long_eth' && ratio >= mu) {
+  //     console.log('🛑 Close LONG ETH; ratio reverted to µ');
+  //     // TODO: await lidoContract.withdraw(...);
+  //     position = null;
+  //   }
+  // }
 }
 
 /**
