@@ -5,6 +5,7 @@ import { fetchParams } from '../config/signalConfig.js';
 import { rpcUrl } from '../config/rpcConfig.js';
 import { address } from '../config/addressConfig.js';
 import { PK } from '../config/walletConfig.js';
+import { executeSwap } from '../aggregator/swapUtils.js';
 
 // Placeholder: configure provider, signer, and contract instances
 // const provider = new ethers.providers.JsonRpcProvider(RPC_URL_BASE);
@@ -12,10 +13,39 @@ import { PK } from '../config/walletConfig.js';
 // const uniswapContract = new ethers.Contract(UNI_POOL_ADDRESS, UNI_POOL_ABI, signer);
 // const lidoContract    = new ethers.Contract(LIDO_ADDRESS, LIDO_ABI, signer);
 
-let position = null;   // 'long_wsteth' or 'long_eth' or null
+let position = null;   // 'token1', 'token2', or null
 let entryRatio = null; // ratio at entry
 
 let RATIO_FILE = process.env.RATIO_FILE || 'ratioHistory.ndjson';
+
+/**
+ * Determine position based on token balances with 10x threshold
+ * @param {Object} positionData - Object containing token balances and symbols
+ * @returns {string|null|'error'} - Position: 'token1', 'token2', null (neutral), or 'error'
+ */
+function determinePosition(positionData) {
+  const balance1 = parseFloat(positionData.token1Balance);
+  const balance2 = parseFloat(positionData.token2Balance);
+  
+  // Check if both balances are zero (error case)
+  if (balance1 === 0 && balance2 === 0) {
+    console.log("[Position Check] There's an error with position checking or there's no balance for the token pair for the address and chain checked");
+    return 'error'; // Special indicator for error case
+  }
+  
+  // Check if token1 is more than 10x token2
+  if (balance1 > balance2 * 10) {
+    return 'token1';
+  }
+  
+  // Check if token2 is more than 10x token1
+  if (balance2 > balance1 * 10) {
+    return 'token2';
+  }
+  
+  // Neither case - neutral position
+  return null;
+}
 
 /**
  * Compute high/low thresholds and mean from historical ratio distribution.
@@ -78,60 +108,121 @@ export async function executeMeanRevertSignal(cleanData) {
   const pct = (rank / ratios.length) * 100;
   console.log(`[Signal] current price ratio=${ratio.toFixed(10)}, percentile=${pct.toFixed(2)}%`);
 
-  // One sided strategy: long wsteth only
-  // TODO: for a two sided strategy, we need to enable shorting via borrowing
-
   // Check wether we have a wsteth position
-  position = await checkPosition('base', address.base.wsteth, address.base.weth, PK);
-  console.log(`[Signal] position=${position}`);
-
-  // If we don't have a wsteth long position and the ratio is above threshold, open a long position
-  if (!position && ratio > thresholdHigh) {
-    console.log('➡️ Open LONG wstETH');
-    position = 'long_wsteth';
-    entryRatio = ratio;
-    // TODO: await uniswapContract.swapExactTokensForTokens(...);
-  } else if (position && ratio <= mu) {
-    // If we have a wsteth long position and the ratio is below mean, close the position
-    console.log('➡️ Close LONG wstETH');
-    position = null;
-    // TODO: await uniswapContract.swapExactTokensForTokens(...);
+  const positionData = await checkPosition('base', address.base.wsteth, address.base.weth, PK);
+  const newPosition = determinePosition(positionData);
+  
+  // Only update position if we got valid data (not error)
+  if (newPosition !== 'error') {
+    position = newPosition;
   }
+  
+  console.log(`[Signal] position=${position} (${positionData.token1Symbol}: ${positionData.token1Balance}, ${positionData.token2Symbol}: ${positionData.token2Balance})`);
 
-  // // entry / exit logic
-  // if (!position) {
-  //   if (ratio > thresholdHigh) {
-  //     console.log('➡️ Open LONG wstETH');
-  //     position = 'long_wsteth';
-  //     entryRatio = ratio;
-  //     // TODO: await uniswapContract.swapExactTokensForTokens(...);
-  //   } else if (ratio < thresholdLow) {
-  //     console.log('➡️ Open LONG ETH');
-  //     position = 'long_eth';
-  //     entryRatio = ratio;
-  //     // TODO: await lidoContract.deposit(...);
-  //   }
-  // } else {
-  //   // exit on mean reversion
-  //   if (position === 'long_wsteth' && ratio <= mu) {
-  //     console.log('🛑 Close LONG wstETH; ratio reverted to µ');
-  //     // TODO: await uniswapContract.swapTokensForExactTokens(...);
-  //     position = null;
-  //   } else if (position === 'long_eth' && ratio >= mu) {
-  //     console.log('🛑 Close LONG ETH; ratio reverted to µ');
-  //     // TODO: await lidoContract.withdraw(...);
-  //     position = null;
-  //   }
-  // }
+  // entry / exit logic
+  if (!position) {
+    if (ratio > thresholdHigh) {
+      console.log('➡️ Open LONG wstETH (ratio above threshold)');
+      // Swap all token2 (WETH) for token1 (wstETH)
+      try {
+        const swapAmount = ethers.parseUnits(positionData.token2Balance, 18); // Assuming 18 decimals for WETH
+        await executeSwap('base', address.base.weth, address.base.wsteth, swapAmount.toString(), PK, 'kyberswap', '0.3', false, true);
+        
+        // Check position again after swap
+        const updatedPositionData = await checkPosition('base', address.base.wsteth, address.base.weth, PK);
+        const newPosition = determinePosition(updatedPositionData);
+        position = newPosition;
+        
+        // Log whether the resulting position is desired
+        if (newPosition === 'token1') {
+          console.log(`✅ Correct position 'token1' (wstETH) after swap`);
+        } else {
+          console.log(`❌ Incorrect position '${newPosition}' after swap - expected 'token1'`);
+        }
+        console.log(`[Signal] Position after swap: ${position}`);
+      } catch (error) {
+        console.error('[Signal] Failed to execute entry swap:', error);
+      }
+    } else if (ratio < thresholdLow) {
+      console.log('➡️ Open LONG ETH (ratio below threshold)');
+      // Swap all token1 (wstETH) for token2 (WETH)
+      try {
+        const swapAmount = ethers.parseUnits(positionData.token1Balance, 18); // Assuming 18 decimals for wstETH
+        await executeSwap('base', address.base.wsteth, address.base.weth, swapAmount.toString(), PK, 'kyberswap', '0.3', false, true);
+        
+        // Check position again after swap
+        const updatedPositionData = await checkPosition('base', address.base.wsteth, address.base.weth, PK);
+        const newPosition = determinePosition(updatedPositionData);
+        position = newPosition;
+        
+        // Log whether the resulting position is desired
+        if (newPosition === 'token2') {
+          console.log(`✅ Correct position 'token2' (WETH) after swap`);
+        } else {
+          console.log(`❌ Incorrect position '${newPosition}' after swap - expected 'token2'`);
+        }
+        console.log(`[Signal] Position after swap: ${position}`);
+      } catch (error) {
+        console.error('[Signal] Failed to execute entry swap:', error);
+      }
+    }
+  } else {
+    // exit on mean reversion
+    if (position === 'token1' && ratio <= mu) {
+      console.log('🛑 Close LONG wstETH; ratio reverted to µ');
+      // Swap half of wstETH for WETH to return to neutral
+      try {
+        const halfAmount = ethers.parseUnits(positionData.token1Balance, 18) / 2n;
+        await executeSwap('base', address.base.wsteth, address.base.weth, halfAmount.toString(), PK, 'kyberswap', '1.0', false, true);
+        
+        // Check position again after swap
+        const updatedPositionData = await checkPosition('base', address.base.wsteth, address.base.weth, PK);
+        const newPosition = determinePosition(updatedPositionData);
+        position = newPosition;
+        
+        // Log whether the resulting position is desired
+        if (newPosition === null) {
+          console.log(`✅ Correct position 'null' (neutral) after swap`);
+        } else {
+          console.log(`❌ Incorrect position '${newPosition}' after swap - expected 'null' (neutral)`);
+        }
+        console.log(`[Signal] Position after exit swap: ${position}`);
+      } catch (error) {
+        console.error('[Signal] Failed to execute exit swap:', error);
+      }
+    } else if (position === 'token2' && ratio >= mu) {
+      console.log('🛑 Close LONG ETH; ratio reverted to µ');
+      // Swap half of WETH for wstETH to return to neutral
+      try {
+        const halfAmount = ethers.parseUnits(positionData.token2Balance, 18) / 2n;
+        await executeSwap('base', address.base.weth, address.base.wsteth, halfAmount.toString(), PK, 'kyberswap', '1.0', false, true);
+        
+        // Check position again after swap
+        const updatedPositionData = await checkPosition('base', address.base.wsteth, address.base.weth, PK);
+        const newPosition = determinePosition(updatedPositionData);
+        position = newPosition;
+        
+        // Log whether the resulting position is desired
+        if (newPosition === null) {
+          console.log(`✅ Correct position 'null' (neutral) after swap`);
+        } else {
+          console.log(`❌ Incorrect position '${newPosition}' after swap - expected 'null' (neutral)`);
+        }
+        console.log(`[Signal] Position after exit swap: ${position}`);
+      } catch (error) {
+        console.error('[Signal] Failed to execute exit swap:', error);
+      }
+    }
+  }
 }
 
 /**
- * Check user's token balances and compare them.
+ * Check user's token balances and return both balances.
  * @param {string} chain - The blockchain network (e.g., 'mainnet', 'base')
  * @param {string} token1Address - Address of first token
  * @param {string} token2Address - Address of second token  
  * @param {string} userAddress - User's wallet address
- * @returns {Promise<boolean>} - True if token1 balance > token2 balance
+ * @returns {Promise<{token1Balance: string, token2Balance: string, token1Symbol: string, token2Symbol: string}>} - Object with both token balances and symbols
  */
 export async function checkPosition(chain, token1Address, token2Address, userAddress) {
   try {
@@ -171,14 +262,21 @@ export async function checkPosition(chain, token1Address, token2Address, userAdd
     console.log(`[Position Check] ${symbol1} balance: ${balance1Formatted}`);
     console.log(`[Position Check] ${symbol2} balance: ${balance2Formatted}`);
 
-    // Compare balances
-    const isToken1Greater = balance1 > balance2;
-    console.log(`[Position Check] ${symbol1} > ${symbol2}: ${isToken1Greater}`);
-
-    return isToken1Greater;
+    // Return both balances and symbols
+    return {
+      token1Balance: balance1Formatted,
+      token2Balance: balance2Formatted,
+      token1Symbol: symbol1,
+      token2Symbol: symbol2
+    };
 
   } catch (error) {
     console.error('[Position Check] Error checking balances:', error);
-    return false;
+    return {
+      token1Balance: '0',
+      token2Balance: '0',
+      token1Symbol: 'UNKNOWN',
+      token2Symbol: 'UNKNOWN'
+    };
   }
 }

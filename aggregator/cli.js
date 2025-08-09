@@ -1,6 +1,6 @@
 import process from 'process';
 import { Command } from 'commander';
-import { getQuote, swap } from './aggregatorFunctions.js';
+import { getSwapQuote, executeSwap } from './swapUtils.js';
 import { parseAmount } from './utils/parseAmount.js';
 
 const program = new Command();
@@ -18,19 +18,16 @@ program.command('quote')
   .option('-u, --user-address <address>', 'Wallet address for building the swap transaction')
   .option('-s, --slippage <ratio>', 'Slippage tolerance in percent (e.g. 0.3)', '0.3')
   .action(async (opts) => {
-    const extra = {
-      userAddress: opts.userAddress,
-      slippage: opts.slippage
-    };
     try {
-      const quote = await getQuote({
-        protocol: opts.protocol,
-        chain: opts.chain,
-        from: opts.from,
-        to: opts.to,
-        amount: opts.amount,
-        extra
-      });
+      const quote = await getSwapQuote(
+        opts.chain,
+        opts.from,
+        opts.to,
+        opts.amount,
+        opts.userAddress,
+        opts.protocol,
+        opts.slippage
+      );
       console.log(JSON.stringify(quote, null, 2));
     } catch (err) {
       console.error('Error:', err.stack || err);
@@ -50,36 +47,19 @@ program.command('swap')
   .option('-r, --remove-approval', 'Remove existing token approval')
   .option('-k, --approve-token', 'Approve token before swap')
   .action(async (opts) => {
-    // build extra only with necessary fields
-    const extra = {
-      userAddress: opts.userAddress,
-      slippage: opts.slippage
-    };
-    if (opts.removeApproval || opts.approveToken) {
-      extra.eip5792 = {
-        shouldRemoveApproval: Boolean(opts.removeApproval),
-        isTokenApproved: !Boolean(opts.approveToken) // opposite of --approve-token (we assume it's approved if this option is not set)
-      };
-    }
     try {
-      const quote = await getQuote({
-        protocol: opts.protocol,
-        chain: opts.chain,
-        from: opts.from,
-        to: opts.to,
-        amount: opts.amount,
-        extra
-      });
-      const tx = await swap({
-        protocol: opts.protocol,
-        chain: opts.chain,
-        from: opts.from,
-        to: opts.to,
-        amount: opts.amount,
-        rawQuote: quote.rawQuote || quote,
-        extra
-      });
-      console.log(JSON.stringify(tx, null, 2));
+      const swapTx = await executeSwap(
+        opts.chain,
+        opts.from,
+        opts.to,
+        opts.amount,
+        opts.userAddress,
+        opts.protocol,
+        opts.slippage,
+        opts.removeApproval || false,
+        opts.approveToken || false
+      );
+      console.log(JSON.stringify(swapTx, null, 2));
     } catch (err) {
       console.error('Error:', err.stack || err);
       process.exit(1);

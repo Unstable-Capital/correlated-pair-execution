@@ -121,7 +121,7 @@ export async function swap({ tokens, fromAmount, fromAddress, from, rawQuote, ei
 		tokenApprovalAddress: routers[chain],
 	});
 
-	console.log(txs);
+	console.log("transactions: ", txs);
 
 	const tx = await sendTx(txs, chainId[chain]);
 

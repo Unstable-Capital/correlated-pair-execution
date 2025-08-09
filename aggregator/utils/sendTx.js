@@ -12,7 +12,7 @@ export async function sendTx(calls, chainId) {
   const signer = new ethers.Wallet(SK, provider);
 
   let lastHash = '';
-	console.log("calls", calls);
+	console.log("calls: ", calls);
   for (const call of calls) {
     const { to, data, value } = call;
     if (typeof to !== 'string' || data == '0x') {
