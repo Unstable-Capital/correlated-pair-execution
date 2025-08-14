@@ -1,8 +1,8 @@
 # FILES
-All files are append only. `SWAP_FILE` and `LIDO_FILE` are intended as raw data collection with original timestamps. `CLEAN_FILE` is intended as a log with data aggregated by and timestamps rounded to the nearest latest minute. `CLEAN_FILE` may also contain duplicated records, because minute-level aggregated data can be updated during the minute, for example, when a new Swap arrives.
-- `SWAP_FILE`: contains indexed historical Swap events from TheGraph and Swap events from WebSocket (so variables aren't exactly the same but the variables needed for analysis are always present)
+All files are append only. `swapFilePath` and `LIDO_FILE` are intended as raw data collection with original timestamps. `cleanFilePath` is intended as a log with data aggregated by and timestamps rounded to the nearest latest minute. `cleanFilePath` may also contain duplicated records, because minute-level aggregated data can be updated during the minute, for example, when a new Swap arrives.
+- `swapFilePath`: contains indexed historical Swap events from TheGraph and Swap events from WebSocket (so variables aren't exactly the same but the variables needed for analysis are always present)
 - `LIDO_FILE`: contains indexed historical Lido Transfer events from TheGraph and `getTotalShares()` and `getTotalEthers()` calls from the Lido contract on each minute and on each Swap event.
-- `CLEAN_FILE`: contains cleaned historical Swap and Lido data aggregated over each minute and then merged. If a minute doesn't contain a Swap, price is taken from the latest minute with data and volume are set to zero. If a minute doesn't contain a Lido record (either Transfer from historical data or `get` calls from Lido contract collected on each minute and on Swap), price and amount are all taken from the latest minute with data.
+- `cleanFilePath`: contains cleaned historical Swap and Lido data aggregated over each minute and then merged. If a minute doesn't contain a Swap, price is taken from the latest minute with data and volume are set to zero. If a minute doesn't contain a Lido record (either Transfer from historical data or `get` calls from Lido contract collected on each minute and on Swap), price and amount are all taken from the latest minute with data.
 
 ## Sample configuration and offline tests
 

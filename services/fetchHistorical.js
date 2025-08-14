@@ -1,12 +1,12 @@
 import fs from 'fs';
-import { subgraphUrl, poolAddress, fetchParams, fields } from '../config/historicalConfig.js';
+import { subgraphUrl, fetchParams, fields } from '../config/historicalConfig.js';
 import { request, gql } from "graphql-request";
 
 /**
  * Fetches a single page of swaps from The Graph,
  * filtering for swaps with timestamp >= timestampGte.
  */
-async function fetchSwaps(skip, first, timestampGte) {
+async function fetchSwaps(skip, first, timestampGte, poolAddress) {
   const query = gql`
     query swaps(
       $first: Int!,
@@ -37,8 +37,8 @@ async function fetchSwaps(skip, first, timestampGte) {
  *
  * @param {string} filePath Output file path (NDJSON—one JSON object per line)
  */
-export async function fetchHistorical(filePath) {
-  const { first, timeWindowDays, threads } = fetchParams;
+export async function fetchHistorical(filePath, poolAddress, timeWindowDays) {
+  const { first, threads } = fetchParams;
   const now = Math.floor(Date.now() / 1000);
   const timestampGte = now - timeWindowDays * 24 * 3600;
 
@@ -56,7 +56,7 @@ export async function fetchHistorical(filePath) {
       const mySkip = skip;
       skip += first;
       console.log(`[FetchHistorical] Worker ${workerId} fetching skip=${mySkip}`);
-      const batch = await fetchSwaps(mySkip, first, timestampGte);
+      const batch = await fetchSwaps(mySkip, first, timestampGte, poolAddress);
       if (!batch || batch.length === 0) break;
       allSwaps.push(...batch);
     }

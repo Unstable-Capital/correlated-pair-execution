@@ -1,11 +1,11 @@
-import { wsUrl, poolAddress, poolAbi } from "../config/websocketConfig.js";
+import { wsUrl, poolAbi } from "../config/websocketConfig.js";
 import { WebSocketProvider, Contract } from "ethers";
 
 /**
  * Subscribes to Uniswap Swap events via WebSocket.
  * @param {Function} onSwap - callback invoked with a parsed swap object
  */
-export async function subscribeSwaps(onSwap) {
+export async function subscribeSwaps(onSwap, poolAddress) {
   // Create a WebSocket provider
   const provider = new WebSocketProvider(wsUrl);
 
@@ -19,7 +19,7 @@ export async function subscribeSwaps(onSwap) {
     });
     provider.websocket.on("close", () => {
       console.warn("WS closed — reconnecting in 1s…");
-      setTimeout(() => subscribeSwaps(onSwap), 1000);
+      setTimeout(() => subscribeSwaps(onSwap, poolAddress), 1000);
     });
   } else {
     console.warn(

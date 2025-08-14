@@ -54,8 +54,8 @@ async function fetchTransfers(skip, first, timestampGte) {
  * Stops once a batch is empty or all returned items have blockTime < threshold
  * @param {string} outFile path to output ndjson file
  */
-export async function fetchHistoricalLido(outFile) {
-  const { first, threads, timeWindowDays } = fetchParams;
+export async function fetchHistoricalLido(outFile, timeWindowDays) {
+  const { first, threads } = fetchParams;
   const now = Math.floor(Date.now() / 1000);
   const timestampGte = now - timeWindowDays * 24 * 3600;
   console.log(

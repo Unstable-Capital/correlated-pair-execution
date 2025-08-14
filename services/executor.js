@@ -6,20 +6,22 @@ import { JsonRpcProvider, Contract } from 'ethers';
 import { rpcUrl, lidoAddress, lidoImplAbi } from '../config/rpcConfig.js';
 import { fetchParams    } from "../config/historicalConfig.js";
 
-const CLEAN_FILE = process.env.CLEAN_FILE || path.join(process.cwd(), 'cleanHistory.ndjson');
 const LIDO_FILE = process.env.LIDO_FILE || path.join(process.cwd(), 'lidoHistory.ndjson');
-const SWAP_FILE = process.env.SWAP_FILE || path.join(process.cwd(), 'history.ndjson');
 
 export class Executor extends EventEmitter {
   /**
    * @param {Array<Object>} swaps             shared swap history array
-   * @param {Array<Object>} lido              shared Lido price history
+   * @param {Array<Object>} lido              shared Lido price history (can be empty array)
    * @param {Function}      signalFn          (data, swap) => void
+   * @param {Object}        config            configuration object with requireLido flag
    */
-  constructor(swaps, lido, signalFn) {
+  constructor(swaps, lido, signalFn, config) {
     super();
+    this.config = config;
+    this.requireLido = config.requireLido;
+    
     console.log(
-      `[Executor] Initializing with ${swaps.length} swaps and ${lido.length} Lido records`
+      `[Executor] Initializing with ${swaps.length} swaps and ${lido.length} Lido records. Lido required: ${this.requireLido}`
     );
 
     this.data = { swaps, lido };
@@ -27,7 +29,13 @@ export class Executor extends EventEmitter {
 
     this.newLido = null; // will hold the latest fetched Lido snapshot
     this.lido = null; // lido contract
-    this.ready = this.initLido();
+    
+    if (this.requireLido) {
+      this.ready = this.initLido();
+    } else {
+      // No need to wait for anything in non-Lido mode
+      this.ready = null;
+    }
 
     // initial merge of minute-by-minute data
     this.cleanData = this.buildCleanData(this.data.swaps, this.data.lido);
@@ -35,10 +43,12 @@ export class Executor extends EventEmitter {
     // update raw data --> update clean data --> produce signal
     this.on('newSwap', async swap => {
       await this.updateSwapData(swap);
-      await this.ready;
-      await this.updateLidoData(swap.timestamp);
+      if (this.requireLido) {
+        await this.ready;
+        await this.updateLidoData(swap.timestamp);
+      }
       this.updateCleanForSwap(swap);
-      this.signalFn(this.cleanData);
+      this.signalFn(this.cleanData, this.requireLido, this.config);
     });
 
     const now = Date.now();
@@ -53,6 +63,8 @@ export class Executor extends EventEmitter {
 
   /** Initialize Lido contract and fetch initial snapshot */
   async initLido() {
+    if (!this.requireLido) return;
+    
     const provider = new JsonRpcProvider(rpcUrl['mainnet']);
     this.lido = new Contract(lidoAddress, lidoImplAbi, provider);
     const now = Math.floor(Date.now() / 1000); // round milliseconds to whole seconds
@@ -72,7 +84,7 @@ export class Executor extends EventEmitter {
     this.removeOlderThanCutoff(this.data.swaps);
 
     // append the new swap to the file (file is not truncated to 7 days of data but keeps growing)
-    fs.appendFileSync(SWAP_FILE, JSON.stringify(swap) + os.EOL, 'utf8');
+    fs.appendFileSync(this.config.swapFilePath, JSON.stringify(swap) + os.EOL, 'utf8');
     console.log(
       `[Executor] newSwap @ ${swap.timestamp} pushed to memory and file`
     );
@@ -80,6 +92,8 @@ export class Executor extends EventEmitter {
 
   /** Fetch Lido on-chain, store snapshot in memory and file */
   async updateLidoData(timestamp) {
+    if (!this.requireLido) return;
+    
     const [pooled, shares] = await Promise.all([
       this.lido.getTotalPooledEther(),
       this.lido.getTotalShares()
@@ -112,14 +126,17 @@ export class Executor extends EventEmitter {
       const m = Math.floor(s.timestamp / 60) * 60;
       (swapBuckets[m] = swapBuckets[m] || []).push(s); // push the swap data to the bucket; if no bucket exists, initialize with empty array
     });
+    
     const lidoBuckets = {};
-    lido.forEach(r => {
-      const m = Math.floor(r.timestamp / 60) * 60;
-      (lidoBuckets[m] = lidoBuckets[m] || []).push(r);
-    });
+    if (this.requireLido) {
+      lido.forEach(r => {
+        const m = Math.floor(r.timestamp / 60) * 60;
+        (lidoBuckets[m] = lidoBuckets[m] || []).push(r);
+      });
+    }
 
     const swapKeys = Object.keys(swapBuckets).map(Number);
-    const lidoKeys = Object.keys(lidoBuckets).map(Number);
+    const lidoKeys = this.requireLido ? Object.keys(lidoBuckets).map(Number) : [];
     if (!swapKeys.length && !lidoKeys.length) return [];
     const startMin = Math.min(...swapKeys, ...lidoKeys);
     const nowMin = Math.floor(Date.now() / 1000 / 60) * 60;
@@ -130,6 +147,8 @@ export class Executor extends EventEmitter {
 
     const clean = [];
     let lastSwapRec = null;
+    let lastLidoRec = null;
+    
     allMinutes.forEach(minTs => {
       // for swap, if the minute has data, aggregate amount0, amount1, amountUSD, and calculate price as sum of absolute values of one amount0 divided by that of amount1
       // if the minute has no data, use the last known record's price but fill other variables with 0 (because there's no volume)
@@ -141,24 +160,32 @@ export class Executor extends EventEmitter {
       // for Lido, if the minute has data, take totalPooledEther and totalShares as average value of all such occurrences in the minute
       // lido price = average total shares / average total pooled ether
       // if the minute has no data, use the last known record's values (for price, average total shares, and average total pooled ether), or 0 if there's no last known record
-      const lidoRec = lidoBuckets[minTs]
-        ? this.aggregateLidoMinute(minTs, lidoBuckets[minTs])
-        : { timestamp: minTs, totalPooledEther: lastSwapRec?.totalPooledEther || 0, totalShares: lastSwapRec?.totalShares || 0, lidoPrice: lastSwapRec?.lidoPrice || 0 };
+      let lidoRec;
+      if (this.requireLido) {
+        lidoRec = lidoBuckets[minTs]
+          ? this.aggregateLidoMinute(minTs, lidoBuckets[minTs])
+          : { timestamp: minTs, totalPooledEther: lastLidoRec?.totalPooledEther || 0, totalShares: lastLidoRec?.totalShares || 0, lidoPrice: lastLidoRec?.lidoPrice || 0 };
+      } else {
+        // In non-Lido mode, don't include Lido fields at all
+        lidoRec = {};
+      }
+      
       const rec = { ...swapRec, ...lidoRec };
       clean.push(rec);
       lastSwapRec = rec;
+      if (this.requireLido) lastLidoRec = rec;
     });
 
     console.log(
       `[Executor] Clean data built in memory: ${clean.length} entries from ` +
-      `${swaps.length} swaps & ${lido.length} Lido records`
+      `${swaps.length} swaps & ${this.requireLido ? lido.length : 0} Lido records`
     );
 
-    fs.writeFileSync(CLEAN_FILE, '', 'utf8');
+    fs.writeFileSync(this.config.cleanFilePath, '', 'utf8');
     clean.forEach(entry =>
-      fs.appendFileSync(CLEAN_FILE, JSON.stringify(entry) + os.EOL, 'utf8')
+      fs.appendFileSync(this.config.cleanFilePath, JSON.stringify(entry) + os.EOL, 'utf8')
     );
-    console.log(`[Executor] Wrote clean data to ${CLEAN_FILE}.`);
+    console.log(`[Executor] Wrote clean data to ${this.config.cleanFilePath}.`);
     
     return clean;
   }
@@ -170,11 +197,16 @@ export class Executor extends EventEmitter {
       s => Math.floor(s.timestamp / 60) * 60 === m
     );
     const swapRec = this.aggregateMinute(m, swapBucket);
-    const lidoRec = {  // this is updated whenever updateLidoData is called (on swap and every minute)
-      totalPooledEther: this.newLido.totalPooledEther, 
-      totalShares: this.newLido.totalShares, 
-      lidoPrice: this.newLido.lidoPrice
-    };
+    
+    let lidoRec = {};
+    if (this.requireLido && this.newLido) {
+      lidoRec = {  // this is updated whenever updateLidoData is called (on swap and every minute)
+        totalPooledEther: this.newLido.totalPooledEther, 
+        totalShares: this.newLido.totalShares, 
+        lidoPrice: this.newLido.lidoPrice
+      };
+    }
+    
     const rec = { ...swapRec, ...lidoRec };
 
     // in-memory: replace or push
@@ -186,7 +218,7 @@ export class Executor extends EventEmitter {
     this.removeOlderThanCutoff(this.cleanData);
 
     // on-disk: append only
-    fs.appendFileSync(CLEAN_FILE, JSON.stringify(rec) + os.EOL, 'utf8');
+    fs.appendFileSync(this.config.cleanFilePath, JSON.stringify(rec) + os.EOL, 'utf8');
 
     console.log(
       '[Executor] After updateCleanForSwap, cleanData length =',
@@ -195,7 +227,7 @@ export class Executor extends EventEmitter {
   }
 
   removeOlderThanCutoff(data) {
-    const windowSecs = fetchParams.timeWindowDays * 24 * 3600;
+    const windowSecs = this.config.timeWindowDays * 24 * 3600;
     const cutoff = Math.floor(Date.now() / 1000) - windowSecs;
     const firstInRange = data.findIndex(s => s.timestamp >= cutoff);
     if (firstInRange > 0) data.splice(0, firstInRange);
@@ -204,8 +236,9 @@ export class Executor extends EventEmitter {
 
   // on every minute: update clean data using the latest Lido snapshot and carry swap data from the latest minute forward
   updateCleanOnMinute() {
-    // clock-aligned tick without new swap: use last swap data and this.newLido
-    const m = Math.floor(this.newLido.timestamp / 60) * 60;
+    const nowMs = Date.now();
+    const m = Math.floor(nowMs / 1000 / 60) * 60;
+    
     // get last clean entry for swap fields
     const last = this.cleanData[this.cleanData.length - 1] || {};
     const swapRec = { // only copy over price because no real volume incurred in data carried over
@@ -216,7 +249,12 @@ export class Executor extends EventEmitter {
       lastMidPrice: last.lastMidPrice || 0,
       price: last.price || 0
     };
-    const lidoRec = this.newLido;
+    
+    let lidoRec = {};
+    if (this.requireLido && this.newLido) {
+      lidoRec = this.newLido;
+    }
+
     const rec = { ...swapRec, ...lidoRec };
 
     // in-memory: replace or push
@@ -225,21 +263,24 @@ export class Executor extends EventEmitter {
     else this.cleanData.push(rec);
 
     // on-disk: append only
-    fs.appendFileSync(CLEAN_FILE, JSON.stringify(rec) + os.EOL, 'utf8');
+    fs.appendFileSync(this.config.cleanFilePath, JSON.stringify(rec) + os.EOL, 'utf8');
 
-    console.log(`[Executor] Clean data in memory and file updated on minute @${m}`);
+    const mode = this.requireLido ? 'Lido mode' : 'non-Lido mode';
+    console.log(`[Executor] Clean data in memory and file updated on minute @${m} (${mode})`);
   }
 
   /** Handle clock-aligned ticks: fetch Lido and backfill clean data */
   async handleMinuteTick() {
     // update raw data --> update clean data --> produce signal
-    await this.ready;
-    const nowMs = Date.now();
-    // align to the nearest whole minute
-    const nowMin = Math.floor(nowMs / 1000 / 60) * 60;
-    await this.updateLidoData(nowMin);
+    if (this.requireLido) {
+      await this.ready;
+      const nowMs = Date.now();
+      // align to the nearest whole minute
+      const nowMin = Math.floor(nowMs / 1000 / 60) * 60;
+      await this.updateLidoData(nowMin);
+    }
     this.updateCleanOnMinute();
-    this.signalFn(this.cleanData);
+    this.signalFn(this.cleanData, this.requireLido, this.config);
   }
   
   /** Aggregate Lido records within a minute */
