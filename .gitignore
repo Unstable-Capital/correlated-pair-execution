@@ -2,6 +2,8 @@
 
 # Ignore all JSON files…
 *.json
+*.ndjson
+*.txt
 
 # …but explicitly keep these two
 !package.json
