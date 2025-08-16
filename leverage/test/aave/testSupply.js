@@ -1,5 +1,5 @@
-import { aaveSupply } from '../index.js';
-import { address } from '../../config/addressConfig.js';
+import { aaveSupply } from '../../aave.js';
+import { address } from '../../../config/addressConfig.js';
 
 // Example usage with your sample data
 async function testAaveSupply() {

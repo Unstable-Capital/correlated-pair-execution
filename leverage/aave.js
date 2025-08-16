@@ -74,3 +74,48 @@ export async function aaveSupply({
     throw error;
   }
 }
+
+/**
+ * Withdraw tokens from Aave
+ * @param {Object} params
+ * @param {string} params.asset - Token address to withdraw
+ * @param {string|number} params.amount - Amount to withdraw (human readable, e.g., "0.1" or 0.1)
+ * @param {string} params.to - Address to receive the withdrawn tokens (default: signer address)
+ * @returns {Promise<string>} Transaction hash
+ */
+export async function aaveWithdraw({
+  asset,
+  amount,
+  to = null
+}) {
+  // Default to signer address if no 'to' address specified
+  const withdrawTo = to || signer.address;
+
+  // Get token decimals and convert amount to wei
+  const tokenContract = new ethers.Contract(asset, erc20Abi, signer);
+  const decimals = await tokenContract.decimals();
+  const amountInWei = ethers.parseUnits(amount.toString(), decimals);
+  
+  console.log(`[Aave Withdraw] Token decimals: ${decimals}`);
+  console.log(`[Aave Withdraw] Input amount: ${amount}`);
+  console.log(`[Aave Withdraw] Amount in wei: ${amountInWei.toString()}`);
+  console.log(`[Aave Withdraw] Withdrawing to: ${withdrawTo}`);
+
+  try {
+    // Withdraw tokens from Aave (no approval needed for withdrawals)
+    console.log('[Aave Withdraw] Withdrawing tokens from Aave...');
+    const withdrawTx = await aavePool.withdraw(asset, amountInWei, withdrawTo);
+    console.log('[Aave Withdraw] Withdraw transaction sent:', withdrawTx.hash);
+    
+    // Wait for withdrawal confirmation
+    const withdrawReceipt = await withdrawTx.wait();
+    console.log('[Aave Withdraw] Withdrawal confirmed in block:', withdrawReceipt.blockNumber);
+
+    console.log('[Aave Withdraw] Aave withdrawal completed successfully!');
+    return withdrawReceipt.hash;
+    
+  } catch (error) {
+    console.error('[Aave Withdraw] Error in Aave withdrawal process:', error);
+    throw error;
+  }
+}
