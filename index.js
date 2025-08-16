@@ -8,6 +8,7 @@ import { subscribeSwaps  } from "./services/subscribeSwap.js";
 import { Executor       } from "./services/executor.js";
 import { executeMeanRevertSignal } from "./services/meanRevertSignal.js";
 import { rpcUrl } from "./config/rpcConfig.js";
+import { erc20Abi } from "./config/rpcConfig.js";
 
 // where we persist our history
 const LIDO_FILE = process.env.LIDO_FILE || path.join(__dirname, "lidoHistory.ndjson");
@@ -96,14 +97,7 @@ async function main() {
   // Initialize token contracts for position checking
   const { JsonRpcProvider, Contract } = await import('ethers');
   const provider = new JsonRpcProvider(rpcUrl[config.chain]);
-  
-  // Basic ERC20 ABI for balanceOf and decimals
-  const erc20Abi = [
-    'function balanceOf(address owner) view returns (uint256)',
-    'function decimals() view returns (uint8)',
-    'function symbol() view returns (string)'
-  ];
-  
+
   const token1Contract = new Contract(config.token1, erc20Abi, provider);
   const token2Contract = new Contract(config.token2, erc20Abi, provider);
   

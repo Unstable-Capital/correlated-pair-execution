@@ -1,0 +1,20 @@
+import { aaveSupply } from '../index.js';
+import { address } from '../../config/addressConfig.js';
+
+// Example usage with your sample data
+async function testAaveSupply() {
+  try {
+    const result = await aaveSupply({
+      asset: address.base.wsteth, // WSTETH
+      amount: '0.0001', // 0.0001 WSTETH
+      approve: true, // Include approval transaction
+      referralCode: 0 // Referral code
+    });
+    
+    console.log('Supply transaction successful! Hash:', result);
+  } catch (error) {
+    console.error('Error supplying to Aave:', error);
+  }
+}
+
+testAaveSupply();

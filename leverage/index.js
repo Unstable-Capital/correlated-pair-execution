@@ -1,0 +1,76 @@
+import { ethers } from "ethers";
+import { address } from "../config/addressConfig.js";
+import { RPC, SK } from "../config/walletConfig.js";
+import { chainId } from "../config/chainIdConfig.js";
+import { aavePoolProxyImplAbi, erc20Abi } from "../config/rpcConfig.js";
+
+// TODO: chainId hardcoded to base for now, make it generic
+const provider = new ethers.JsonRpcProvider(RPC, chainId.base);
+const signer = new ethers.Wallet(SK, provider);
+
+// Create contract instances
+const poolProxyAddress = address.base?.aave?.poolProxy;
+if (!poolProxyAddress) {
+  throw new Error('Aave pool proxy not configured for base chain');
+}
+const aavePool = new ethers.Contract(poolProxyAddress, aavePoolProxyImplAbi, signer);
+
+/**
+ * Supply tokens to Aave with optional approval
+ * @param {Object} params
+ * @param {string} params.asset - Token address to supply
+ * @param {string|number} params.amount - Amount to supply (human readable, e.g., "0.1" or 0.1)
+ * @param {boolean} params.approve - Whether to include approval transaction
+ * @param {string} params.referralCode - Referral code (default: 0)
+ * @returns {Promise<string>} Transaction hash
+ */
+export async function aaveSupply({
+  asset,
+  amount,
+  approve = true,
+  referralCode = 0
+}) {
+  const tokenContract = new ethers.Contract(asset, erc20Abi, signer);
+
+  // Get token decimals and convert amount to wei
+  const decimals = await tokenContract.decimals();
+  const amountInWei = ethers.parseUnits(amount.toString(), decimals);
+  
+  console.log(`[Aave Supply] Token decimals: ${decimals}`);
+  console.log(`[Aave Supply] Input amount: ${amount}`);
+  console.log(`[Aave Supply] Amount in wei: ${amountInWei.toString()}`);
+
+  let lastHash = '';
+
+  try {
+    // Step 1: Approve token spending (if needed)
+    if (approve) {
+      console.log('[Aave Supply] Approving token spending...');
+      const approveTx = await tokenContract.approve(poolProxyAddress, amountInWei);
+      console.log('[Aave Supply] Approval transaction sent:', approveTx.hash);
+      
+      // Wait for approval confirmation
+      const approveReceipt = await approveTx.wait();
+      console.log('[Aave Supply] Approval confirmed in block:', approveReceipt.blockNumber);
+      lastHash = approveReceipt.hash;
+    }
+
+    // Step 2: Supply tokens to Aave
+    console.log('[Aave Supply] Supplying tokens to Aave...');
+    const supplyTx = await aavePool.supply(asset, amountInWei, signer.address, referralCode);
+    console.log('[Aave Supply] Supply transaction sent:', supplyTx.hash);
+    
+    // Wait for supply confirmation
+    const supplyReceipt = await supplyTx.wait();
+    console.log('[Aave Supply] Supply confirmed in block:', supplyReceipt.blockNumber);
+    lastHash = supplyReceipt.hash;
+
+    console.log('[Aave Supply] Aave supply completed successfully!');
+    return lastHash;
+    
+  } catch (error) {
+    console.error('[Aave Supply] Error in Aave supply process:', error);
+    console.error('[Aave Supply] Last successful transaction hash:', lastHash || 'None');
+    throw error;
+  }
+}

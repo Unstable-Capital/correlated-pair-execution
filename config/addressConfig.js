@@ -10,6 +10,10 @@ export const address = {
     usds: "0x820C137fa70C8691f0e44Dc420a5e53c168921Dc",
   
     cbbtc: "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf",
+
+    aave: {
+      poolProxy: "0xA238Dd80C259a72e81d7e4664a9801593F98d1c5"
+    }
   },
   mainnet: {
     weth: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",

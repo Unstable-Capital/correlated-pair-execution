@@ -1,5 +1,5 @@
 import { encodeFunctionData } from 'viem';
-import { tokenApprovalAbi } from '../constants.js';
+import { erc20Abi } from '../../config/rpcConfig.js';
 
 // fromAddress: `0x${string}`;
 // routerAddress: `0x${string}`;
@@ -40,7 +40,7 @@ export function getTxs({
 				from: txObj.from,
 				to: fromTokenAddress,
 				data: encodeFunctionData({
-					abi: tokenApprovalAbi,
+					abi: erc20Abi,
 					functionName: 'approve',
 					args: [tokenApprovalAddress, 0n]
 				})
@@ -52,7 +52,7 @@ export function getTxs({
 				from: txObj.from,
 				to: fromTokenAddress,
 				data: encodeFunctionData({
-					abi: tokenApprovalAbi,
+					abi: erc20Abi,
 					functionName: 'approve',
 					args: [tokenApprovalAddress, fromAmount]
 				})
