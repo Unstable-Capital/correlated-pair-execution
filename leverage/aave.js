@@ -119,3 +119,53 @@ export async function aaveWithdraw({
     throw error;
   }
 }
+
+/**
+ * Borrow tokens from Aave
+ * @param {Object} params
+ * @param {string} params.asset - Token address to borrow
+ * @param {string|number} params.amount - Amount to borrow (human readable, e.g., "0.1" or 0.1)
+ * @param {number} params.interestRateMode - Interest rate mode: 1 for stable, 2 for variable (default: 2)
+ * @param {string} params.referralCode - Referral code (default: 0)
+ * @param {string} params.onBehalfOf - Address to borrow on behalf of (default: signer address)
+ * @returns {Promise<string>} Transaction hash
+ */
+export async function aaveBorrow({
+  asset,
+  amount,
+  interestRateMode = 2, // TODO: is 1 for stable and 2 for variable? Need to understand this better
+  referralCode = 0,
+  onBehalfOf = null
+}) {
+  // Default to signer address if no onBehalfOf address specified
+  const borrowOnBehalfOf = onBehalfOf || signer.address;
+
+  // Get token decimals and convert amount to wei
+  const tokenContract = new ethers.Contract(asset, erc20Abi, signer);
+  const decimals = await tokenContract.decimals();
+  const amountInWei = ethers.parseUnits(amount.toString(), decimals);
+  
+  console.log(`[Aave Borrow] Token decimals: ${decimals}`);
+  console.log(`[Aave Borrow] Input amount: ${amount}`);
+  console.log(`[Aave Borrow] Amount in wei: ${amountInWei.toString()}`);
+  console.log(`[Aave Borrow] Interest rate mode: ${interestRateMode === 1 ? 'Stable' : 'Variable'}`);
+  console.log(`[Aave Borrow] Borrowing on behalf of: ${borrowOnBehalfOf}`);
+
+  try {
+    // Borrow tokens from Aave (no approval needed for borrowing)
+    console.log('[Aave Borrow] Borrowing tokens from Aave...');
+    const borrowTx = await aavePool.borrow(asset, amountInWei, interestRateMode, referralCode, borrowOnBehalfOf);
+    console.log('[Aave Borrow] Borrow transaction sent:', borrowTx.hash);
+    
+    // Wait for borrow confirmation
+    const borrowReceipt = await borrowTx.wait();
+    console.log('[Aave Borrow] Borrow confirmed in block:', borrowReceipt.blockNumber);
+
+    console.log('[Aave Borrow] Aave borrow completed successfully!');
+    return borrowReceipt.hash;
+    
+  } catch (error) {
+    console.error('[Aave Borrow] Error in Aave borrow process:', error);
+    throw error;
+  }
+}
