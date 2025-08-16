@@ -79,7 +79,7 @@ export async function aaveSupply({
  * Withdraw tokens from Aave
  * @param {Object} params
  * @param {string} params.asset - Token address to withdraw
- * @param {string|number} params.amount - Amount to withdraw (human readable, e.g., "0.1" or 0.1)
+ * @param {string|number} params.amount - Amount to withdraw (human readable, e.g., "0.1" or 0.1, or "max" for full withdrawal)
  * @param {string} params.to - Address to receive the withdrawn tokens (default: signer address)
  * @returns {Promise<string>} Transaction hash
  */
@@ -91,14 +91,22 @@ export async function aaveWithdraw({
   // Default to signer address if no 'to' address specified
   const withdrawTo = to || signer.address;
 
-  // Get token decimals and convert amount to wei
-  const tokenContract = new ethers.Contract(asset, erc20Abi, signer);
-  const decimals = await tokenContract.decimals();
-  const amountInWei = ethers.parseUnits(amount.toString(), decimals);
+  // Determine the amount to withdraw
+  let amountInWei;
+  if (amount === "max" || amount === "MAX") {
+    // Use max uint256 value for full withdrawal
+    amountInWei = ethers.MaxUint256;
+    console.log(`[Aave Withdraw] Withdrawing maximum amount (full balance)`);
+  } else {
+    // Get token decimals and convert amount to wei
+    const tokenContract = new ethers.Contract(asset, erc20Abi, signer);
+    const decimals = await tokenContract.decimals();
+    amountInWei = ethers.parseUnits(amount.toString(), decimals);
+    console.log(`[Aave Withdraw] Token decimals: ${decimals}`);
+    console.log(`[Aave Withdraw] Input amount: ${amount}`);
+    console.log(`[Aave Withdraw] Amount in wei: ${amountInWei.toString()}`);
+  }
   
-  console.log(`[Aave Withdraw] Token decimals: ${decimals}`);
-  console.log(`[Aave Withdraw] Input amount: ${amount}`);
-  console.log(`[Aave Withdraw] Amount in wei: ${amountInWei.toString()}`);
   console.log(`[Aave Withdraw] Withdrawing to: ${withdrawTo}`);
 
   try {
@@ -166,6 +174,75 @@ export async function aaveBorrow({
     
   } catch (error) {
     console.error('[Aave Borrow] Error in Aave borrow process:', error);
+    throw error;
+  }
+}
+
+/**
+ * Repay borrowed tokens to Aave
+ * @param {Object} params
+ * @param {string} params.asset - Token address to repay
+ * @param {string|number} params.amount - Amount to repay (human readable, e.g., "0.1" or 0.1, or "max" for full repayment)
+ * @param {number} params.interestRateMode - Interest rate mode: 1 for stable, 2 for variable (default: 2)
+ * @param {string} params.onBehalfOf - Address to repay on behalf of (default: signer address)
+ * @returns {Promise<string>} Transaction hash
+ */
+export async function aaveRepay({
+  asset,
+  amount = "max", // Default to max repayment
+  interestRateMode = 2, // 1 = stable, 2 = variable
+  onBehalfOf = null
+}) {
+  // Default to signer address if no onBehalfOf address specified
+  const repayOnBehalfOf = onBehalfOf || signer.address;
+
+  // Determine the amount to repay
+  let amountInWei;
+  if (amount === "max" || amount === "MAX") {
+    // Use max uint256 value for full repayment
+    amountInWei = ethers.MaxUint256;
+    console.log(`[Aave Repay] Repaying maximum amount (full debt)`);
+  } else {
+    // Get token decimals and convert amount to wei
+    const tokenContract = new ethers.Contract(asset, erc20Abi, signer);
+    const decimals = await tokenContract.decimals();
+    amountInWei = ethers.parseUnits(amount.toString(), decimals);
+    console.log(`[Aave Repay] Token decimals: ${decimals}`);
+    console.log(`[Aave Repay] Input amount: ${amount}`);
+    console.log(`[Aave Repay] Amount in wei: ${amountInWei.toString()}`);
+  }
+  
+  console.log(`[Aave Repay] Interest rate mode: ${interestRateMode === 1 ? 'Stable' : 'Variable'}`);
+  console.log(`[Aave Repay] Repaying on behalf of: ${repayOnBehalfOf}`);
+
+  try {
+    // Repay tokens to Aave (approval needed for the token being repaid)
+    console.log('[Aave Repay] Repaying tokens to Aave...');
+    
+    // First approve the pool to spend the tokens for repayment
+    const tokenContract = new ethers.Contract(asset, erc20Abi, signer);
+    console.log('[Aave Repay] Approving token spending for repayment...');
+    const approveTx = await tokenContract.approve(poolProxyAddress, amountInWei);
+    console.log('[Aave Repay] Approval transaction sent:', approveTx.hash);
+    
+    // Wait for approval confirmation
+    const approveReceipt = await approveTx.wait();
+    console.log('[Aave Repay] Approval confirmed in block:', approveReceipt.blockNumber);
+
+    // Now execute the repayment
+    console.log('[Aave Repay] Executing repayment...');
+    const repayTx = await aavePool.repay(asset, amountInWei, interestRateMode, repayOnBehalfOf);
+    console.log('[Aave Repay] Repay transaction sent:', repayTx.hash);
+    
+    // Wait for repay confirmation
+    const repayReceipt = await repayTx.wait();
+    console.log('[Aave Repay] Repay confirmed in block:', repayReceipt.blockNumber);
+
+    console.log('[Aave Repay] Aave repayment completed successfully!');
+    return repayReceipt.hash;
+    
+  } catch (error) {
+    console.error('[Aave Repay] Error in Aave repayment process:', error);
     throw error;
   }
 }
