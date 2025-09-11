@@ -2,7 +2,7 @@ import { ethers } from "ethers";
 import { address } from "../config/addressConfig.js";
 import { RPC, SK } from "../config/walletConfig.js";
 import { chainId } from "../config/chainIdConfig.js";
-import { aavePoolProxyImplAbi, erc20Abi } from "../config/rpcConfig.js";
+import { aavePoolProxyImplAbi, erc20Abi, aaveAddressesProviderAbi, aavePoolDataProviderAbi, aavePriceOracleAbi } from "../config/rpcConfig.js";
 
 // TODO: chainId hardcoded to base for now, make it generic
 const provider = new ethers.JsonRpcProvider(RPC, chainId.base);
@@ -14,6 +14,49 @@ if (!poolProxyAddress) {
   throw new Error('Aave pool proxy not configured for base chain');
 }
 const aavePool = new ethers.Contract(poolProxyAddress, aavePoolProxyImplAbi, signer);
+
+/**
+ * Initialize Aave contracts for a given pool proxy address
+ * @param {string} poolProxyAddress - Aave pool proxy address
+ * @param {Object} provider - Ethers provider instance
+ * @returns {Promise<Object>} Object containing all Aave contract instances
+ */
+export async function initializeAaveContracts(poolProxyAddress, provider) {
+  try {
+    // Get Aave pool contract
+    const aavePool = new ethers.Contract(poolProxyAddress, aavePoolProxyImplAbi, provider);
+
+    // Get addresses provider from pool contract
+    const addressesProviderAddress = await aavePool.ADDRESSES_PROVIDER();
+    const addressesProvider = new ethers.Contract(addressesProviderAddress, aaveAddressesProviderAbi, provider);
+
+    // Get oracle and data provider addresses
+    const [oracleAddress, dataProviderAddress] = await Promise.all([
+      addressesProvider.getPriceOracle(),
+      addressesProvider.getPoolDataProvider()
+    ]);
+
+    // Create oracle and data provider contracts
+    const oracle = new ethers.Contract(oracleAddress, aavePriceOracleAbi, provider);
+    const dataProvider = new ethers.Contract(dataProviderAddress, aavePoolDataProviderAbi, provider);
+
+    return {
+      pool: aavePool,
+      addressesProvider: addressesProvider,
+      oracle: oracle,
+      dataProvider: dataProvider,
+      addresses: {
+        poolProxy: poolProxyAddress,
+        addressesProvider: addressesProviderAddress,
+        oracle: oracleAddress,
+        dataProvider: dataProviderAddress
+      }
+    };
+  } catch (error) {
+    console.error('[Aave Init] Failed to initialize Aave contracts:', error);
+    throw error;
+  }
+}
 
 /**
  * Supply tokens to Aave with optional approval

@@ -1,8 +1,6 @@
 import jStat from 'jstat';
 import { ethers } from 'ethers';
 import fs from 'fs';
-import { rpcUrl } from '../config/rpcConfig.js';
-import { address } from '../config/addressConfig.js';
 import { PK } from '../config/walletConfig.js';
 import { executeSwap } from '../aggregator/swapUtils.js';
 
@@ -16,32 +14,49 @@ let position = null;   // 'token1', 'token2', or null
 let entryRatio = null; // ratio at entry (for Lido mode) or price at entry (for non-Lido mode)
 
 /**
- * Determine position based on token balances with 10x threshold
- * @param {Object} positionData - Object containing token balances and symbols
+ * Determine position based on net token balances (wallet + aToken - debt) in USD value
+ * @param {Object} positionData - Object containing token balances, Aave data, and oracle prices
  * @returns {string|null|'error'} - Position: 'token1', 'token2', null (neutral), or 'error'
  */
 function determinePosition(positionData) {
-  const balance1 = parseFloat(positionData.token1Balance);
-  const balance2 = parseFloat(positionData.token2Balance);
-  
-  // Check if both balances are zero (error case)
-  if (balance1 === 0 && balance2 === 0) {
-    console.log("[Position Check] There's an error with position checking or there's no balance for the token pair for the address and chain checked");
-    return 'error'; // Special indicator for error case
+  try {
+    // Calculate net balances: wallet + aToken - debt
+    const token1NetBalance = parseFloat(positionData.token1Balance) + 
+                            parseFloat(positionData.token1ATokenBalance) - 
+                            parseFloat(positionData.token1VariableDebt);
+    
+    const token2NetBalance = parseFloat(positionData.token2Balance) + 
+                            parseFloat(positionData.token2ATokenBalance) - 
+                            parseFloat(positionData.token2VariableDebt);
+    
+    // Convert to USD values
+    const token1UsdValue = token1NetBalance * parseFloat(positionData.token1UsdPrice);
+    const token2UsdValue = token2NetBalance * parseFloat(positionData.token2UsdPrice);
+    
+    console.log(`[Position Check] ${positionData.token1Symbol} net balance: ${token1NetBalance.toFixed(6)} (~$${token1UsdValue.toFixed(2)})`);
+    console.log(`[Position Check] ${positionData.token2Symbol} net balance: ${token2NetBalance.toFixed(6)} (~$${token2UsdValue.toFixed(2)})`);
+    
+    // Determine position based on which token has positive balance and the other negative
+    // token1 position: token1 balance is positive and token2 balance is negative
+    if (token1UsdValue > 0 && token2UsdValue < 0) {
+      console.log(`[Position Check] ${positionData.token1Symbol}`);
+      return 'token1';
+    }
+    
+    // token2 position: token2 balance is positive and token1 balance is negative  
+    if (token2UsdValue > 0 && token1UsdValue < 0) {
+      console.log(`[Position Check] ${positionData.token2Symbol}`);
+      return 'token2';
+    }
+    
+    // Otherwise, position is neutral
+    console.log('[Position Check] Neutral');
+    return null;
+    
+  } catch (error) {
+    console.error('[Position Check] Error determining position:', error);
+    return 'error';
   }
-  
-  // Check if token1 is more than 10x token2
-  if (balance1 > balance2 * 10) {
-    return 'token1';
-  }
-  
-  // Check if token2 is more than 10x token1
-  if (balance2 > balance1 * 10) {
-    return 'token2';
-  }
-  
-  // Neither case - neutral position
-  return null;
 }
 
 /**
@@ -95,30 +110,103 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
 }
 
 /**
- * Check current position by querying token balances
- * @param {Object} token1Contract - First token contract instance
- * @param {Object} token2Contract - Second token contract instance
+ * Check current position by querying token balances including Aave positions and oracle prices
+ * @param {Object} tokenContracts - Object containing token contracts and metadata
  * @param {string} userAddress - User address to check
- * @returns {Object} Position data with balances and symbols
+ * @param {Object} aaveContracts - Pre-initialized Aave contracts (optional)
+ * @returns {Object} Position data with balances, Aave data, and oracle prices
  */
-export async function checkPosition(token1Contract, token2Contract, userAddress) {
+export async function checkPosition(tokenContracts, userAddress, aaveContracts = null) {
   try {
-    const [balance1, balance2, symbol1, symbol2, decimals1, decimals2] = await Promise.all([
-      token1Contract.balanceOf(userAddress),
-      token2Contract.balanceOf(userAddress),
-      token1Contract.symbol(),
-      token2Contract.symbol(),
-      token1Contract.decimals(),
-      token2Contract.decimals()
+    // Get wallet balances
+    const [balance1, balance2] = await Promise.all([
+      tokenContracts.token1.balanceOf(userAddress),
+      tokenContracts.token2.balanceOf(userAddress)
     ]);
 
+    // Use cached metadata from tokenContracts
+    const symbol1 = tokenContracts.token1Symbol;
+    const symbol2 = tokenContracts.token2Symbol;
+    const decimals1 = tokenContracts.token1Decimals;
+    const decimals2 = tokenContracts.token2Decimals;
+
+    // Convert basic balances to human readable format
+    const token1WalletBalance = ethers.formatUnits(balance1, decimals1);
+    const token2WalletBalance = ethers.formatUnits(balance2, decimals2);
+    
+    // Get token addresses
+    const token1Address = tokenContracts.token1.target;
+    const token2Address = tokenContracts.token2.target;
+
+    // Initialize default values for Aave data
+    let token1ATokenBalance = '0';
+    let token2ATokenBalance = '0';
+    let token1VariableDebt = '0';
+    let token2VariableDebt = '0';
+    let token1UsdPrice = '0';
+    let token2UsdPrice = '0';
+
+    // If Aave contracts are provided, get Aave position data and oracle prices
+    if (aaveContracts) {
+      try {
+        const [
+          token1ReserveData,
+          token2ReserveData,
+          token1Price,
+          token2Price
+        ] = await Promise.all([
+          aaveContracts.dataProvider.getUserReserveData(token1Address, userAddress),
+          aaveContracts.dataProvider.getUserReserveData(token2Address, userAddress),
+          aaveContracts.oracle.getAssetPrice(token1Address),
+          aaveContracts.oracle.getAssetPrice(token2Address)
+        ]);
+
+        // Convert Aave data to human readable format
+        token1ATokenBalance = ethers.formatUnits(token1ReserveData.currentATokenBalance, decimals1);
+        token2ATokenBalance = ethers.formatUnits(token2ReserveData.currentATokenBalance, decimals2);
+        
+        token1VariableDebt = ethers.formatUnits(token1ReserveData.currentVariableDebt, decimals1);
+        token2VariableDebt = ethers.formatUnits(token2ReserveData.currentVariableDebt, decimals2);
+
+        // Oracle prices are typically in USD with 8 decimals
+        token1UsdPrice = ethers.formatUnits(token1Price, 8);
+        token2UsdPrice = ethers.formatUnits(token2Price, 8);
+
+        console.log(`[Position Check] ${symbol1} wallet: ${token1WalletBalance}, aToken: ${token1ATokenBalance}, debt: ${token1VariableDebt}, price: $${token1UsdPrice}`);
+        console.log(`[Position Check] ${symbol2} wallet: ${token2WalletBalance}, aToken: ${token2ATokenBalance}, debt: ${token2VariableDebt}, price: $${token2UsdPrice}`);
+      } catch (aaveError) {
+        console.error('[Position Check] Error fetching Aave data, continuing with wallet balances only:', aaveError);
+      }
+    } else {
+      console.log(`[Position Check] No Aave contracts provided, using wallet balances only`);
+      console.log(`[Position Check] ${symbol1} wallet: ${token1WalletBalance}`);
+      console.log(`[Position Check] ${symbol2} wallet: ${token2WalletBalance}`);
+    }
+
     return {
-      token1Balance: ethers.formatUnits(balance1, decimals1),
-      token2Balance: ethers.formatUnits(balance2, decimals2),
+      // Basic token info
       token1Symbol: symbol1,
       token2Symbol: symbol2,
       token1Decimals: Number(decimals1),
-      token2Decimals: Number(decimals2)
+      token2Decimals: Number(decimals2),
+      
+      // Wallet balances
+      token1Balance: token1WalletBalance,
+      token2Balance: token2WalletBalance,
+      
+      // Aave positions
+      token1ATokenBalance: token1ATokenBalance,
+      token2ATokenBalance: token2ATokenBalance,
+      token1VariableDebt: token1VariableDebt,
+      token2VariableDebt: token2VariableDebt,
+      
+      // Oracle prices (USD)
+      token1UsdPrice: token1UsdPrice,
+      token2UsdPrice: token2UsdPrice,
+      
+      // Contract addresses for reference
+      token1Address: token1Address,
+      token2Address: token2Address
     };
   } catch (error) {
     console.error('[Position Check] Error checking position:', error);
@@ -128,7 +216,15 @@ export async function checkPosition(token1Contract, token2Contract, userAddress)
       token1Symbol: 'UNKNOWN',
       token2Symbol: 'UNKNOWN',
       token1Decimals: 18,
-      token2Decimals: 18
+      token2Decimals: 18,
+      token1ATokenBalance: '0',
+      token2ATokenBalance: '0',
+      token1VariableDebt: '0',
+      token2VariableDebt: '0',
+      token1UsdPrice: '0',
+      token2UsdPrice: '0',
+      token1Address: '',
+      token2Address: ''
     };
   }
 }
@@ -192,8 +288,8 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
     return;
   }
 
-  const { tokenContracts } = config;
-  const positionData = await checkPosition(tokenContracts.token1, tokenContracts.token2, PK);
+  const { tokenContracts, aaveContracts } = config;
+  const positionData = await checkPosition(tokenContracts, PK, aaveContracts);
   const newPosition = determinePosition(positionData);
   
   // Only update position if we got valid data (not error)
@@ -215,7 +311,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         await executeSwap('base', tokenContracts.token2.target, tokenContracts.token1.target, swapAmount.toString(), PK, 'kyberswap', '0.3', false, true);
         
         // Check position again after swap
-        const updatedPositionData = await checkPosition(tokenContracts.token1, tokenContracts.token2, PK);
+        const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
         const newPosition = determinePosition(updatedPositionData);
         position = newPosition;
         
@@ -239,7 +335,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         await executeSwap('base', tokenContracts.token1.target, tokenContracts.token2.target, swapAmount.toString(), PK, 'kyberswap', '0.3', false, true);
         
         // Check position again after swap
-        const updatedPositionData = await checkPosition(tokenContracts.token1, tokenContracts.token2, PK);
+        const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
         const newPosition = determinePosition(updatedPositionData);
         position = newPosition;
         
@@ -266,7 +362,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         await executeSwap('base', tokenContracts.token1.target, tokenContracts.token2.target, halfAmount.toString(), PK, 'kyberswap', '1.0', false, true);
         
         // Check position again after swap
-        const updatedPositionData = await checkPosition(tokenContracts.token1, tokenContracts.token2, PK);
+        const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
         const newPosition = determinePosition(updatedPositionData);
         position = newPosition;
         
@@ -284,7 +380,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         await executeSwap('base', tokenContracts.token2.target, tokenContracts.token1.target, halfAmount.toString(), PK, 'kyberswap', '1.0', false, true);
         
         // Check position again after swap
-        const updatedPositionData = await checkPosition(tokenContracts.token1, tokenContracts.token2, PK);
+        const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
         const newPosition = determinePosition(updatedPositionData);
         position = newPosition;
         

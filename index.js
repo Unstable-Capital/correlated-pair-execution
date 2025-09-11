@@ -7,8 +7,9 @@ import { fetchHistoricalLido } from "./services/fetchHistoricalLido.js";
 import { subscribeSwaps  } from "./services/subscribeSwap.js";
 import { Executor       } from "./services/executor.js";
 import { executeMeanRevertSignal } from "./services/meanRevertSignal.js";
-import { rpcUrl } from "./config/rpcConfig.js";
-import { erc20Abi } from "./config/rpcConfig.js";
+import { rpcUrl, erc20Abi } from "./config/rpcConfig.js";
+import { address } from "./config/addressConfig.js";
+import { initializeAaveContracts } from "./leverage/aave.js";
 
 // where we persist our history
 const LIDO_FILE = process.env.LIDO_FILE || path.join(__dirname, "lidoHistory.ndjson");
@@ -119,6 +120,32 @@ async function main() {
   };
   
   console.log(`[Main] Token contracts initialized: ${token1Symbol}(${config.tokenContracts.token1Decimals} decimals), ${token2Symbol}(${config.tokenContracts.token2Decimals} decimals)`);
+
+  // Initialize Aave contracts (only for supported chains)
+  if (address[config.chain]?.aave?.poolProxy) {
+    try {
+      console.log(`[Main] Initializing Aave contracts for ${config.chain}...`);
+      
+      const poolProxyAddress = address[config.chain].aave.poolProxy;
+      const aaveContracts = await initializeAaveContracts(poolProxyAddress, provider);
+      
+      config.aaveContracts = aaveContracts;
+      
+      console.log(`[Main] Aave contracts initialized successfully`);
+      console.log(`[Main] - Pool: ${aaveContracts.addresses.poolProxy}`);
+      console.log(`[Main] - AddressesProvider: ${aaveContracts.addresses.addressesProvider}`);
+      console.log(`[Main] - Oracle: ${aaveContracts.addresses.oracle}`);
+      console.log(`[Main] - DataProvider: ${aaveContracts.addresses.dataProvider}`);
+      
+    } catch (error) {
+      console.error(`[Main] Failed to initialize Aave contracts:`, error);
+      console.log(`[Main] Continuing without Aave integration...`);
+      config.aaveContracts = null;
+    }
+  } else {
+    console.log(`[Main] Aave not configured for chain ${config.chain}, skipping Aave contract initialization`);
+    config.aaveContracts = null;
+  }
 
   // Initialize file names
   config.swapFilePath = `univ3${config.chain}_${config.tokenContracts.token1Symbol}_${config.tokenContracts.token2Symbol}.ndjson`;
