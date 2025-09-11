@@ -383,13 +383,20 @@ export async function leverage({
     });
     lastHash = borrowHash;
 
-    // Step 2: Swap borrowed tokens for target token
-    const borrowAmountWei = ethers.parseUnits(additionalBorrowAmount.toFixed(6), borrowDecimals);
-    console.log(`[Leverage] Swapping ${additionalBorrowAmount.toFixed(6)} ${borrowSymbol} for ${targetSymbol}...`);
+    // Step 2: Swap all borrow tokens in wallet for target token
+    const borrowTokenContract = isToken1Target ? tokenContracts.token2 : tokenContracts.token1;
+    const borrowWalletBalance = await borrowTokenContract.balanceOf(userAddress);
     
-    await executeSwap(chain, borrowTokenAddress, targetTokenAddress, borrowAmountWei.toString(), userAddress, aggregator, slippage, false, true);
+    if (borrowWalletBalance > 0n) {
+      const borrowWalletBalanceHuman = ethers.formatUnits(borrowWalletBalance, borrowDecimals);
+      console.log(`[Leverage] Swapping entire wallet balance: ${borrowWalletBalanceHuman} ${borrowSymbol} for ${targetSymbol}...`);
+      
+      await executeSwap(chain, borrowTokenAddress, targetTokenAddress, borrowWalletBalance.toString(), userAddress, aggregator, slippage, false, true);
+    } else {
+      console.log(`[Leverage] No ${borrowSymbol} in wallet to swap`);
+    }
 
-    // Step 3: Get wallet balance of target token and supply to Aave
+    // Step 3: Supply all target tokens in wallet to Aave
     const targetTokenContract = isToken1Target ? tokenContracts.token1 : tokenContracts.token2;
     const walletBalance = await targetTokenContract.balanceOf(userAddress);
     
@@ -509,13 +516,20 @@ export async function deleverage({
     });
     lastHash = withdrawHash;
 
-    // Step 2: Swap withdrawn collateral for debt token
-    const withdrawAmountWei = ethers.parseUnits(withdrawAmount.toFixed(6), collateralDecimals);
-    console.log(`[Deleverage] Swapping ${withdrawAmount.toFixed(6)} ${collateralSymbol} for ${debtSymbol}...`);
+    // Step 2: Swap all collateral tokens in wallet for debt token
+    const collateralTokenContract = isToken1Collateral ? tokenContracts.token1 : tokenContracts.token2;
+    const collateralWalletBalance = await collateralTokenContract.balanceOf(userAddress);
     
-    await executeSwap(chain, collateralTokenAddress, debtTokenAddress, withdrawAmountWei.toString(), userAddress, aggregator, slippage, false, true);
+    if (collateralWalletBalance > 0n) {
+      const collateralWalletBalanceHuman = ethers.formatUnits(collateralWalletBalance, collateralDecimals);
+      console.log(`[Deleverage] Swapping entire wallet balance: ${collateralWalletBalanceHuman} ${collateralSymbol} for ${debtSymbol}...`);
+      
+      await executeSwap(chain, collateralTokenAddress, debtTokenAddress, collateralWalletBalance.toString(), userAddress, aggregator, slippage, false, true);
+    } else {
+      console.log(`[Deleverage] No ${collateralSymbol} in wallet to swap`);
+    }
 
-    // Step 3: Use swapped tokens to repay debt
+    // Step 3: Use all tokens in wallet to repay debt
     const debtTokenContract = isToken1Collateral ? tokenContracts.token2 : tokenContracts.token1;
     const walletBalance = await debtTokenContract.balanceOf(userAddress);
     
