@@ -3,6 +3,7 @@ import { ethers } from 'ethers';
 import fs from 'fs';
 import { PK } from '../config/walletConfig.js';
 import { executeSwap } from '../aggregator/swapUtils.js';
+import { leverage, deleverage } from '../leverage/aave.js';
 
 // Placeholder: configure provider, signer, and contract instances
 // const provider = new ethers.providers.JsonRpcProvider(RPC_URL_BASE);

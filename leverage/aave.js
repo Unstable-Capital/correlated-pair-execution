@@ -3,6 +3,7 @@ import { address } from "../config/addressConfig.js";
 import { RPC, SK } from "../config/walletConfig.js";
 import { chainId } from "../config/chainIdConfig.js";
 import { aavePoolProxyImplAbi, erc20Abi, aaveAddressesProviderAbi, aavePoolDataProviderAbi, aavePriceOracleAbi } from "../config/rpcConfig.js";
+import { executeSwap } from "../aggregator/swapUtils.js";
 
 // TODO: chainId hardcoded to base for now, make it generic
 const provider = new ethers.JsonRpcProvider(RPC, chainId.base);
@@ -286,6 +287,274 @@ export async function aaveRepay({
     
   } catch (error) {
     console.error('[Aave Repay] Error in Aave repayment process:', error);
+    throw error;
+  }
+}
+
+/**
+ * Leverage position by borrowing against collateral and swapping to increase position
+ * @param {Object} params
+ * @param {string} params.targetToken - Token address we want to increase position in ('token1' or 'token2')
+ * @param {Object} params.positionData - Current position data from checkPosition
+ * @param {string} params.userAddress - User address
+ * @param {Object} params.tokenContracts - Token contract instances with metadata
+ * @param {number} params.targetLtv - Target loan-to-value ratio (default: 0.8 = 80%)
+ * @param {string} params.chain - Chain identifier (default: 'base')
+ * @param {string} params.aggregator - DEX aggregator to use (default: 'kyberswap')
+ * @param {string} params.slippage - Slippage tolerance (default: '0.5')
+ * @returns {Promise<string>} Final transaction hash
+ */
+export async function leverage({
+  targetToken, // 'token1' or 'token2'
+  positionData,
+  userAddress,
+  tokenContracts,
+  targetLtv = 0.8,
+  chain = 'base',
+  aggregator = 'kyberswap',
+  slippage = '0.5'
+}) {
+  // Determine which token is target and which is borrow
+  const isToken1Target = targetToken === 'token1';
+  const targetTokenAddress = isToken1Target ? positionData.token1Address : positionData.token2Address;
+  const borrowTokenAddress = isToken1Target ? positionData.token2Address : positionData.token1Address;
+  
+  const targetSymbol = isToken1Target ? positionData.token1Symbol : positionData.token2Symbol;
+  const borrowSymbol = isToken1Target ? positionData.token2Symbol : positionData.token1Symbol;
+  const targetDecimals = isToken1Target ? positionData.token1Decimals : positionData.token2Decimals;
+  const borrowDecimals = isToken1Target ? positionData.token2Decimals : positionData.token1Decimals;
+
+  console.log(`[Leverage] Starting leverage operation for ${targetSymbol} against ${borrowSymbol}`);
+  console.log(`[Leverage] Target LTV: ${(targetLtv * 100).toFixed(1)}%`);
+  
+  let lastHash = '';
+
+  try {
+    // Use existing position data instead of making new RPC calls
+    const currentCollateral = isToken1Target ? positionData.token1ATokenBalance : positionData.token2ATokenBalance;
+    const currentDebt = isToken1Target ? positionData.token2VariableDebt : positionData.token1VariableDebt;
+    const targetPriceUsd = isToken1Target ? positionData.token1UsdPrice : positionData.token2UsdPrice;
+    const borrowPriceUsd = isToken1Target ? positionData.token2UsdPrice : positionData.token1UsdPrice;
+
+    console.log(`[Leverage] Current ${targetSymbol} collateral: ${currentCollateral} (~$${(parseFloat(currentCollateral) * parseFloat(targetPriceUsd)).toFixed(2)})`);
+    console.log(`[Leverage] Current ${borrowSymbol} debt: ${currentDebt} (~$${(parseFloat(currentDebt) * parseFloat(borrowPriceUsd)).toFixed(2)})`);
+
+    // Calculate how much more we can borrow
+    const collateralValueUsd = parseFloat(currentCollateral) * parseFloat(targetPriceUsd);
+    const currentDebtValueUsd = parseFloat(currentDebt) * parseFloat(borrowPriceUsd);
+    const maxBorrowValueUsd = collateralValueUsd * targetLtv;
+    const additionalBorrowValueUsd = maxBorrowValueUsd - currentDebtValueUsd;
+    
+    if (additionalBorrowValueUsd <= 0) {
+      console.log(`[Leverage] Already at or above target LTV (${((currentDebtValueUsd / collateralValueUsd) * 100).toFixed(1)}%). No additional borrowing needed.`);
+      
+      // Still check if there are tokens in wallet to supply as collateral
+      const targetTokenContract = isToken1Target ? tokenContracts.token1 : tokenContracts.token2;
+      const walletBalance = await targetTokenContract.balanceOf(userAddress);
+      
+      if (walletBalance > 0n) {
+        const walletBalanceHuman = ethers.formatUnits(walletBalance, targetDecimals);
+        console.log(`[Leverage] Found ${walletBalanceHuman} ${targetSymbol} in wallet. Supplying as additional collateral...`);
+        
+        const supplyHash = await aaveSupply({
+          asset: targetTokenAddress,
+          amount: walletBalanceHuman,
+          approve: true,
+          referralCode: 0
+        });
+        lastHash = supplyHash;
+        console.log(`[Leverage] Successfully supplied additional ${walletBalanceHuman} ${targetSymbol} as collateral`);
+      }
+      
+      return lastHash;
+    }
+
+    const additionalBorrowAmount = additionalBorrowValueUsd / parseFloat(borrowPriceUsd);
+    console.log(`[Leverage] Can borrow additional ${additionalBorrowAmount.toFixed(6)} ${borrowSymbol} (~$${additionalBorrowValueUsd.toFixed(2)})`);
+
+    // Step 1: Borrow additional tokens
+    console.log(`[Leverage] Borrowing ${additionalBorrowAmount.toFixed(6)} ${borrowSymbol}...`);
+    const borrowHash = await aaveBorrow({
+      asset: borrowTokenAddress,
+      amount: additionalBorrowAmount.toFixed(6),
+      interestRateMode: 2, // Variable rate
+      referralCode: 0,
+      onBehalfOf: userAddress
+    });
+    lastHash = borrowHash;
+
+    // Step 2: Swap borrowed tokens for target token
+    const borrowAmountWei = ethers.parseUnits(additionalBorrowAmount.toFixed(6), borrowDecimals);
+    console.log(`[Leverage] Swapping ${additionalBorrowAmount.toFixed(6)} ${borrowSymbol} for ${targetSymbol}...`);
+    
+    await executeSwap(chain, borrowTokenAddress, targetTokenAddress, borrowAmountWei.toString(), userAddress, aggregator, slippage, false, true);
+
+    // Step 3: Get wallet balance of target token and supply to Aave
+    const targetTokenContract = isToken1Target ? tokenContracts.token1 : tokenContracts.token2;
+    const walletBalance = await targetTokenContract.balanceOf(userAddress);
+    
+    if (walletBalance > 0n) {
+      const walletBalanceHuman = ethers.formatUnits(walletBalance, targetDecimals);
+      console.log(`[Leverage] Supplying ${walletBalanceHuman} ${targetSymbol} to Aave as collateral...`);
+      
+      const supplyHash = await aaveSupply({
+        asset: targetTokenAddress,
+        amount: walletBalanceHuman,
+        approve: true,
+        referralCode: 0
+      });
+      lastHash = supplyHash;
+      console.log(`[Leverage] Successfully supplied ${walletBalanceHuman} ${targetSymbol} as collateral`);
+    } else {
+      console.log(`[Leverage] No ${targetSymbol} in wallet to supply as collateral`);
+    }
+
+    console.log(`[Leverage] Leverage operation completed successfully!`);
+    return lastHash;
+
+  } catch (error) {
+    console.error('[Leverage] Error in leverage operation:', error);
+    console.error('[Leverage] Last successful transaction hash:', lastHash || 'None');
+    throw error;
+  }
+}
+
+/**
+ * Deleverage position by withdrawing collateral, swapping, and repaying debt
+ * @param {Object} params
+ * @param {string} params.collateralToken - Token to withdraw collateral from ('token1' or 'token2')
+ * @param {Object} params.positionData - Current position data from checkPosition
+ * @param {string} params.userAddress - User address  
+ * @param {Object} params.tokenContracts - Token contract instances with metadata
+ * @param {number} params.targetLtv - Target loan-to-value ratio after deleveraging (default: 0.7 = 70%)
+ * @param {string} params.chain - Chain identifier (default: 'base')
+ * @param {string} params.aggregator - DEX aggregator to use (default: 'kyberswap')
+ * @param {string} params.slippage - Slippage tolerance (default: '1.0')
+ * @returns {Promise<string>} Final transaction hash
+ */
+export async function deleverage({
+  collateralToken, // 'token1' or 'token2'
+  positionData,
+  userAddress,
+  tokenContracts,
+  targetLtv = 0.7,
+  chain = 'base', 
+  aggregator = 'kyberswap',
+  slippage = '1.0'
+}) {
+  // Determine which token is collateral and which is debt
+  const isToken1Collateral = collateralToken === 'token1';
+  const collateralTokenAddress = isToken1Collateral ? positionData.token1Address : positionData.token2Address;
+  const debtTokenAddress = isToken1Collateral ? positionData.token2Address : positionData.token1Address;
+  
+  const collateralSymbol = isToken1Collateral ? positionData.token1Symbol : positionData.token2Symbol;
+  const debtSymbol = isToken1Collateral ? positionData.token2Symbol : positionData.token1Symbol;
+  const collateralDecimals = isToken1Collateral ? positionData.token1Decimals : positionData.token2Decimals;
+  const debtDecimals = isToken1Collateral ? positionData.token2Decimals : positionData.token1Decimals;
+
+  console.log(`[Deleverage] Starting deleverage operation for ${collateralSymbol} collateral`);
+  console.log(`[Deleverage] Target LTV: ${(targetLtv * 100).toFixed(1)}%`);
+  
+  let lastHash = '';
+
+  try {
+    // Use existing position data instead of making new RPC calls
+    const currentCollateral = isToken1Collateral ? positionData.token1ATokenBalance : positionData.token2ATokenBalance;
+    const currentDebt = isToken1Collateral ? positionData.token2VariableDebt : positionData.token1VariableDebt;
+    const collateralPriceUsd = isToken1Collateral ? positionData.token1UsdPrice : positionData.token2UsdPrice;
+    const debtPriceUsd = isToken1Collateral ? positionData.token2UsdPrice : positionData.token1UsdPrice;
+
+    console.log(`[Deleverage] Current ${collateralSymbol} collateral: ${currentCollateral} (~$${(parseFloat(currentCollateral) * parseFloat(collateralPriceUsd)).toFixed(2)})`);
+    console.log(`[Deleverage] Current ${debtSymbol} debt: ${currentDebt} (~$${(parseFloat(currentDebt) * parseFloat(debtPriceUsd)).toFixed(2)})`);
+
+    // Debt is zero: withdraw max amount and return
+    if (parseFloat(currentDebt) === 0) {
+      console.log(`[Deleverage] No debt found. Withdrawing all collateral...`);
+      
+      if (parseFloat(currentCollateral) > 0) {
+        const withdrawHash = await aaveWithdraw({
+          asset: collateralTokenAddress,
+          amount: "max", // Withdraw everything
+          to: userAddress
+        });
+        lastHash = withdrawHash;
+        console.log(`[Deleverage] Withdrew all ${collateralSymbol} collateral`);
+      } else {
+        console.log(`[Deleverage] No collateral to withdraw`);
+      }
+      
+      return lastHash;
+    }
+
+    // Debt is greater than zero: calculate how much collateral we can withdraw while maintaining target LTV
+    const collateralValueUsd = parseFloat(currentCollateral) * parseFloat(collateralPriceUsd);
+    const debtValueUsd = parseFloat(currentDebt) * parseFloat(debtPriceUsd);
+    const targetCollateralValueUsd = debtValueUsd / targetLtv;
+    const excessCollateralValueUsd = collateralValueUsd - targetCollateralValueUsd;
+    
+    if (excessCollateralValueUsd <= 0) {
+      console.log(`[Deleverage] Already at or below target LTV. No collateral can be withdrawn.`);
+      return lastHash;
+    }
+
+    const withdrawAmount = Math.min(excessCollateralValueUsd / parseFloat(collateralPriceUsd), parseFloat(currentCollateral));
+    console.log(`[Deleverage] Can withdraw ${withdrawAmount.toFixed(6)} ${collateralSymbol} (~$${(withdrawAmount * parseFloat(collateralPriceUsd)).toFixed(2)})`);
+
+    // Step 1: Withdraw collateral from Aave
+    console.log(`[Deleverage] Withdrawing ${withdrawAmount.toFixed(6)} ${collateralSymbol} from Aave...`);
+    const withdrawHash = await aaveWithdraw({
+      asset: collateralTokenAddress,
+      amount: withdrawAmount.toFixed(6),
+      to: userAddress
+    });
+    lastHash = withdrawHash;
+
+    // Step 2: Swap withdrawn collateral for debt token
+    const withdrawAmountWei = ethers.parseUnits(withdrawAmount.toFixed(6), collateralDecimals);
+    console.log(`[Deleverage] Swapping ${withdrawAmount.toFixed(6)} ${collateralSymbol} for ${debtSymbol}...`);
+    
+    await executeSwap(chain, collateralTokenAddress, debtTokenAddress, withdrawAmountWei.toString(), userAddress, aggregator, slippage, false, true);
+
+    // Step 3: Use swapped tokens to repay debt
+    const debtTokenContract = isToken1Collateral ? tokenContracts.token2 : tokenContracts.token1;
+    const walletBalance = await debtTokenContract.balanceOf(userAddress);
+    
+    if (walletBalance > 0n) {
+      const walletBalanceHuman = ethers.formatUnits(walletBalance, debtDecimals);
+      const currentDebtAmount = parseFloat(currentDebt);
+      const walletBalanceAmount = parseFloat(walletBalanceHuman);
+      
+      // Check if wallet balance is greater than or equal to total debt
+      if (walletBalanceAmount >= currentDebtAmount) {
+        console.log(`[Deleverage] Wallet balance (${walletBalanceHuman}) >= debt (${currentDebt}). Repaying max debt...`);
+        
+        const repayHash = await aaveRepay({
+          asset: debtTokenAddress,
+          amount: "max", // Repay all debt
+          interestRateMode: 2, // Variable rate
+          onBehalfOf: userAddress
+        });
+        lastHash = repayHash;
+        console.log(`[Deleverage] Repaid all ${debtSymbol} debt`);
+      } else {
+        console.log(`[Deleverage] Repaying ${walletBalanceHuman} ${debtSymbol} debt (partial repayment)...`);
+        
+        const repayHash = await aaveRepay({
+          asset: debtTokenAddress,
+          amount: walletBalanceHuman,
+          interestRateMode: 2, // Variable rate
+          onBehalfOf: userAddress
+        });
+        lastHash = repayHash;
+      }
+    }
+
+    console.log(`[Deleverage] Deleverage operation completed successfully!`);
+    return lastHash;
+
+  } catch (error) {
+    console.error('[Deleverage] Error in deleverage operation:', error);
+    console.error('[Deleverage] Last successful transaction hash:', lastHash || 'None');
     throw error;
   }
 }
