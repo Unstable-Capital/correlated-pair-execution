@@ -133,6 +133,34 @@ export async function checkPosition(token1Contract, token2Contract, userAddress)
   }
 }
 
+// determine position (assume we only have one pair of collateral / debt):
+// 1. token balance = (balance of token in wallet + getUserReserveData(user, token).currentAtokenBalance - getUserReserveData(user, token).currentVariableDebt) * token oracle USD price
+// 2. position = token 1 if balance of token 1 is positive and balance of token 2 is negative, vice versa for token 2; if neither (both positive or both negative), then position is null
+// 3. borrow ratio = liquidationThreshold - a margin (note that the result must be lowerthan ltv)
+// 4. if in position token 1, token 1 is the collateral, and we reach fully leveraged position if abs(balance of token2) / balance of token 1 > borrow ratio; vice versa for token 2
+
+// buy/sell signals
+// 1. there are 5 signals: 
+// token 1 is cheap (buy token 1 sell token 2 if not leveraged enough), token 2 is cheap (buy token 2 sell token 1 if not leveraged enough), 
+// token 1 mean revert (if we in token 1 position, we can undo it up till null position), token 2 mean revert (if we in token 2 position, we can undo it up till null position),
+// none of the above (do nothing)
+
+// place trades
+// 1. if signal shows that token 1 is cheap and we haven't reached fully leveraged position on token 1, then buy token 1 and sell token 2; vice versa for token 2
+// 2. signal = token 2 is cheap; position = token 2 but not fully leveraged OR null -> LEVERAGE MORE
+// a. if token 2 collateral is positive, borrow token 1 up to ltv (TODO: default for now but might need a lower one). sell all token 1 in wallet for token 2. place all token 2 in wallet as collateral
+// b. (left over check) check if we have token 1 in wallet. if yes, sell all token 1 for token 2 and place all token 2 in wallet as collateral
+// c. (left over check) check if we have token 2 in wallet (might be from failed collateral placement in prior trade). if yes, place all token 2 in wallet as collateral
+// 3. signal = token 2 is cheap; position = token 1 (regardless of leverage) -> DELEVERAGE
+// a. if token 1 collateral is positive, withdraw token 1 collateral up till we reach ltv. sell all token 1 for token 2. use all token 2 in wallet to repay or repay max
+// b. (left over check) check if we have token 1 in wallet. if yes, sell all token 1 for token 2 and use all token 2 in wallet to repay or repay max
+// c. (left over check) check if we have token 2 in wallet (might be from failed debt repay in prior trade). use all token 2 in wallet to repay or repay max
+// 4. signal = token 2 is cheap; position = token 2 but fully leveraged -> DO NOTHING
+// 5. #2 #3 #4 are vice versa for when signal = token 1 is cheap
+// 6. signal = token 1 mean revert; position = token 1 (regardless of leverage) -> DELEVERAGE (action similar to #3)
+// 7. signal = token 2 mean revert; position = token 2 (regardless of leverage) -> DELEVERAGE (action similar to #3)
+
+
 /**
  * Main signal: calculates thresholds and evaluates trade entry/exit.
  * @param {Array} cleanData   - minute-aligned merged data
