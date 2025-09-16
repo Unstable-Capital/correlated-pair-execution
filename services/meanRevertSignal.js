@@ -5,13 +5,37 @@ import { PK } from '../config/walletConfig.js';
 import { executeSwap } from '../aggregator/swapUtils.js';
 import { leverage, deleverage } from '../leverage/aave.js';
 
+// Enums for type safety and consistency
+export const Position = {
+  TOKEN1: 'TOKEN1',
+  TOKEN1_FULLY_LEVERAGED: 'TOKEN1_FULLY_LEVERAGED',
+  TOKEN2: 'TOKEN2', 
+  TOKEN2_FULLY_LEVERAGED: 'TOKEN2_FULLY_LEVERAGED',
+  NEUTRAL: 'NEUTRAL'
+};
+
+export const Signal = {
+  TOKEN1_BUY: 'TOKEN1_BUY',
+  TOKEN2_MEAN_REVERT: 'TOKEN2_MEAN_REVERT',
+  TOKEN1_MEAN_REVERT: 'TOKEN1_MEAN_REVERT',
+  TOKEN2_BUY: 'TOKEN2_BUY'
+};
+
+export const Action = {
+  TOKEN1_LEVERAGE: 'TOKEN1_LEVERAGE',
+  TOKEN2_LEVERAGE: 'TOKEN2_LEVERAGE',
+  TOKEN1_DELEVERAGE: 'TOKEN1_DELEVERAGE',
+  TOKEN2_DELEVERAGE: 'TOKEN2_DELEVERAGE',
+  NO_ACTION: 'NO_ACTION'
+};
+
 // Placeholder: configure provider, signer, and contract instances
 // const provider = new ethers.providers.JsonRpcProvider(RPC_URL_BASE);
 // const signer   = provider.getSigner(ADDRESS);
 // const uniswapContract = new ethers.Contract(UNI_POOL_ADDRESS, UNI_POOL_ABI, signer);
 // const lidoContract    = new ethers.Contract(LIDO_ADDRESS, LIDO_ABI, signer);
 
-let position = null;   // 'token1', 'token2', or null
+let position = null;   // Position enum value or null
 let entryRatio = null; // ratio at entry (for Lido mode) or price at entry (for non-Lido mode)
 
 /**
@@ -19,7 +43,8 @@ let entryRatio = null; // ratio at entry (for Lido mode) or price at entry (for 
  * @param {Object} positionData - Object containing token balances, Aave data, and oracle prices
  * @param {number} token1TargetLTV - Target LTV for token1 position (default: 0.8)
  * @param {number} token2TargetLTV - Target LTV for token2 position (default: 0.8)
- * @returns {string} - Position: 'token1', 'token1FullyLeveraged', 'token2', 'token2FullyLeveraged', 'neutral', or 'error'
+ * @returns {string} - Position enum value
+ * @throws {Error} - If unable to determine position due to invalid data
  */
 function determinePosition(positionData, token1TargetLTV = 0.8, token2TargetLTV = 0.8) {
   try {
@@ -46,10 +71,10 @@ function determinePosition(positionData, token1TargetLTV = 0.8, token2TargetLTV 
       const leverageRatio = Math.abs(token1UsdValue) * token1TargetLTV;
       if (leverageRatio <= Math.abs(token2UsdValue)) {
         console.log(`[Position Check] ${positionData.token1Symbol} Fully Leveraged (leverage ratio: ${leverageRatio.toFixed(2)} <= debt: ${Math.abs(token2UsdValue).toFixed(2)})`);
-        return 'token1FullyLeveraged';
+        return Position.TOKEN1_FULLY_LEVERAGED;
       } else {
         console.log(`[Position Check] ${positionData.token1Symbol} (can leverage more: ${leverageRatio.toFixed(2)} > debt: ${Math.abs(token2UsdValue).toFixed(2)})`);
-        return 'token1';
+        return Position.TOKEN1;
       }
     }
     
@@ -59,21 +84,124 @@ function determinePosition(positionData, token1TargetLTV = 0.8, token2TargetLTV 
       const leverageRatio = Math.abs(token2UsdValue) * token2TargetLTV;
       if (leverageRatio <= Math.abs(token1UsdValue)) {
         console.log(`[Position Check] ${positionData.token2Symbol} Fully Leveraged (leverage ratio: ${leverageRatio.toFixed(2)} <= debt: ${Math.abs(token1UsdValue).toFixed(2)})`);
-        return 'token2FullyLeveraged';
+        return Position.TOKEN2_FULLY_LEVERAGED;
       } else {
         console.log(`[Position Check] ${positionData.token2Symbol} (can leverage more: ${leverageRatio.toFixed(2)} > debt: ${Math.abs(token1UsdValue).toFixed(2)})`);
-        return 'token2';
+        return Position.TOKEN2;
       }
     }
     
     // Otherwise, position is neutral
     console.log('[Position Check] Neutral');
-    return 'neutral';
+    return Position.NEUTRAL;
     
   } catch (error) {
-    console.error('[Position Check] Error determining position:', error);
-    return 'error';
+    const errorMsg = `Error determining position: ${error.message}`;
+    console.error(`[Position Check] ${errorMsg}`);
+    throw new Error(errorMsg);
   }
+}
+
+/**
+ * Determine trading signal based on current value relative to thresholds and mean
+ * @param {number} thresholdHigh - Upper threshold value
+ * @param {number} thresholdLow - Lower threshold value  
+ * @param {number} mu - Mean value
+ * @param {number} currentValue - Current market value
+ * @returns {string} - Signal enum value
+ * @throws {Error} - If unable to determine signal due to invalid parameters
+ */
+function determineSignal(thresholdHigh, thresholdLow, mu, currentValue) {
+  try {
+    // Validate inputs
+    if (typeof thresholdHigh !== 'number' || typeof thresholdLow !== 'number' || 
+        typeof mu !== 'number' || typeof currentValue !== 'number') {
+      throw new Error('All parameters must be numbers');
+    }
+    
+    if (thresholdHigh <= thresholdLow) {
+      throw new Error('thresholdHigh must be greater than thresholdLow');
+    }
+    
+    if (mu < thresholdLow || mu > thresholdHigh) {
+      throw new Error('mu must be between thresholdLow and thresholdHigh');
+    }
+    
+    // Determine signal based on current value
+    if (currentValue >= thresholdHigh) {
+      console.log(`[Signal] token1BuySignal: currentValue (${currentValue.toFixed(10)}) >= thresholdHigh (${thresholdHigh.toFixed(10)})`);
+      return Signal.TOKEN1_BUY;
+    } else if (currentValue >= mu && currentValue < thresholdHigh) {
+      console.log(`[Signal] token2MeanRevertSignal: thresholdHigh (${thresholdHigh.toFixed(10)}) > currentValue (${currentValue.toFixed(10)}) >= mu (${mu.toFixed(10)})`);
+      return Signal.TOKEN2_MEAN_REVERT;
+    } else if (currentValue > thresholdLow && currentValue < mu) {
+      console.log(`[Signal] token1MeanRevertSignal: mu (${mu.toFixed(10)}) > currentValue (${currentValue.toFixed(10)}) > thresholdLow (${thresholdLow.toFixed(10)})`);
+      return Signal.TOKEN1_MEAN_REVERT;
+    } else if (currentValue <= thresholdLow) {
+      console.log(`[Signal] token2BuySignal: currentValue (${currentValue.toFixed(10)}) <= thresholdLow (${thresholdLow.toFixed(10)})`);
+      return Signal.TOKEN2_BUY;
+    }
+    
+    // This should never be reached given the logic above, but adding for safety
+    throw new Error(`Unable to categorize currentValue (${currentValue}) with thresholds`);
+    
+  } catch (error) {
+    const errorMsg = `Error determining signal: ${error.message}`;
+    console.error(`[Signal] ${errorMsg}`);
+    throw new Error(errorMsg);
+  }
+}
+
+/**
+ * Determine trading action based on current position and signal
+ * @param {string} newPosition - Current position enum value
+ * @param {string} newSignal - Trading signal enum value
+ * @returns {string} - Action enum value
+ */
+function determineAction(newPosition, newSignal) {
+  console.log(`[Action] Evaluating signal=${newSignal}, position=${newPosition}`);
+  
+  // token1BuySignal actions
+  if (newSignal === Signal.TOKEN1_BUY) {
+    if (newPosition === Position.TOKEN1 || newPosition === Position.NEUTRAL) {
+      console.log('[Action] token1Leverage: signal=token1BuySignal, position=token1 OR neutral');
+      return Action.TOKEN1_LEVERAGE;
+    } else if (newPosition === Position.TOKEN2 || newPosition === Position.TOKEN2_FULLY_LEVERAGED) {
+      console.log('[Action] token2Deleverage: signal=token1BuySignal, position=token2 OR token2FullyLeveraged');
+      return Action.TOKEN2_DELEVERAGE;
+    }
+  }
+  
+  // token1MeanRevertSignal actions
+  else if (newSignal === Signal.TOKEN1_MEAN_REVERT) {
+    if (newPosition === Position.TOKEN1_FULLY_LEVERAGED || newPosition === Position.TOKEN1) {
+      console.log('[Action] token1Deleverage: signal=token1MeanRevertSignal, position=token1FullyLeveraged OR token1');
+      return Action.TOKEN1_DELEVERAGE;
+    }
+  }
+  
+  // token2BuySignal actions
+  else if (newSignal === Signal.TOKEN2_BUY) {
+    if (newPosition === Position.TOKEN2 || newPosition === Position.NEUTRAL) {
+      console.log('[Action] token2Leverage: signal=token2BuySignal, position=token2 OR neutral');
+      return Action.TOKEN2_LEVERAGE;
+    } else if (newPosition === Position.TOKEN1 || newPosition === Position.TOKEN1_FULLY_LEVERAGED) {
+      console.log('[Action] token1Deleverage: signal=token2BuySignal, position=token1 OR token1FullyLeveraged');
+      return Action.TOKEN1_DELEVERAGE;
+    }
+  }
+  
+  // token2MeanRevertSignal actions
+  else if (newSignal === Signal.TOKEN2_MEAN_REVERT) {
+    if (newPosition === Position.TOKEN2_FULLY_LEVERAGED || newPosition === Position.TOKEN2) {
+      console.log('[Action] token2Deleverage: signal=token2MeanRevertSignal, position=token2FullyLeveraged OR token2');
+      return Action.TOKEN2_DELEVERAGE;
+    }
+  }
+  
+  // All other combinations result in no action
+  console.log(`[Action] noAction: signal=${newSignal}, position=${newPosition} combination requires no action`);
+  return Action.NO_ACTION;
 }
 
 /**
@@ -306,105 +434,130 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
   }
 
   const { tokenContracts, aaveContracts, token1TargetLTV, token2TargetLTV } = config;
-  const positionData = await checkPosition(tokenContracts, PK, aaveContracts);
-  const newPosition = determinePosition(positionData, token1TargetLTV, token2TargetLTV);
   
-  // Only update position if we got valid data (not error)
-  if (newPosition !== 'error') {
+  try {
+    // Get current position and signal
+    const positionData = await checkPosition(tokenContracts, PK, aaveContracts);
+    const newPosition = determinePosition(positionData, token1TargetLTV, token2TargetLTV);
+    const newSignal = determineSignal(thresholdHigh, thresholdLow, mu, currentValue);
+    const action = determineAction(newPosition, newSignal);
+    
+    // Update global position
     position = newPosition;
-  }
-  
-  console.log(`[Signal] position=${position} (${positionData.token1Symbol}: ${positionData.token1Balance}, ${positionData.token2Symbol}: ${positionData.token2Balance})`);
+    
+    console.log(`[Signal] position=${position} (${positionData.token1Symbol}: ${positionData.token1Balance}, ${positionData.token2Symbol}: ${positionData.token2Balance})`);
+    console.log(`[Signal] signal=${newSignal}, action=${action}`);
 
-  // entry / exit logic
-  if (!position) {
-    if (currentValue > thresholdHigh) {
-      const action = requireLido ? 'LONG wstETH (ratio above threshold)' : 'LONG token1 (price above threshold)';
-      console.log(`➡️ Open ${action}`);
+    // Execute the determined action
+    if (action === Action.TOKEN1_LEVERAGE) {
+      const actionDesc = requireLido ? 'LONG wstETH (leverage token1)' : 'LONG token1 (leverage token1)';
+      console.log(`➡️ ${actionDesc}`);
       
-      // Swap all token2 for token1 using proper decimals
       try {
-        const swapAmount = ethers.parseUnits(positionData.token2Balance, positionData.token2Decimals);
-        await executeSwap('base', tokenContracts.token2.target, tokenContracts.token1.target, swapAmount.toString(), PK, 'kyberswap', '0.3', false, true);
+        // Use Aave leverage function
+        await leverage({
+          targetToken: 'token1',
+          positionData: positionData,
+          userAddress: PK,
+          tokenContracts: tokenContracts,
+          targetLtv: token1TargetLTV,
+          chain: 'base',
+          aggregator: 'kyberswap',
+          slippage: '0.5'
+        });
         
-        // Check position again after swap
+        // Check position again after leverage
         const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
-        const newPosition = determinePosition(updatedPositionData, token1TargetLTV, token2TargetLTV);
-        position = newPosition;
+        const updatedPosition = determinePosition(updatedPositionData, token1TargetLTV, token2TargetLTV);
+        position = updatedPosition;
         
-        // Log whether the resulting position is desired
-        if (newPosition === 'token1') {
-          console.log(`✅ Correct position 'token1' after swap`);
-        } else {
-          console.log(`❌ Incorrect position '${newPosition}' after swap - expected 'token1'`);
-        }
-        console.log(`[Signal] Position after swap: ${position}`);
+        console.log(`[Signal] Position after token1 leverage: ${position}`);
       } catch (error) {
-        console.error('[Signal] Failed to execute entry swap:', error);
+        console.error('[Signal] Failed to execute token1 leverage:', error);
       }
-    } else if (currentValue < thresholdLow) {
-      const action = requireLido ? 'LONG ETH (ratio below threshold)' : 'LONG token2 (price below threshold)';
-      console.log(`➡️ Open ${action}`);
+    } else if (action === Action.TOKEN2_LEVERAGE) {
+      const actionDesc = requireLido ? 'LONG ETH (leverage token2)' : 'LONG token2 (leverage token2)';
+      console.log(`➡️ ${actionDesc}`);
       
-      // Swap all token1 for token2 using proper decimals
       try {
-        const swapAmount = ethers.parseUnits(positionData.token1Balance, positionData.token1Decimals);
-        await executeSwap('base', tokenContracts.token1.target, tokenContracts.token2.target, swapAmount.toString(), PK, 'kyberswap', '0.3', false, true);
+        // Use Aave leverage function
+        await leverage({
+          targetToken: 'token2',
+          positionData: positionData,
+          userAddress: PK,
+          tokenContracts: tokenContracts,
+          targetLtv: token2TargetLTV,
+          chain: 'base',
+          aggregator: 'kyberswap',
+          slippage: '0.5'
+        });
         
-        // Check position again after swap
+        // Check position again after leverage
         const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
-        const newPosition = determinePosition(updatedPositionData, token1TargetLTV, token2TargetLTV);
-        position = newPosition;
+        const updatedPosition = determinePosition(updatedPositionData, token1TargetLTV, token2TargetLTV);
+        position = updatedPosition;
         
-        // Log whether the resulting position is desired
-        if (newPosition === 'token2') {
-          console.log(`✅ Correct position 'token2' after swap`);
-        } else {
-          console.log(`❌ Incorrect position '${newPosition}' after swap - expected 'token2'`);
-        }
-        console.log(`[Signal] Position after swap: ${position}`);
+        console.log(`[Signal] Position after token2 leverage: ${position}`);
       } catch (error) {
-        console.error('[Signal] Failed to execute entry swap:', error);
+        console.error('[Signal] Failed to execute token2 leverage:', error);
       }
+    } else if (action === Action.TOKEN1_DELEVERAGE) {
+      const actionDesc = requireLido ? 'Deleverage token1 (close/reduce wstETH position)' : 'Deleverage token1 (close/reduce token1 position)';
+      console.log(`🛑 ${actionDesc}`);
+      
+      try {
+        // Use Aave deleverage function
+        await deleverage({
+          collateralToken: 'token1',
+          positionData: positionData,
+          userAddress: PK,
+          tokenContracts: tokenContracts,
+          targetLtv: token1TargetLTV * 0.8, // Reduce LTV to 80% of target for deleveraging
+          chain: 'base',
+          aggregator: 'kyberswap',
+          slippage: '1.0'
+        });
+        
+        // Check position again after deleverage
+        const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
+        const updatedPosition = determinePosition(updatedPositionData, token1TargetLTV, token2TargetLTV);
+        position = updatedPosition;
+        
+        console.log(`[Signal] Position after token1 deleverage: ${position}`);
+      } catch (error) {
+        console.error('[Signal] Failed to execute token1 deleverage:', error);
+      }
+    } else if (action === Action.TOKEN2_DELEVERAGE) {
+      const actionDesc = requireLido ? 'Deleverage token2 (close/reduce ETH position)' : 'Deleverage token2 (close/reduce token2 position)';
+      console.log(`🛑 ${actionDesc}`);
+      
+      try {
+        // Use Aave deleverage function
+        await deleverage({
+          collateralToken: 'token2',
+          positionData: positionData,
+          userAddress: PK,
+          tokenContracts: tokenContracts,
+          targetLtv: token2TargetLTV * 0.8, // Reduce LTV to 80% of target for deleveraging
+          chain: 'base',
+          aggregator: 'kyberswap',
+          slippage: '1.0'
+        });
+        
+        // Check position again after deleverage
+        const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
+        const updatedPosition = determinePosition(updatedPositionData, token1TargetLTV, token2TargetLTV);
+        position = updatedPosition;
+        
+        console.log(`[Signal] Position after token2 deleverage: ${position}`);
+      } catch (error) {
+        console.error('[Signal] Failed to execute token2 deleverage:', error);
+      }
+    } else if (action === Action.NO_ACTION) {
+      console.log('⏸️ No action required based on current signal and position');
     }
-  } else {
-    // exit on mean reversion
-    if ((position === 'token1' || position === 'token1FullyLeveraged') && currentValue <= mu) {
-      const action = requireLido ? 'Close LONG wstETH; ratio reverted to µ' : 'Close LONG token1; price reverted to µ';
-      console.log(`🛑 ${action}`);
-      
-      // Swap half of token1 for token2 to return to neutral using proper decimals
-      try {
-        const halfAmount = ethers.parseUnits(positionData.token1Balance, positionData.token1Decimals) / 2n;
-        await executeSwap('base', tokenContracts.token1.target, tokenContracts.token2.target, halfAmount.toString(), PK, 'kyberswap', '1.0', false, true);
-        
-        // Check position again after swap
-        const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
-        const newPosition = determinePosition(updatedPositionData, token1TargetLTV, token2TargetLTV);
-        position = newPosition;
-        
-        console.log(`[Signal] Position after exit swap: ${position}`);
-      } catch (error) {
-        console.error('[Signal] Failed to execute exit swap:', error);
-      }
-    } else if ((position === 'token2' || position === 'token2FullyLeveraged') && currentValue >= mu) {
-      const action = requireLido ? 'Close LONG ETH; ratio reverted to µ' : 'Close LONG token2; price reverted to µ';
-      console.log(`🛑 ${action}`);
-      
-      // Swap half of token2 for token1 to return to neutral using proper decimals
-      try {
-        const halfAmount = ethers.parseUnits(positionData.token2Balance, positionData.token2Decimals) / 2n;
-        await executeSwap('base', tokenContracts.token2.target, tokenContracts.token1.target, halfAmount.toString(), PK, 'kyberswap', '1.0', false, true);
-        
-        // Check position again after swap
-        const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
-        const newPosition = determinePosition(updatedPositionData, token1TargetLTV, token2TargetLTV);
-        position = newPosition;
-        
-        console.log(`[Signal] Position after exit swap: ${position}`);
-      } catch (error) {
-        console.error('[Signal] Failed to execute exit swap:', error);
-      }
-    }
+  } catch (error) {
+    console.error('[Signal] Error in signal execution:', error);
+    return;
   }
 }
