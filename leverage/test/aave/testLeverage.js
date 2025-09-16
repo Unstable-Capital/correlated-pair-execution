@@ -43,13 +43,13 @@ async function testLeverage() {
     });
     
     // Test leverage with different scenarios
-    console.log('\n--- Test Case 1: Leverage wstETH position with target LTV 50% ---');
+    console.log('\n--- Test Case 1: Leverage wstETH position with trading LTV 50% ---');
     const leverageResult1 = await leverage({
       targetToken: 'token1', // wstETH
       positionData: positionData,
       userAddress: USER_ADDRESS,
       tokenContracts: tokenContracts,
-      targetLtv: 0.50, // 50% LTV
+      tradingLtv: 0.50, // 50% LTV
       chain: CHAIN,
       aggregator: 'kyberswap',
       slippage: '0.5'
@@ -73,7 +73,7 @@ async function testLeverage() {
       positionData: updatedPosition1,
       userAddress: USER_ADDRESS,
       tokenContracts: tokenContracts,
-      targetLtv: 0.70, // 70% LTV
+      tradingLtv: 0.70, // 70% LTV
       chain: CHAIN,
       aggregator: 'kyberswap',
       slippage: '0.5'
@@ -128,7 +128,7 @@ async function testDeleverage() {
       positionData: positionData,
       userAddress: USER_ADDRESS,
       tokenContracts: tokenContracts,
-      targetLtv: 0.50, // 50% LTV
+      tradingLtv: 0.50, // 50% LTV
       chain: CHAIN,
       aggregator: 'kyberswap',
       slippage: '1.0'
@@ -155,7 +155,7 @@ async function testDeleverage() {
       positionData: updatedPosition1,
       userAddress: USER_ADDRESS,
       tokenContracts: tokenContracts,
-      targetLtv: 0.70, // 70% LTV
+      tradingLtv: 0.70, // 70% LTV
       chain: CHAIN,
       aggregator: 'kyberswap',
       slippage: '1.0'
@@ -207,7 +207,7 @@ async function testEdgeCases() {
         positionData: positionData,
         userAddress: USER_ADDRESS,
         tokenContracts: tokenContracts,
-        targetLtv: 0.95, // Very high LTV - might not be possible
+        tradingLtv: 0.95, // Very high LTV - might not be possible
         chain: CHAIN,
         aggregator: 'kyberswap',
         slippage: '0.5'
@@ -226,7 +226,7 @@ async function testEdgeCases() {
         positionData: positionData,
         userAddress: USER_ADDRESS,
         tokenContracts: tokenContracts,
-        targetLtv: 0.50,
+        tradingLtv: 0.50,
         chain: CHAIN,
         aggregator: 'kyberswap',
         slippage: '1.0'
@@ -243,7 +243,7 @@ async function testEdgeCases() {
         positionData: positionData,
         userAddress: USER_ADDRESS,
         tokenContracts: tokenContracts,
-        targetLtv: 0.01, // Very low LTV
+        tradingLtv: 0.01, // Very low LTV
         chain: CHAIN,
         aggregator: 'kyberswap',
         slippage: '0.5'

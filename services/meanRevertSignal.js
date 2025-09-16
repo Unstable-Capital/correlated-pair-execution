@@ -41,12 +41,12 @@ let entryRatio = null; // ratio at entry (for Lido mode) or price at entry (for 
 /**
  * Determine position based on net token balances (wallet + aToken - debt) in USD value
  * @param {Object} positionData - Object containing token balances, Aave data, and oracle prices
- * @param {number} token1TargetLTV - Target LTV for token1 position (default: 0.8)
- * @param {number} token2TargetLTV - Target LTV for token2 position (default: 0.8)
+ * @param {number} token1TargetLTV - Target LTV for token1 position (default: 0.5)
+ * @param {number} token2TargetLTV - Target LTV for token2 position (default: 0.5)
  * @returns {string} - Position enum value
  * @throws {Error} - If unable to determine position due to invalid data
  */
-function determinePosition(positionData, token1TargetLTV = 0.8, token2TargetLTV = 0.8) {
+function determinePosition(positionData, token1TargetLTV = 0.5, token2TargetLTV = 0.5) {
   try {
     // Calculate net balances: wallet + aToken - debt
     const token1NetBalance = parseFloat(positionData.token1Balance) + 
@@ -433,7 +433,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
     return;
   }
 
-  const { tokenContracts, aaveContracts, token1TargetLTV, token2TargetLTV } = config;
+  const { tokenContracts, aaveContracts, token1TargetLTV, token2TargetLTV, token1TradingLTV, token2TradingLTV } = config;
   
   try {
     // Get current position and signal
@@ -460,7 +460,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           positionData: positionData,
           userAddress: PK,
           tokenContracts: tokenContracts,
-          targetLtv: token1TargetLTV,
+          tradingLtv: token1TradingLTV,
           chain: 'base',
           aggregator: 'kyberswap',
           slippage: '0.5'
@@ -486,7 +486,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           positionData: positionData,
           userAddress: PK,
           tokenContracts: tokenContracts,
-          targetLtv: token2TargetLTV,
+          tradingLtv: token2TradingLTV,
           chain: 'base',
           aggregator: 'kyberswap',
           slippage: '0.5'
@@ -512,7 +512,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           positionData: positionData,
           userAddress: PK,
           tokenContracts: tokenContracts,
-          targetLtv: token1TargetLTV,
+          tradingLtv: token1TradingLTV,
           chain: 'base',
           aggregator: 'kyberswap',
           slippage: '1.0'
@@ -538,7 +538,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           positionData: positionData,
           userAddress: PK,
           tokenContracts: tokenContracts,
-          targetLtv: token2TargetLTV,
+          tradingLtv: token2TradingLTV,
           chain: 'base',
           aggregator: 'kyberswap',
           slippage: '1.0'

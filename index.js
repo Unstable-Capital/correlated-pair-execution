@@ -29,7 +29,9 @@ function parseArgs() {
     lowPercentile: 5,
     // TODO: if not provided in CLI, default to aave contract provided LTV minus a default offset rather than default to 0.8
     token1TargetLTV: 0.5,
-    token2TargetLTV: 0.5
+    token2TargetLTV: 0.5,
+    token1TradingLTV: 0.7,
+    token2TradingLTV: 0.7
   };
 
   for (let i = 0; i < args.length; i++) {
@@ -64,6 +66,12 @@ function parseArgs() {
       case '--token2-target-ltv':
         config.token2TargetLTV = parseFloat(args[++i]);
         break;
+      case '--token1-trading-ltv':
+        config.token1TradingLTV = parseFloat(args[++i]);
+        break;
+      case '--token2-trading-ltv':
+        config.token2TradingLTV = parseFloat(args[++i]);
+        break;
       case '--help':
         console.log(`
 Usage: node index.js [options]
@@ -77,13 +85,15 @@ Options:
   --time-window <days>         Time window for signal calculation (default: 7)
   --high-percentile <number>   High percentile threshold (default: 95)
   --low-percentile <number>    Low percentile threshold (default: 5)
-  --token1-target-ltv <float>  Target LTV for token1 positions (default: 0.8)
-  --token2-target-ltv <float>  Target LTV for token2 positions (default: 0.8)
+  --token1-target-ltv <float>  Target LTV for token1 positions (default: 0.5)
+  --token2-target-ltv <float>  Target LTV for token2 positions (default: 0.5)
+  --token1-trading-ltv <float> Trading LTV for token1 positions (default: 0.7)
+  --token2-trading-ltv <float> Trading LTV for token2 positions (default: 0.7)
   --help                       Show this help message
 
 Examples:
   # WETH/WSTETH pair with Lido and custom LTV targets
-  node index.js --chain base --token1 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --token2 0x4200000000000000000000000000000000000006 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --require-lido --token1-target-ltv 0.75 --token2-target-ltv 0.8
+  node index.js --chain base --token1 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --token2 0x4200000000000000000000000000000000000006 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --require-lido --token1-target-ltv 0.5 --token2-target-ltv 0.5 --token1-trading-ltv 0.75 --token2-trading-ltv 0.8
 
   # Generic pair without Lido
   node index.js --chain mainnet --token1 0xA0b86a33E6441b8c4C8D7d3C3Bc0C8c8c8c8c8c8 --token2 0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984 --pool-address 0x0987654321098765432109876543210987654321

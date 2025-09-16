@@ -298,7 +298,7 @@ export async function aaveRepay({
  * @param {Object} params.positionData - Current position data from checkPosition
  * @param {string} params.userAddress - User address
  * @param {Object} params.tokenContracts - Token contract instances with metadata
- * @param {number} params.targetLtv - Target loan-to-value ratio (default: 0.8 = 80%)
+ * @param {number} params.tradingLtv - Trading loan-to-value ratio (default: 0.7 = 70%)
  * @param {string} params.chain - Chain identifier (default: 'base')
  * @param {string} params.aggregator - DEX aggregator to use (default: 'kyberswap')
  * @param {string} params.slippage - Slippage tolerance (default: '0.5')
@@ -309,7 +309,7 @@ export async function leverage({
   positionData,
   userAddress,
   tokenContracts,
-  targetLtv = 0.8,
+  tradingLtv = 0.7,
   chain = 'base',
   aggregator = 'kyberswap',
   slippage = '0.5'
@@ -325,7 +325,7 @@ export async function leverage({
   const borrowDecimals = isToken1Target ? positionData.token2Decimals : positionData.token1Decimals;
 
   console.log(`[Leverage] Starting leverage operation for ${targetSymbol} against ${borrowSymbol}`);
-  console.log(`[Leverage] Target LTV: ${(targetLtv * 100).toFixed(1)}%`);
+  console.log(`[Leverage] Trading LTV: ${(tradingLtv * 100).toFixed(1)}%`);
   
   let lastHash = '';
 
@@ -342,11 +342,11 @@ export async function leverage({
     // Calculate how much more we can borrow
     const collateralValueUsd = parseFloat(currentCollateral) * parseFloat(targetPriceUsd);
     const currentDebtValueUsd = parseFloat(currentDebt) * parseFloat(borrowPriceUsd);
-    const maxBorrowValueUsd = collateralValueUsd * targetLtv;
+    const maxBorrowValueUsd = collateralValueUsd * tradingLtv;
     const additionalBorrowValueUsd = maxBorrowValueUsd - currentDebtValueUsd;
     
     if (additionalBorrowValueUsd <= 0) {
-      console.log(`[Leverage] Already at or above target LTV (${((currentDebtValueUsd / collateralValueUsd) * 100).toFixed(1)}%). No additional borrowing needed.`);
+      console.log(`[Leverage] Already at or above trading LTV (${((currentDebtValueUsd / collateralValueUsd) * 100).toFixed(1)}%). No additional borrowing needed.`);
       
       // Still check if there are tokens in wallet to supply as collateral
       const targetTokenContract = isToken1Target ? tokenContracts.token1 : tokenContracts.token2;
@@ -433,7 +433,7 @@ export async function leverage({
  * @param {Object} params.positionData - Current position data from checkPosition
  * @param {string} params.userAddress - User address  
  * @param {Object} params.tokenContracts - Token contract instances with metadata
- * @param {number} params.targetLtv - Target loan-to-value ratio after deleveraging (default: 0.7 = 70%)
+ * @param {number} params.tradingLtv - Trading loan-to-value ratio after deleveraging (default: 0.7 = 70%)
  * @param {string} params.chain - Chain identifier (default: 'base')
  * @param {string} params.aggregator - DEX aggregator to use (default: 'kyberswap')
  * @param {string} params.slippage - Slippage tolerance (default: '1.0')
@@ -444,7 +444,7 @@ export async function deleverage({
   positionData,
   userAddress,
   tokenContracts,
-  targetLtv = 0.7,
+  tradingLtv = 0.7,
   chain = 'base', 
   aggregator = 'kyberswap',
   slippage = '1.0'
@@ -460,7 +460,7 @@ export async function deleverage({
   const debtDecimals = isToken1Collateral ? positionData.token2Decimals : positionData.token1Decimals;
 
   console.log(`[Deleverage] Starting deleverage operation for ${collateralSymbol} collateral`);
-  console.log(`[Deleverage] Target LTV: ${(targetLtv * 100).toFixed(1)}%`);
+  console.log(`[Deleverage] Trading LTV: ${(tradingLtv * 100).toFixed(1)}%`);
   
   let lastHash = '';
 
@@ -496,11 +496,11 @@ export async function deleverage({
     // Debt is greater than zero: calculate how much collateral we can withdraw while maintaining target LTV
     const collateralValueUsd = parseFloat(currentCollateral) * parseFloat(collateralPriceUsd);
     const debtValueUsd = parseFloat(currentDebt) * parseFloat(debtPriceUsd);
-    const targetCollateralValueUsd = debtValueUsd / targetLtv;
+    const targetCollateralValueUsd = debtValueUsd / tradingLtv;
     const excessCollateralValueUsd = collateralValueUsd - targetCollateralValueUsd;
     
     if (excessCollateralValueUsd <= 0) {
-      console.log(`[Deleverage] Already at or below target LTV. No collateral can be withdrawn.`);
+      console.log(`[Deleverage] Already at or below trading LTV. No collateral can be withdrawn.`);
       console.log(`[Deleverage] Checking wallet for debt tokens to repay...`);
       
       // Check if there are debt tokens in wallet to repay
