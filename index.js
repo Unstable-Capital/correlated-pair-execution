@@ -10,6 +10,7 @@ import { executeMeanRevertSignal } from "./services/meanRevertSignal.js";
 import { rpcUrl, erc20Abi } from "./config/rpcConfig.js";
 import { address } from "./config/addressConfig.js";
 import { initializeAaveContracts } from "./leverage/aave.js";
+import { initializeTokenContracts } from "./config/tokenConfig.js";
 
 // where we persist our history
 const LIDO_FILE = process.env.LIDO_FILE || path.join(__dirname, "lidoHistory.ndjson");
@@ -96,30 +97,21 @@ async function main() {
   console.log(`[Main] Starting with configuration:`, config);
 
   // Initialize token contracts for position checking
-  const { JsonRpcProvider, Contract } = await import('ethers');
+  const { JsonRpcProvider } = await import('ethers');
   const provider = new JsonRpcProvider(rpcUrl[config.chain]);
 
-  const token1Contract = new Contract(config.token1, erc20Abi, provider);
-  const token2Contract = new Contract(config.token2, erc20Abi, provider);
-  
-  // Get token metadata
-  const [token1Decimals, token2Decimals, token1Symbol, token2Symbol] = await Promise.all([
-    token1Contract.decimals(),
-    token2Contract.decimals(),
-    token1Contract.symbol(),
-    token2Contract.symbol()
-  ]);
-  
-  config.tokenContracts = {
-    token1: token1Contract,
-    token2: token2Contract,
-    token1Decimals: Number(token1Decimals),
-    token2Decimals: Number(token2Decimals),
-    token1Symbol,
-    token2Symbol
-  };
-  
-  console.log(`[Main] Token contracts initialized: ${token1Symbol}(${config.tokenContracts.token1Decimals} decimals), ${token2Symbol}(${config.tokenContracts.token2Decimals} decimals)`);
+  // Initialize token contracts using helper function
+  try {
+    console.log(`[Main] Initializing token contracts...`);
+    config.tokenContracts = await initializeTokenContracts(config.token1, config.token2, provider);
+    
+    console.log(`[Main] Token contracts initialized successfully`);
+    console.log(`[Main] - ${config.tokenContracts.token1Symbol}(${config.tokenContracts.token1Decimals} decimals): ${config.tokenContracts.addresses.token1}`);
+    console.log(`[Main] - ${config.tokenContracts.token2Symbol}(${config.tokenContracts.token2Decimals} decimals): ${config.tokenContracts.addresses.token2}`);
+  } catch (error) {
+    console.error(`[Main] Failed to initialize token contracts:`, error);
+    process.exit(1);
+  }
 
   // Initialize Aave contracts (only for supported chains)
   if (address[config.chain]?.aave?.poolProxy) {

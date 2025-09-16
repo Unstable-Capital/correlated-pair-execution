@@ -2,36 +2,30 @@ import { checkPosition } from '../meanRevertSignal.js';
 import { PK, RPC } from '../../config/walletConfig.js';
 import { chainId } from '../../config/chainIdConfig.js';
 import { ethers } from 'ethers';
-import { erc20Abi } from '../../config/rpcConfig.js';
 import { address } from '../../config/addressConfig.js';
 import { initializeAaveContracts } from '../../leverage/aave.js';
+import { initializeTokenContracts } from '../../config/tokenConfig.js';
 
 async function main() {
   const wstethBaseAddress = '0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452';
   const wethBaseAddress = '0x4200000000000000000000000000000000000006';
   const userAddress = PK;
   
-  // Create provider and token contracts
+  // Create provider and initialize token contracts using helper function
   const provider = new ethers.JsonRpcProvider(RPC, chainId.base);
-  const token1Contract = new ethers.Contract(wstethBaseAddress, erc20Abi, provider);
-  const token2Contract = new ethers.Contract(wethBaseAddress, erc20Abi, provider);
   
-  // Get token metadata (same as in index.js)
-  const [token1Decimals, token2Decimals, token1Symbol, token2Symbol] = await Promise.all([
-    token1Contract.decimals(),
-    token2Contract.decimals(),
-    token1Contract.symbol(),
-    token2Contract.symbol()
-  ]);
-  
-  const tokenContracts = {
-    token1: token1Contract,
-    token2: token2Contract,
-    token1Symbol,
-    token2Symbol,
-    token1Decimals: Number(token1Decimals),
-    token2Decimals: Number(token2Decimals)
-  };
+  let tokenContracts;
+  try {
+    console.log('[Test] Initializing token contracts...');
+    tokenContracts = await initializeTokenContracts(wstethBaseAddress, wethBaseAddress, provider);
+    
+    console.log('[Test] Token contracts initialized successfully');
+    console.log(`[Test] - ${tokenContracts.token1Symbol}(${tokenContracts.token1Decimals} decimals): ${tokenContracts.addresses.token1}`);
+    console.log(`[Test] - ${tokenContracts.token2Symbol}(${tokenContracts.token2Decimals} decimals): ${tokenContracts.addresses.token2}`);
+  } catch (error) {
+    console.error('[Test] Failed to initialize token contracts:', error);
+    process.exit(1);
+  }
   
   // Initialize Aave contracts (if available for base chain)
   let aaveContracts = null;
