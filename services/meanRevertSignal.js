@@ -17,9 +17,11 @@ let entryRatio = null; // ratio at entry (for Lido mode) or price at entry (for 
 /**
  * Determine position based on net token balances (wallet + aToken - debt) in USD value
  * @param {Object} positionData - Object containing token balances, Aave data, and oracle prices
- * @returns {string|null|'error'} - Position: 'token1', 'token2', null (neutral), or 'error'
+ * @param {number} token1TargetLTV - Target LTV for token1 position (default: 0.8)
+ * @param {number} token2TargetLTV - Target LTV for token2 position (default: 0.8)
+ * @returns {string} - Position: 'token1', 'token1FullyLeveraged', 'token2', 'token2FullyLeveraged', 'neutral', or 'error'
  */
-function determinePosition(positionData) {
+function determinePosition(positionData, token1TargetLTV = 0.8, token2TargetLTV = 0.8) {
   try {
     // Calculate net balances: wallet + aToken - debt
     const token1NetBalance = parseFloat(positionData.token1Balance) + 
@@ -40,19 +42,33 @@ function determinePosition(positionData) {
     // Determine position based on which token has positive balance and the other negative
     // token1 position: token1 balance is positive and token2 balance is negative
     if (token1UsdValue > 0 && token2UsdValue < 0) {
-      console.log(`[Position Check] ${positionData.token1Symbol}`);
-      return 'token1';
+      // Check if position is fully leveraged
+      const leverageRatio = Math.abs(token1UsdValue) * token1TargetLTV;
+      if (leverageRatio <= Math.abs(token2UsdValue)) {
+        console.log(`[Position Check] ${positionData.token1Symbol} Fully Leveraged (leverage ratio: ${leverageRatio.toFixed(2)} <= debt: ${Math.abs(token2UsdValue).toFixed(2)})`);
+        return 'token1FullyLeveraged';
+      } else {
+        console.log(`[Position Check] ${positionData.token1Symbol} (can leverage more: ${leverageRatio.toFixed(2)} > debt: ${Math.abs(token2UsdValue).toFixed(2)})`);
+        return 'token1';
+      }
     }
     
     // token2 position: token2 balance is positive and token1 balance is negative  
     if (token2UsdValue > 0 && token1UsdValue < 0) {
-      console.log(`[Position Check] ${positionData.token2Symbol}`);
-      return 'token2';
+      // Check if position is fully leveraged
+      const leverageRatio = Math.abs(token2UsdValue) * token2TargetLTV;
+      if (leverageRatio <= Math.abs(token1UsdValue)) {
+        console.log(`[Position Check] ${positionData.token2Symbol} Fully Leveraged (leverage ratio: ${leverageRatio.toFixed(2)} <= debt: ${Math.abs(token1UsdValue).toFixed(2)})`);
+        return 'token2FullyLeveraged';
+      } else {
+        console.log(`[Position Check] ${positionData.token2Symbol} (can leverage more: ${leverageRatio.toFixed(2)} > debt: ${Math.abs(token1UsdValue).toFixed(2)})`);
+        return 'token2';
+      }
     }
     
     // Otherwise, position is neutral
     console.log('[Position Check] Neutral');
-    return null;
+    return 'neutral';
     
   } catch (error) {
     console.error('[Position Check] Error determining position:', error);
@@ -289,9 +305,9 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
     return;
   }
 
-  const { tokenContracts, aaveContracts } = config;
+  const { tokenContracts, aaveContracts, token1TargetLTV, token2TargetLTV } = config;
   const positionData = await checkPosition(tokenContracts, PK, aaveContracts);
-  const newPosition = determinePosition(positionData);
+  const newPosition = determinePosition(positionData, token1TargetLTV, token2TargetLTV);
   
   // Only update position if we got valid data (not error)
   if (newPosition !== 'error') {
@@ -313,7 +329,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         
         // Check position again after swap
         const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
-        const newPosition = determinePosition(updatedPositionData);
+        const newPosition = determinePosition(updatedPositionData, token1TargetLTV, token2TargetLTV);
         position = newPosition;
         
         // Log whether the resulting position is desired
@@ -337,7 +353,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         
         // Check position again after swap
         const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
-        const newPosition = determinePosition(updatedPositionData);
+        const newPosition = determinePosition(updatedPositionData, token1TargetLTV, token2TargetLTV);
         position = newPosition;
         
         // Log whether the resulting position is desired
@@ -353,7 +369,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
     }
   } else {
     // exit on mean reversion
-    if (position === 'token1' && currentValue <= mu) {
+    if ((position === 'token1' || position === 'token1FullyLeveraged') && currentValue <= mu) {
       const action = requireLido ? 'Close LONG wstETH; ratio reverted to µ' : 'Close LONG token1; price reverted to µ';
       console.log(`🛑 ${action}`);
       
@@ -364,14 +380,14 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         
         // Check position again after swap
         const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
-        const newPosition = determinePosition(updatedPositionData);
+        const newPosition = determinePosition(updatedPositionData, token1TargetLTV, token2TargetLTV);
         position = newPosition;
         
         console.log(`[Signal] Position after exit swap: ${position}`);
       } catch (error) {
         console.error('[Signal] Failed to execute exit swap:', error);
       }
-    } else if (position === 'token2' && currentValue >= mu) {
+    } else if ((position === 'token2' || position === 'token2FullyLeveraged') && currentValue >= mu) {
       const action = requireLido ? 'Close LONG ETH; ratio reverted to µ' : 'Close LONG token2; price reverted to µ';
       console.log(`🛑 ${action}`);
       
@@ -382,7 +398,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         
         // Check position again after swap
         const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
-        const newPosition = determinePosition(updatedPositionData);
+        const newPosition = determinePosition(updatedPositionData, token1TargetLTV, token2TargetLTV);
         position = newPosition;
         
         console.log(`[Signal] Position after exit swap: ${position}`);
