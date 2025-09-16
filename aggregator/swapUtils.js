@@ -32,7 +32,7 @@ export async function executeSwap(chain, fromToken, toToken, amount, userAddress
       }
     });
     
-    console.log(`[Swap] Quote received: ${quote.toTokenAmount} ${quote.toTokenSymbol} for ${quote.fromTokenAmount} ${quote.fromTokenSymbol}`);
+    console.log(`[Swap] Quote received: ${quote.amountReturned || 'unknown'} output tokens for ${amount} input tokens`);
     
     // Prepare EIP-5792 data for approvals if needed
     const eip5792 = {};
@@ -92,7 +92,7 @@ export async function getSwapQuote(chain, fromToken, toToken, amount, userAddres
       }
     });
     
-    console.log(`[Quote] Quote received: ${quote.toTokenAmount} ${quote.toTokenSymbol} for ${quote.fromTokenAmount} ${quote.fromTokenSymbol}`);
+    console.log(`[Quote] Quote received: ${quote.amountReturned || 'unknown'} output tokens for ${amount} input tokens`);
     return quote;
     
   } catch (error) {

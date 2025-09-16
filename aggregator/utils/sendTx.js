@@ -12,7 +12,7 @@ export async function sendTx(calls, chainId) {
   const signer = new ethers.Wallet(SK, provider);
 
   let lastHash = '';
-	console.log("calls: ", calls);
+	// console.log("calls: ", calls);
   for (const call of calls) {
     const { to, data, value } = call;
     if (typeof to !== 'string' || data == '0x') {
@@ -30,7 +30,7 @@ export async function sendTx(calls, chainId) {
       const estimated = await signer.estimateGas(txRequest);
       // add 40% buffer
 
-			console.log("estimated", estimated);
+			// console.log("estimated", estimated);
       call.gas = (estimated * 14n) / 10n;
     }
     txRequest.gasLimit = call.gas;

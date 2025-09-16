@@ -512,7 +512,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           positionData: positionData,
           userAddress: PK,
           tokenContracts: tokenContracts,
-          targetLtv: token1TargetLTV * 0.8, // Reduce LTV to 80% of target for deleveraging
+          targetLtv: token1TargetLTV,
           chain: 'base',
           aggregator: 'kyberswap',
           slippage: '1.0'
@@ -538,7 +538,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           positionData: positionData,
           userAddress: PK,
           tokenContracts: tokenContracts,
-          targetLtv: token2TargetLTV * 0.8, // Reduce LTV to 80% of target for deleveraging
+          targetLtv: token2TargetLTV,
           chain: 'base',
           aggregator: 'kyberswap',
           slippage: '1.0'

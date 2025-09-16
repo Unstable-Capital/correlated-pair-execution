@@ -28,8 +28,8 @@ function parseArgs() {
     highPercentile: 95,
     lowPercentile: 5,
     // TODO: if not provided in CLI, default to aave contract provided LTV minus a default offset rather than default to 0.8
-    token1TargetLTV: 0.8,
-    token2TargetLTV: 0.8
+    token1TargetLTV: 0.5,
+    token2TargetLTV: 0.5
   };
 
   for (let i = 0; i < args.length; i++) {
