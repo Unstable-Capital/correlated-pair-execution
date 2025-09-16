@@ -501,6 +501,46 @@ export async function deleverage({
     
     if (excessCollateralValueUsd <= 0) {
       console.log(`[Deleverage] Already at or below target LTV. No collateral can be withdrawn.`);
+      console.log(`[Deleverage] Checking wallet for debt tokens to repay...`);
+      
+      // Check if there are debt tokens in wallet to repay
+      const debtTokenContract = isToken1Collateral ? tokenContracts.token2 : tokenContracts.token1;
+      const walletBalance = await debtTokenContract.balanceOf(userAddress);
+      
+      if (walletBalance > 0n) {
+        const walletBalanceHuman = ethers.formatUnits(walletBalance, debtDecimals);
+        const currentDebtAmount = parseFloat(currentDebt);
+        const walletBalanceAmount = parseFloat(walletBalanceHuman);
+        
+        console.log(`[Deleverage] Found ${walletBalanceHuman} ${debtSymbol} in wallet to repay debt`);
+        
+        // Check if wallet balance is greater than or equal to total debt
+        if (walletBalanceAmount >= currentDebtAmount) {
+          console.log(`[Deleverage] Wallet balance (${walletBalanceHuman}) >= debt (${currentDebt}). Repaying max debt...`);
+          
+          const repayHash = await aaveRepay({
+            asset: debtTokenAddress,
+            amount: "max", // Repay all debt
+            interestRateMode: 2, // Variable rate
+            onBehalfOf: userAddress
+          });
+          lastHash = repayHash;
+          console.log(`[Deleverage] Repaid all ${debtSymbol} debt`);
+        } else {
+          console.log(`[Deleverage] Repaying ${walletBalanceHuman} ${debtSymbol} debt (partial repayment)...`);
+          
+          const repayHash = await aaveRepay({
+            asset: debtTokenAddress,
+            amount: walletBalanceHuman,
+            interestRateMode: 2, // Variable rate
+            onBehalfOf: userAddress
+          });
+          lastHash = repayHash;
+        }
+      } else {
+        console.log(`[Deleverage] No ${debtSymbol} in wallet to repay debt`);
+      }
+      
       return lastHash;
     }
 
