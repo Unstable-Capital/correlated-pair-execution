@@ -11,6 +11,7 @@ import { rpcUrl, erc20Abi } from "./config/rpcConfig.js";
 import { address } from "./config/addressConfig.js";
 import { initializeAaveContracts } from "./leverage/aave.js";
 import { initializeTokenContracts } from "./config/tokenConfig.js";
+import { approvalAddress as kyberApprovalAddress } from "./aggregator/adapters/kyberswap.js";
 
 // where we persist our history
 const LIDO_FILE = process.env.LIDO_FILE || path.join(__dirname, "lidoHistory.ndjson");
@@ -31,7 +32,8 @@ function parseArgs() {
     token1TargetLTV: 0.5,
     token2TargetLTV: 0.5,
     token1TradingLTV: 0.7,
-    token2TradingLTV: 0.7
+    token2TradingLTV: 0.7,
+    approveToken: false
   };
 
   for (let i = 0; i < args.length; i++) {
@@ -72,6 +74,10 @@ function parseArgs() {
       case '--token2-trading-ltv':
         config.token2TradingLTV = parseFloat(args[++i]);
         break;
+      case '--approve-token':
+        // presence of flag enables one-shot approve behavior during swaps (legacy). Default false keeps pre-approval mode.
+        config.approveToken = true;
+        break;
       case '--help':
         console.log(`
 Usage: node index.js [options]
@@ -89,6 +95,7 @@ Options:
   --token2-target-ltv <float>  Target LTV for token2 positions (default: 0.5)
   --token1-trading-ltv <float> Trading LTV for token1 positions (default: 0.7)
   --token2-trading-ltv <float> Trading LTV for token2 positions (default: 0.7)
+  --approve-token             Approve per-swap (legacy behavior). Default: pre-approve at startup (false)
   --help                       Show this help message
 
 Examples:
@@ -118,7 +125,7 @@ async function main() {
   console.log(`[Main] Starting with configuration:`, config);
 
   // Initialize token contracts for position checking
-  const { JsonRpcProvider } = await import('ethers');
+  const { JsonRpcProvider, Wallet, Contract, MaxUint256 } = await import('ethers');
   const provider = new JsonRpcProvider(rpcUrl[config.chain]);
 
   // Initialize token contracts using helper function
@@ -158,6 +165,43 @@ async function main() {
   } else {
     console.log(`[Main] Aave not configured for chain ${config.chain}, skipping Aave contract initialization`);
     config.aaveContracts = null;
+  }
+
+  // Pre-approve unlimited allowances if approveToken is false (gas-saving mode)
+  // Approve for: 1) Aave Pool Proxy (deposits/repay), 2) Aggregator router (swaps)
+  if (!config.approveToken) {
+    try {
+      const SK = process.env.TEST_USER_SK; // reuse wallet secret if available
+      if (!SK) {
+        throw new Error('[Main] SK not set; skipping pre-approval');
+      } else {
+        const signer = new Wallet(SK, provider);
+        const token1 = new Contract(config.tokenContracts.addresses.token1, erc20Abi, signer);
+        const token2 = new Contract(config.tokenContracts.addresses.token2, erc20Abi, signer);
+
+        const aaveSpender = address[config.chain]?.aave?.poolProxy;
+
+        // Get aggregator router address via kyberswap adapter (current default)
+        const aggregatorSpender = kyberApprovalAddress();
+
+        const spenders = [aaveSpender, aggregatorSpender].filter(Boolean);
+
+        console.log(`[Main] Pre-approving unlimited allowances for spenders:`, spenders);
+
+        for (const spender of spenders) {
+          console.log(`[Main] Approving ${config.tokenContracts.token1Symbol} for ${spender}`);
+          await (await token1.approve(spender, MaxUint256)).wait();
+          console.log(`[Main] Approving ${config.tokenContracts.token2Symbol} for ${spender}`);
+          await (await token2.approve(spender, MaxUint256)).wait();
+        }
+        console.log('[Main] Pre-approval completed');
+      }
+    } catch (err) {
+      console.error('[Main] Pre-approval failed:', err);
+      // Panic immediately, because we can't do anything if pre-approval failed
+      // TODO: handle by retrying pre-approval (if not due to SK not present)
+      process.exit(1);
+    }
   }
 
   // Initialize file names

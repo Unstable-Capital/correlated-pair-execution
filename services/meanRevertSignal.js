@@ -463,7 +463,8 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           tradingLtv: token1TradingLTV,
           chain: 'base',
           aggregator: 'kyberswap',
-          slippage: '0.5'
+          slippage: '0.5',
+          approveToken: config.approveToken === true
         });
         
         // Check position again after leverage
@@ -489,7 +490,8 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           tradingLtv: token2TradingLTV,
           chain: 'base',
           aggregator: 'kyberswap',
-          slippage: '0.5'
+          slippage: '0.5',
+          approveToken: config.approveToken === true
         });
         
         // Check position again after leverage
@@ -515,7 +517,8 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           tradingLtv: token1TradingLTV,
           chain: 'base',
           aggregator: 'kyberswap',
-          slippage: '1.0'
+          slippage: '1.0',
+          approveToken: config.approveToken === true
         });
         
         // Check position again after deleverage
@@ -541,7 +544,8 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           tradingLtv: token2TradingLTV,
           chain: 'base',
           aggregator: 'kyberswap',
-          slippage: '1.0'
+          slippage: '1.0',
+          approveToken: config.approveToken === true
         });
         
         // Check position again after deleverage
