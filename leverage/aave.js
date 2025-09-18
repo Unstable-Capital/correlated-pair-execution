@@ -353,6 +353,25 @@ export async function leverage({
     
     if (additionalBorrowValueUsd <= 0) {
       console.log(`[Leverage] Already at or above trading LTV (${((currentDebtValueUsd / collateralValueUsd) * 100).toFixed(1)}%). No additional borrowing needed.`);
+
+      // Swap any borrow tokens in wallet to target (collateral) token
+      const borrowTokenContractImmediate = isToken1Target ? tokenContracts.token2 : tokenContracts.token1;
+      const borrowWalletBalanceImmediate = await borrowTokenContractImmediate.balanceOf(userAddress);
+      if (borrowWalletBalanceImmediate > 0n) {
+        const borrowWalletBalanceHumanImmediate = ethers.formatUnits(borrowWalletBalanceImmediate, borrowDecimals);
+        console.log(`[Leverage] Found ${borrowWalletBalanceHumanImmediate} ${borrowSymbol} in wallet. Swapping to ${targetSymbol}...`);
+        await executeSwap(
+          chain,
+          borrowTokenAddress,
+          targetTokenAddress,
+          borrowWalletBalanceImmediate.toString(),
+          userAddress,
+          aggregator,
+          slippage,
+          false,
+          approveToken
+        );
+      }
       
       // Still check if there are tokens in wallet to supply as collateral
       const targetTokenContract = isToken1Target ? tokenContracts.token1 : tokenContracts.token2;
@@ -510,6 +529,25 @@ export async function deleverage({
     if (excessCollateralValueUsd <= 0) {
       console.log(`[Deleverage] Already at or below trading LTV. No collateral can be withdrawn.`);
       console.log(`[Deleverage] Checking wallet for debt tokens to repay...`);
+      
+      // Swap any collateral tokens in wallet to debt token
+      const collateralTokenContractImmediate = isToken1Collateral ? tokenContracts.token1 : tokenContracts.token2;
+      const collateralWalletBalanceImmediate = await collateralTokenContractImmediate.balanceOf(userAddress);
+      if (collateralWalletBalanceImmediate > 0n) {
+        const collateralWalletBalanceHumanImmediate = ethers.formatUnits(collateralWalletBalanceImmediate, collateralDecimals);
+        console.log(`[Deleverage] Found ${collateralWalletBalanceHumanImmediate} ${collateralSymbol} in wallet. Swapping to ${debtSymbol}...`);
+        await executeSwap(
+          chain,
+          collateralTokenAddress,
+          debtTokenAddress,
+          collateralWalletBalanceImmediate.toString(),
+          userAddress,
+          aggregator,
+          slippage,
+          false,
+          approveToken
+        );
+      }
       
       // Check if there are debt tokens in wallet to repay
       const debtTokenContract = isToken1Collateral ? tokenContracts.token2 : tokenContracts.token1;
