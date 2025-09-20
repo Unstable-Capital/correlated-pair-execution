@@ -12,6 +12,7 @@ import { address } from "./config/addressConfig.js";
 import { initializeAaveContracts } from "./leverage/aave.js";
 import { initializeTokenContracts } from "./config/tokenConfig.js";
 import { approvalAddress as kyberApprovalAddress } from "./aggregator/adapters/kyberswap.js";
+import { calculateTargetLtv } from "./leverage/utils.js";
 
 // where we persist our history
 const LIDO_FILE = process.env.LIDO_FILE || path.join(__dirname, "lidoHistory.ndjson");
@@ -28,13 +29,12 @@ function parseArgs() {
     timeWindowDays: 7,
     highPercentile: 95,
     lowPercentile: 5,
-    // TODO: if not provided in CLI, default to aave contract provided LTV minus a default offset rather than default to 0.8
-    token1TargetLTV: 0.5,
-    token2TargetLTV: 0.5,
     approveToken: false,
-    // New: margins in percent units
+
     safetyMarginPercent: 2.0,
-    roundingMarginPercent: 0.1
+    roundingMarginPercent: 0.1,
+    // number of leverage cycles used to derive target LTV
+    targetNumTrades: 5
   };
 
   for (let i = 0; i < args.length; i++) {
@@ -63,12 +63,6 @@ function parseArgs() {
       case '--low-percentile':
         config.lowPercentile = parseInt(args[++i]);
         break;
-      case '--token1-target-ltv':
-        config.token1TargetLTV = parseFloat(args[++i]);
-        break;
-      case '--token2-target-ltv':
-        config.token2TargetLTV = parseFloat(args[++i]);
-        break;
       case '--safety-margin':
         // percent value, e.g., 2 for 2%.
         // Note that tradingLTV = min(liquidationLTV - safetyMargin, borrowLTV - roundingMargin), basically ensuring safety while borrowing the closest to the maximum allowed LTV (after a rounding margin)
@@ -77,6 +71,9 @@ function parseArgs() {
       case '--rounding-margin':
         // percent value, e.g., 0.1 for 0.1%
         config.roundingMarginPercent = parseFloat(args[++i]);
+        break;
+      case '--target-num-trades':
+        config.targetNumTrades = parseInt(args[++i]);
         break;
       case '--approve-token':
         // presence of flag enables one-shot approve behavior during swaps (legacy). Default false keeps pre-approval mode.
@@ -94,17 +91,16 @@ Options:
   --require-lido               Require Lido functionality (default: false)
   --time-window <days>         Time window for signal calculation (default: 7)
   --high-percentile <number>   High percentile threshold (default: 95)
-  --low-percentile <number>    Low percentile threshold (default: 5)
-  --token1-target-ltv <float>  Target LTV for token1 positions (default: 0.5)
-  --token2-target-ltv <float>  Target LTV for token2 positions (default: 0.5)
+  --low-percentile <number>    Lower percentile threshold (default: 5)
   --safety-margin <percent>    Safety buffer subtracted from liquidation LTV (default: 2.0)
   --rounding-margin <percent>  Rounding buffer subtracted from collateral LTV (default: 0.1)
+  --target-num-trades <int>    Number of leverage cycles to derive target LTV (default: 3)
   --approve-token             Approve per-swap (legacy behavior). Default: pre-approve at startup (false)
   --help                       Show this help message
 
 Examples:
-  # WETH/WSTETH pair with Lido and custom LTV targets
-  node index.js --chain base --token1 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --token2 0x4200000000000000000000000000000000000006 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --require-lido --token1-target-ltv 0.5 --token2-target-ltv 0.5 --safety-margin 2 --rounding-margin 0.1
+  # WETH/WSTETH pair with Lido and custom margins and trades
+  node index.js --chain base --token1 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --token2 0x4200000000000000000000000000000000000006 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --require-lido --safety-margin 2 --rounding-margin 0.1 --target-num-trades 3
 
   # Generic pair without Lido
   node index.js --chain mainnet --token1 0xA0b86a33E6441b8c4C8D7d3C3Bc0C8c8c8c8c8c8 --token2 0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984 --pool-address 0x0987654321098765432109876543210987654321
@@ -181,6 +177,9 @@ async function main() {
           config.token1TradingLTV = token1TradingBps / 10000;
           console.log(`[Main] Token1 Aave LTVs (bps): collateral=${token1LtvBps}, liquidation=${token1LiqBps}`);
           console.log(`[Main] Token1 trading LTV computed (bps): ${token1TradingBps} -> ${(config.token1TradingLTV * 100).toFixed(2)}%`);
+        } else {
+          config.token1TradingLTV = 0.7;
+          console.warn('[Main] Token1 Aave LTVs missing; defaulting trading LTV to 0.7');
         }
 
         if (t2) {
@@ -190,19 +189,42 @@ async function main() {
           config.token2TradingLTV = token2TradingBps / 10000;
           console.log(`[Main] Token2 Aave LTVs (bps): collateral=${token2LtvBps}, liquidation=${token2LiqBps}`);
           console.log(`[Main] Token2 trading LTV computed (bps): ${token2TradingBps} -> ${(config.token2TradingLTV * 100).toFixed(2)}%`);
+        } else {
+          config.token2TradingLTV = 0.7;
+          console.warn('[Main] Token2 Aave LTVs missing; defaulting trading LTV to 0.7');
         }
       } else {
-        console.warn('[Main] Aave token LTVs not available; using configured trading LTVs');
+        // Fallback in case tokenLtvs not present
+        config.token1TradingLTV = config.token1TradingLTV ?? 0.7;
+        config.token2TradingLTV = config.token2TradingLTV ?? 0.7;
+        console.warn('[Main] Aave token LTVs not available; using default trading LTVs');
       }
       
     } catch (error) {
       console.error(`[Main] Failed to initialize Aave contracts:`, error);
       console.log(`[Main] Continuing without Aave integration...`);
       config.aaveContracts = null;
+      // Sensible defaults when Aave is unavailable
+      config.token1TradingLTV = config.token1TradingLTV ?? 0.7;
+      config.token2TradingLTV = config.token2TradingLTV ?? 0.7;
     }
   } else {
     console.log(`[Main] Aave not configured for chain ${config.chain}, skipping Aave contract initialization`);
     config.aaveContracts = null;
+    config.token1TradingLTV = config.token1TradingLTV ?? 0.7;
+    config.token2TradingLTV = config.token2TradingLTV ?? 0.7;
+  }
+
+  // Derive target LTVs from trading LTVs and targetNumTrades
+  try {
+    config.token1TargetLTV = calculateTargetLtv(config.token1TradingLTV, config.targetNumTrades);
+    config.token2TargetLTV = calculateTargetLtv(config.token2TradingLTV, config.targetNumTrades);
+    console.log(`[Main] token1TargetLTV derived: ${(config.token1TargetLTV * 100).toFixed(2)}% (trading=${(config.token1TradingLTV * 100).toFixed(2)}%, trades=${config.targetNumTrades})`);
+    console.log(`[Main] token2TargetLTV derived: ${(config.token2TargetLTV * 100).toFixed(2)}% (trading=${(config.token2TradingLTV * 100).toFixed(2)}%, trades=${config.targetNumTrades})`);
+  } catch (e) {
+    console.warn('[Main] Failed to derive target LTVs. Using 0.5 defaults.', e);
+    config.token1TargetLTV = 0.5;
+    config.token2TargetLTV = 0.5;
   }
 
   // Pre-approve unlimited allowances if approveToken is false (gas-saving mode)
