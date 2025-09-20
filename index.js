@@ -31,9 +31,10 @@ function parseArgs() {
     // TODO: if not provided in CLI, default to aave contract provided LTV minus a default offset rather than default to 0.8
     token1TargetLTV: 0.5,
     token2TargetLTV: 0.5,
-    token1TradingLTV: 0.7,
-    token2TradingLTV: 0.7,
-    approveToken: false
+    approveToken: false,
+    // New: margins in percent units
+    safetyMarginPercent: 2.0,
+    roundingMarginPercent: 0.1
   };
 
   for (let i = 0; i < args.length; i++) {
@@ -68,11 +69,14 @@ function parseArgs() {
       case '--token2-target-ltv':
         config.token2TargetLTV = parseFloat(args[++i]);
         break;
-      case '--token1-trading-ltv':
-        config.token1TradingLTV = parseFloat(args[++i]);
+      case '--safety-margin':
+        // percent value, e.g., 2 for 2%.
+        // Note that tradingLTV = min(liquidationLTV - safetyMargin, borrowLTV - roundingMargin), basically ensuring safety while borrowing the closest to the maximum allowed LTV (after a rounding margin)
+        config.safetyMarginPercent = parseFloat(args[++i]);
         break;
-      case '--token2-trading-ltv':
-        config.token2TradingLTV = parseFloat(args[++i]);
+      case '--rounding-margin':
+        // percent value, e.g., 0.1 for 0.1%
+        config.roundingMarginPercent = parseFloat(args[++i]);
         break;
       case '--approve-token':
         // presence of flag enables one-shot approve behavior during swaps (legacy). Default false keeps pre-approval mode.
@@ -93,14 +97,14 @@ Options:
   --low-percentile <number>    Low percentile threshold (default: 5)
   --token1-target-ltv <float>  Target LTV for token1 positions (default: 0.5)
   --token2-target-ltv <float>  Target LTV for token2 positions (default: 0.5)
-  --token1-trading-ltv <float> Trading LTV for token1 positions (default: 0.7)
-  --token2-trading-ltv <float> Trading LTV for token2 positions (default: 0.7)
+  --safety-margin <percent>    Safety buffer subtracted from liquidation LTV (default: 2.0)
+  --rounding-margin <percent>  Rounding buffer subtracted from collateral LTV (default: 0.1)
   --approve-token             Approve per-swap (legacy behavior). Default: pre-approve at startup (false)
   --help                       Show this help message
 
 Examples:
   # WETH/WSTETH pair with Lido and custom LTV targets
-  node index.js --chain base --token1 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --token2 0x4200000000000000000000000000000000000006 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --require-lido --token1-target-ltv 0.5 --token2-target-ltv 0.5 --token1-trading-ltv 0.75 --token2-trading-ltv 0.8
+  node index.js --chain base --token1 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --token2 0x4200000000000000000000000000000000000006 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --require-lido --token1-target-ltv 0.5 --token2-target-ltv 0.5 --safety-margin 2 --rounding-margin 0.1
 
   # Generic pair without Lido
   node index.js --chain mainnet --token1 0xA0b86a33E6441b8c4C8D7d3C3Bc0C8c8c8c8c8c8 --token2 0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984 --pool-address 0x0987654321098765432109876543210987654321
@@ -147,7 +151,12 @@ async function main() {
       console.log(`[Main] Initializing Aave contracts for ${config.chain}...`);
       
       const poolProxyAddress = address[config.chain].aave.poolProxy;
-      const aaveContracts = await initializeAaveContracts(poolProxyAddress, provider);
+      const aaveContracts = await initializeAaveContracts(
+        poolProxyAddress,
+        provider,
+        config.tokenContracts.addresses.token1,
+        config.tokenContracts.addresses.token2
+      );
       
       config.aaveContracts = aaveContracts;
       
@@ -156,6 +165,35 @@ async function main() {
       console.log(`[Main] - AddressesProvider: ${aaveContracts.addresses.addressesProvider}`);
       console.log(`[Main] - Oracle: ${aaveContracts.addresses.oracle}`);
       console.log(`[Main] - DataProvider: ${aaveContracts.addresses.dataProvider}`);
+
+      // Compute trading LTVs from Aave reserve configuration (basis points)
+      const safetyMarginBps = Math.max(0, Math.round((config.safetyMarginPercent ?? 2.0) * 100));
+      const roundingMarginBps = Math.max(0, Math.round((config.roundingMarginPercent ?? 0.1) * 100));
+
+      if (aaveContracts.tokenLtvs) {
+        const t1 = aaveContracts.tokenLtvs.token1;
+        const t2 = aaveContracts.tokenLtvs.token2;
+
+        if (t1) {
+          const token1LtvBps = Number(t1.borrowLtv);
+          const token1LiqBps = Number(t1.liquidationLtv);
+          const token1TradingBps = Math.max(0, Math.min(token1LiqBps - safetyMarginBps, token1LtvBps - roundingMarginBps));
+          config.token1TradingLTV = token1TradingBps / 10000;
+          console.log(`[Main] Token1 Aave LTVs (bps): collateral=${token1LtvBps}, liquidation=${token1LiqBps}`);
+          console.log(`[Main] Token1 trading LTV computed (bps): ${token1TradingBps} -> ${(config.token1TradingLTV * 100).toFixed(2)}%`);
+        }
+
+        if (t2) {
+          const token2LtvBps = Number(t2.borrowLtv);
+          const token2LiqBps = Number(t2.liquidationLtv);
+          const token2TradingBps = Math.max(0, Math.min(token2LiqBps - safetyMarginBps, token2LtvBps - roundingMarginBps));
+          config.token2TradingLTV = token2TradingBps / 10000;
+          console.log(`[Main] Token2 Aave LTVs (bps): collateral=${token2LtvBps}, liquidation=${token2LiqBps}`);
+          console.log(`[Main] Token2 trading LTV computed (bps): ${token2TradingBps} -> ${(config.token2TradingLTV * 100).toFixed(2)}%`);
+        }
+      } else {
+        console.warn('[Main] Aave token LTVs not available; using configured trading LTVs');
+      }
       
     } catch (error) {
       console.error(`[Main] Failed to initialize Aave contracts:`, error);

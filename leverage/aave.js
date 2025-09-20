@@ -20,9 +20,11 @@ const aavePool = new ethers.Contract(poolProxyAddress, aavePoolProxyImplAbi, sig
  * Initialize Aave contracts for a given pool proxy address
  * @param {string} poolProxyAddress - Aave pool proxy address
  * @param {Object} provider - Ethers provider instance
- * @returns {Promise<Object>} Object containing all Aave contract instances
+ * @param {string|null} token1Address - Optional token1 address to fetch reserve LTVs
+ * @param {string|null} token2Address - Optional token2 address to fetch reserve LTVs
+ * @returns {Promise<Object>} Object containing all Aave contract instances and optional token LTVs
  */
-export async function initializeAaveContracts(poolProxyAddress, provider) {
+export async function initializeAaveContracts(poolProxyAddress, provider, token1Address = null, token2Address = null) {
   try {
     // Get Aave pool contract
     const aavePool = new ethers.Contract(poolProxyAddress, aavePoolProxyImplAbi, provider);
@@ -41,6 +43,36 @@ export async function initializeAaveContracts(poolProxyAddress, provider) {
     const oracle = new ethers.Contract(oracleAddress, aavePriceOracleAbi, provider);
     const dataProvider = new ethers.Contract(dataProviderAddress, aavePoolDataProviderAbi, provider);
 
+    // Optionally fetch LTVs for provided token addresses
+    let tokenLtvs = null;
+    try {
+      const tasks = [];
+      if (token1Address) tasks.push(dataProvider.getReserveConfigurationData(token1Address));
+      if (token2Address) tasks.push(dataProvider.getReserveConfigurationData(token2Address));
+
+      const results = tasks.length > 0 ? await Promise.all(tasks) : [];
+
+      // Map results back to token1/token2 maintaining order of tasks pushed
+      let idx = 0;
+      const token1Res = token1Address ? results[idx++] : null;
+      const token2Res = token2Address ? results[idx++] : null;
+
+      tokenLtvs = {
+        token1: token1Res ? {
+          address: token1Address,
+          borrowLtv: Number(token1Res.ltv),
+          liquidationLtv: Number(token1Res.liquidationThreshold)
+        } : null,
+        token2: token2Res ? {
+          address: token2Address,
+          borrowLtv: Number(token2Res.ltv),
+          liquidationLtv: Number(token2Res.liquidationThreshold)
+        } : null
+      };
+    } catch (ltvErr) {
+      console.error('[Aave Init] Failed to fetch reserve configuration data:', ltvErr);
+    }
+
     return {
       pool: aavePool,
       addressesProvider: addressesProvider,
@@ -51,7 +83,8 @@ export async function initializeAaveContracts(poolProxyAddress, provider) {
         addressesProvider: addressesProviderAddress,
         oracle: oracleAddress,
         dataProvider: dataProviderAddress
-      }
+      },
+      tokenLtvs
     };
   } catch (error) {
     console.error('[Aave Init] Failed to initialize Aave contracts:', error);
