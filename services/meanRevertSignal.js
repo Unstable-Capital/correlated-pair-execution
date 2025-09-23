@@ -300,10 +300,10 @@ export async function checkPosition(tokenContracts, userAddress, aaveContracts =
           token1Price,
           token2Price
         ] = await Promise.all([
-          aaveContracts.dataProvider.getUserReserveData(token1Address, userAddress),
-          aaveContracts.dataProvider.getUserReserveData(token2Address, userAddress),
-          aaveContracts.oracle.getAssetPrice(token1Address),
-          aaveContracts.oracle.getAssetPrice(token2Address)
+          aaveContracts.contracts.dataProvider.getUserReserveData(token1Address, userAddress),
+          aaveContracts.contracts.dataProvider.getUserReserveData(token2Address, userAddress),
+          aaveContracts.contracts.oracle.getAssetPrice(token1Address),
+          aaveContracts.contracts.oracle.getAssetPrice(token2Address)
         ]);
 
         // Convert Aave data to human readable format

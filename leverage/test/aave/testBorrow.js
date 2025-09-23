@@ -9,6 +9,7 @@ async function testAaveBorrow() {
     const result = await aaveBorrow({
       asset: address.base.weth, // WETH token
       amount: '0.0001', // 0.0001 WETH (18 decimals)
+      assetDecimals: 18,
       interestRateMode: 2, // Variable rate (1 = stable, 2 = variable)
       referralCode: 0, // Referral code
       // onBehalfOf: signer.address // Optional: defaults to signer address

@@ -11,6 +11,7 @@ async function testAaveWithdraw() {
     const result1 = await aaveWithdraw({
       asset: address.base.wsteth, // WSTETH
       amount: '0.0001', // 0.0001 WSTETH
+      assetDecimals: 18,
       // to: signer.address // Optional: defaults to signer address
     });
     
@@ -23,6 +24,7 @@ async function testAaveWithdraw() {
     const result2 = await aaveWithdraw({
       asset: address.base.wsteth, // WSTETH
       amount: 'max', // Withdraw entire balance
+      assetDecimals: 18,
       // to: signer.address // Optional: defaults to signer address
     });
     

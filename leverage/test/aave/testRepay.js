@@ -11,6 +11,7 @@ async function testAaveRepay() {
     const result1 = await aaveRepay({
       asset: address.base.weth, // WETH token
       amount: '0.0001', // Repay 0.0001 WETH
+      assetDecimals: 18,
       interestRateMode: 2, // Variable rate
       // onBehalfOf: signer.address // Optional: defaults to signer address
     });
@@ -22,6 +23,7 @@ async function testAaveRepay() {
     const result2 = await aaveRepay({
       asset: address.base.weth, // WETH token
       amount: "max", // Repay everything owed
+      assetDecimals: 18,
       interestRateMode: 2, // Variable rate
       // onBehalfOf: signer.address // Optional: defaults to signer address
     });

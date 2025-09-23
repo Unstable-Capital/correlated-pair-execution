@@ -13,6 +13,7 @@ import { initializeAaveContracts } from "./leverage/aave.js";
 import { initializeTokenContracts } from "./config/tokenConfig.js";
 import { approvalAddress as kyberApprovalAddress } from "./aggregator/adapters/kyberswap.js";
 import { calculateTargetLtv } from "./leverage/utils.js";
+import { JsonRpcProvider, Wallet, Contract, MaxUint256 } from 'ethers';
 
 // where we persist our history
 const LIDO_FILE = process.env.LIDO_FILE || path.join(__dirname, "lidoHistory.ndjson");
@@ -125,7 +126,6 @@ async function main() {
   console.log(`[Main] Starting with configuration:`, config);
 
   // Initialize token contracts for position checking
-  const { JsonRpcProvider, Wallet, Contract, MaxUint256 } = await import('ethers');
   const provider = new JsonRpcProvider(rpcUrl[config.chain]);
 
   // Initialize token contracts using helper function

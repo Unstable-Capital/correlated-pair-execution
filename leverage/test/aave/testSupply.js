@@ -7,6 +7,7 @@ async function testAaveSupply() {
     const result = await aaveSupply({
       asset: address.base.wsteth, // WSTETH
       amount: '0.0001', // 0.0001 WSTETH
+      assetDecimals: 18,
       approve: true, // Include approval transaction
       referralCode: 0 // Referral code
     });

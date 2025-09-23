@@ -11,6 +11,7 @@ async function testAllAaveFunctions() {
     const supplyResult = await aaveSupply({
       asset: address.base.wsteth,
       amount: '0.0001',
+      assetDecimals: 18,
       approve: true,
       referralCode: 0
     });
@@ -23,6 +24,7 @@ async function testAllAaveFunctions() {
     const borrowResult = await aaveBorrow({
       asset: address.base.weth,
       amount: '0.00005',
+      assetDecimals: 18,
       interestRateMode: 2, // Variable rate
       referralCode: 0
     });
@@ -35,6 +37,7 @@ async function testAllAaveFunctions() {
     const repayPartialResult = await aaveRepay({
       asset: address.base.weth,
       amount: '0.00001',
+      assetDecimals: 18,
       interestRateMode: 2 // Variable rate
     });
     console.log('✅ Partial repayment successful! Hash:', repayPartialResult);
@@ -46,6 +49,7 @@ async function testAllAaveFunctions() {
     const repayMaxResult = await aaveRepay({
       asset: address.base.weth,
       amount: 'max',
+      assetDecimals: 18,
       interestRateMode: 2 // Variable rate
     });
     console.log('✅ Max repayment successful! Hash:', repayMaxResult);
@@ -56,7 +60,8 @@ async function testAllAaveFunctions() {
     console.log('--- Step 5: Withdraw 0.0001 WSTETH (Partial) ---');
     const withdrawPartialResult = await aaveWithdraw({
       asset: address.base.wsteth,
-      amount: '0.0001'
+      amount: '0.0001',
+      assetDecimals: 18
     });
     console.log('✅ Partial withdrawal successful! Hash:', withdrawPartialResult);
     console.log('Waiting 5 seconds before next step...\n');
@@ -66,7 +71,8 @@ async function testAllAaveFunctions() {
     console.log('--- Step 6: Withdraw Max WSTETH (Full Balance) ---');
     const withdrawMaxResult = await aaveWithdraw({
       asset: address.base.wsteth,
-      amount: 'max'
+      amount: 'max',
+      assetDecimals: 18
     });
     console.log('✅ Max withdrawal successful! Hash:', withdrawMaxResult);
     
