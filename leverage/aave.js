@@ -71,6 +71,7 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token1
       };
     } catch (ltvErr) {
       console.error('[Aave Init] Failed to fetch reserve configuration data:', ltvErr);
+      throw ltvErr;
     }
 
     return {

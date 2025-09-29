@@ -14,6 +14,7 @@ import { initializeTokenContracts } from "./config/tokenConfig.js";
 import { approvalAddress as kyberApprovalAddress } from "./aggregator/adapters/kyberswap.js";
 import { calculateTargetLtv } from "./leverage/utils.js";
 import { JsonRpcProvider, Wallet, Contract, MaxUint256 } from 'ethers';
+import { retry } from './services/retry.js';
 
 // where we persist our history
 const LIDO_FILE = process.env.LIDO_FILE || path.join(__dirname, "lidoHistory.ndjson");
@@ -202,17 +203,11 @@ async function main() {
       
     } catch (error) {
       console.error(`[Main] Failed to initialize Aave contracts:`, error);
-      console.log(`[Main] Continuing without Aave integration...`);
-      config.aaveContracts = null;
-      // Sensible defaults when Aave is unavailable
-      config.token1TradingLTV = config.token1TradingLTV ?? 0.7;
-      config.token2TradingLTV = config.token2TradingLTV ?? 0.7;
+      process.exit(1);
     }
   } else {
-    console.log(`[Main] Aave not configured for chain ${config.chain}, skipping Aave contract initialization`);
-    config.aaveContracts = null;
-    config.token1TradingLTV = config.token1TradingLTV ?? 0.7;
-    config.token2TradingLTV = config.token2TradingLTV ?? 0.7;
+    console.log(`[Main] Aave not configured for chain ${config.chain}`);
+    process.exit(1);
   }
 
   // Derive target LTVs from trading LTVs and targetNumTrades
@@ -222,9 +217,8 @@ async function main() {
     console.log(`[Main] token1TargetLTV derived: ${(config.token1TargetLTV * 100).toFixed(2)}% (trading=${(config.token1TradingLTV * 100).toFixed(2)}%, trades=${config.targetNumTrades})`);
     console.log(`[Main] token2TargetLTV derived: ${(config.token2TargetLTV * 100).toFixed(2)}% (trading=${(config.token2TradingLTV * 100).toFixed(2)}%, trades=${config.targetNumTrades})`);
   } catch (e) {
-    console.warn('[Main] Failed to derive target LTVs. Using 0.5 defaults.', e);
-    config.token1TargetLTV = 0.5;
-    config.token2TargetLTV = 0.5;
+    console.error('[Main] Failed to derive target LTVs:', e);
+    process.exit(1);
   }
 
   // Pre-approve unlimited allowances if approveToken is false (gas-saving mode)
@@ -233,7 +227,8 @@ async function main() {
     try {
       const SK = process.env.TEST_USER_SK; // reuse wallet secret if available
       if (!SK) {
-        throw new Error('[Main] SK not set; skipping pre-approval');
+        console.error('[Main] SK not set');
+        process.exit(1);
       } else {
         const signer = new Wallet(SK, provider);
         const token1 = new Contract(config.tokenContracts.addresses.token1, erc20Abi, signer);
@@ -242,6 +237,7 @@ async function main() {
         const aaveSpender = address[config.chain]?.aave?.poolProxy;
 
         // Get aggregator router address via kyberswap adapter (current default)
+        // TODO: make this configurable when we support multiple aggregators
         const aggregatorSpender = kyberApprovalAddress();
 
         const spenders = [aaveSpender, aggregatorSpender].filter(Boolean);
@@ -250,16 +246,36 @@ async function main() {
 
         for (const spender of spenders) {
           console.log(`[Main] Approving ${config.tokenContracts.token1Symbol} for ${spender}`);
-          await (await token1.approve(spender, MaxUint256)).wait();
+          await retry(async () => {
+            const tx = await token1.approve(spender, MaxUint256);
+            await tx.wait();
+          }, {
+            retries: 3, // Retry 3 times max or throw error
+            delayMs: 500, // First delay between retry is 500ms
+            factor: 2, // Delay after the first is 2 times the previous
+            onRetry: (err, attempt) => { // Log error after each retry failed
+              console.error(`[Main] Attempt ${attempt} failed approving ${config.tokenContracts.token1Symbol} for ${spender}:`, err);
+            }
+          });
+
           console.log(`[Main] Approving ${config.tokenContracts.token2Symbol} for ${spender}`);
-          await (await token2.approve(spender, MaxUint256)).wait();
+          await retry(async () => {
+            const tx = await token2.approve(spender, MaxUint256);
+            await tx.wait();
+          }, {
+            retries: 3,
+            delayMs: 500,
+            factor: 2,
+            onRetry: (err, attempt) => {
+              console.error(`[Main] Attempt ${attempt} failed approving ${config.tokenContracts.token2Symbol} for ${spender}:`, err);
+            }
+          });
         }
         console.log('[Main] Pre-approval completed');
       }
     } catch (err) {
-      console.error('[Main] Pre-approval failed:', err);
-      // Panic immediately, because we can't do anything if pre-approval failed
-      // TODO: handle by retrying pre-approval (if not due to SK not present)
+      // Exit if we failed retrying any of the pre-approvals 3 times.
+      console.error('[Main] Pre-approval failed:', err); 
       process.exit(1);
     }
   }
@@ -286,10 +302,10 @@ async function main() {
     
     // Normalize and compute price
     historicalLido = rawLido.map(rec => ({
-      timestamp: Number(rec.blockTime),
+      timestamp:        Number(rec.blockTime),
       totalPooledEther: Number(rec.totalPooledEther),
-      totalShares:       Number(rec.totalShares),
-      lidoPrice:         rec.totalShares ? Number(rec.totalPooledEther) / Number(rec.totalShares) : 0
+      totalShares:      Number(rec.totalShares),
+      lidoPrice:        rec.totalShares ? Number(rec.totalPooledEther) / Number(rec.totalShares) : 0
     }));
   } else {
     // Initialize empty Lido data for non-Lido mode

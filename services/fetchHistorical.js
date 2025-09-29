@@ -1,33 +1,39 @@
 import fs from 'fs';
 import { subgraphUrl, fetchParams, fields } from '../config/historicalConfig.js';
 import { request, gql } from "graphql-request";
+import { retry } from './retry.js';
 
 /**
  * Fetches a single page of swaps from The Graph,
  * filtering for swaps with timestamp >= timestampGte.
  */
 async function fetchSwaps(skip, first, timestampGte, poolAddress) {
-  const query = gql`
-    query swaps(
-      $first: Int!,
-      $skip: Int!,
-      $pool: String!,
-      $timestampGte: Int!
-    ) {
-      swaps(
-        first: $first,
-        skip: $skip,
-        orderBy: timestamp,
-        orderDirection: asc,
-        where: { pool: $pool, timestamp_gte: $timestampGte }
+  try {
+    const query = gql`
+      query swaps(
+        $first: Int!,
+        $skip: Int!,
+        $pool: String!,
+        $timestampGte: Int!
       ) {
-        ${fields.join("\n        ")}
+        swaps(
+          first: $first,
+          skip: $skip,
+          orderBy: timestamp,
+          orderDirection: asc,
+          where: { pool: $pool, timestamp_gte: $timestampGte }
+        ) {
+          ${fields.join("\n        ")}
+        }
       }
-    }
-  `;
-  const vars = { first, skip, pool: poolAddress, timestampGte };
-  const { swaps } = await request(subgraphUrl, query, vars);
-  return swaps;
+    `;
+    const vars = { first, skip, pool: poolAddress, timestampGte };
+    const { swaps } = await request(subgraphUrl, query, vars);
+    return swaps;
+  } catch (err) {
+    console.error(`[FetchHistorical] Failed to fetch swaps (usually because we fetched all available data and should break out the loop): ${err}`);
+    throw err;
+  }
 }
 
 /**
@@ -56,9 +62,19 @@ export async function fetchHistorical(filePath, poolAddress, timeWindowDays) {
       const mySkip = skip;
       skip += first;
       console.log(`[FetchHistorical] Worker ${workerId} fetching skip=${mySkip}`);
-      const batch = await fetchSwaps(mySkip, first, timestampGte, poolAddress);
-      if (!batch || batch.length === 0) break;
-      allSwaps.push(...batch);
+      try {
+        // Retry each fetch 2 times and if it fails both, we assume we fetched all available data and break out the loop instead of throwing the error upwards
+        const batch = await retry(
+          () => fetchSwaps(mySkip, first, timestampGte, poolAddress),
+          { retries: 2, delayMs: 500, factor: 2,
+            onRetry: (err, attempt) => console.error(`[FetchHistorical] Worker ${workerId} retry ${attempt} at skip=${mySkip}:`, err)
+          }
+        ); // `retry` throws error if # of attempts exceeded
+        allSwaps.push(...batch);
+      } catch (err) {
+        console.error(`[FetchHistorical] Worker ${workerId} failed to fetch swaps (usually because we fetched all available data and should break out the loop):`, err);
+        break;
+      }
     }
     console.log(`[FetchHistorical] Worker ${workerId} done`);
   }

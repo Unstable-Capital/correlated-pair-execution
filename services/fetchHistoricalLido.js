@@ -43,10 +43,15 @@ const QUERY = (gql) => gql`
  * Fetch a page of Lido transfer events
  */
 async function fetchTransfers(skip, first, timestampGte) {
-  const query = QUERY(gql);
-  const vars = { first, skip, timestampGte };
-  const res = await request(lidoSubgraphUrl, query, vars);
-  return res.lidoTransfers || [];
+  try {
+    const query = QUERY(gql);
+    const vars = { first, skip, timestampGte };
+    const res = await request(lidoSubgraphUrl, query, vars);
+    return res.lidoTransfers || [];
+  } catch (err) {
+    console.error(`[FetchHistoricalLido] Failed to fetch Lido transfers (usually because we fetched all available data and should break out the loop): ${err}`);
+    throw err;
+  }
 }
 
 /**
@@ -71,9 +76,19 @@ export async function fetchHistoricalLido(outFile, timeWindowDays) {
       const mySkip = skip;
       skip += first;
       console.log(`[FetchHistoricalLido] Worker ${id} fetching skip=${mySkip}`);
-      const batch = await fetchTransfers(mySkip, first, timestampGte);
-      if (!batch.length) break;
-      all.push(...batch);
+      try {
+        // Retry each fetch 2 times and if it fails both, we assume we fetched all available data and break out the loop instead of throwing the error upwards
+        const batch = await retry(
+          () => fetchTransfers(mySkip, first, timestampGte),
+          { retries: 2, delayMs: 500, factor: 2,
+            onRetry: (err, attempt) => console.error(`[FetchHistoricalLido] Worker ${id} retry ${attempt} at skip=${mySkip}:`, err)
+          }
+        ); // `retry` throws error if # of attempts exceeded
+        all.push(...batch);
+      } catch (err) {
+        console.error(`[FetchHistoricalLido] Worker ${id} failed to fetch Lido transfers (usually because we fetched all available data and should break out the loop):`, err);
+        break;
+      }
     }
     console.log(`[FetchHistoricalLido] Worker ${id} done`);
   }
