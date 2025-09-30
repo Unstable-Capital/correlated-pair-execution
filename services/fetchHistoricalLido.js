@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import { lidoSubgraphUrl, fetchParams } from '../config/historicalConfig.js';
 import { request, gql }  from 'graphql-request';
+import { retry } from './retry.js';
 
 // GraphQL query for Lido transfers with time filter
 const QUERY = (gql) => gql`
@@ -77,17 +78,24 @@ export async function fetchHistoricalLido(outFile, timeWindowDays) {
       skip += first;
       console.log(`[FetchHistoricalLido] Worker ${id} fetching skip=${mySkip}`);
       try {
-        // Retry each fetch 2 times and if it fails both, we assume we fetched all available data and break out the loop instead of throwing the error upwards
+        // Retry fetch on transient/network errors. If retries exhausted, let it throw to propagate.
         const batch = await retry(
           () => fetchTransfers(mySkip, first, timestampGte),
-          { retries: 2, delayMs: 500, factor: 2,
+          { retries: 3, delayMs: 500, factor: 2,
             onRetry: (err, attempt) => console.error(`[FetchHistoricalLido] Worker ${id} retry ${attempt} at skip=${mySkip}:`, err)
           }
         ); // `retry` throws error if # of attempts exceeded
+
+        // Stop this worker when there is no more data
+        if (!batch || batch.length === 0) {
+          console.log(`[FetchHistoricalLido] Worker ${id} reached end at skip=${mySkip}`);
+          break;
+        }
+
         all.push(...batch);
       } catch (err) {
-        console.error(`[FetchHistoricalLido] Worker ${id} failed to fetch Lido transfers (usually because we fetched all available data and should break out the loop):`, err);
-        break;
+        console.error(`[FetchHistoricalLido] Worker ${id} failed to fetch Lido transfers:`, err);
+        throw err;
       }
     }
     console.log(`[FetchHistoricalLido] Worker ${id} done`);

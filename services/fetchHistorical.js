@@ -63,17 +63,25 @@ export async function fetchHistorical(filePath, poolAddress, timeWindowDays) {
       skip += first;
       console.log(`[FetchHistorical] Worker ${workerId} fetching skip=${mySkip}`);
       try {
-        // Retry each fetch 2 times and if it fails both, we assume we fetched all available data and break out the loop instead of throwing the error upwards
+        // Retry fetch on transient/network errors. If retries exhausted, propagate by breaking out.
         const batch = await retry(
           () => fetchSwaps(mySkip, first, timestampGte, poolAddress),
-          { retries: 2, delayMs: 500, factor: 2,
+          { retries: 3, delayMs: 500, factor: 2,
             onRetry: (err, attempt) => console.error(`[FetchHistorical] Worker ${workerId} retry ${attempt} at skip=${mySkip}:`, err)
           }
         ); // `retry` throws error if # of attempts exceeded
+
+        // Stop this worker when there is no more data
+        if (!batch || batch.length === 0) {
+          console.log(`[FetchHistorical] Worker ${workerId} reached end at skip=${mySkip}`);
+          break;
+        }
+
         allSwaps.push(...batch);
       } catch (err) {
-        console.error(`[FetchHistorical] Worker ${workerId} failed to fetch swaps (usually because we fetched all available data and should break out the loop):`, err);
-        break;
+        // If fetch failed 3 times, throw the error upwards
+        console.error(`[FetchHistorical] Worker ${workerId} failed to fetch swaps:`, err);
+        throw err;
       }
     }
     console.log(`[FetchHistorical] Worker ${workerId} done`);

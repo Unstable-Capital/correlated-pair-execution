@@ -288,8 +288,14 @@ async function main() {
   // Historical swap data from TheGraph.
   // Disk: stored in swapFilePath
   // Memory: same data returned as historicalSwaps
-  let historicalSwaps = await fetchHistorical(config.swapFilePath, config.poolAddress, config.timeWindowDays);
-  console.log(`[Main] Loaded ${historicalSwaps.length} historical swaps.`);
+  let historicalSwaps;
+  try {
+    historicalSwaps = await fetchHistorical(config.swapFilePath, config.poolAddress, config.timeWindowDays);
+    console.log(`[Main] Loaded ${historicalSwaps.length} historical swaps.`);
+  } catch (err) {
+    console.error('[Main] Failed to fetch historical swaps:', err);
+    process.exit(1);
+  }
 
   let historicalLido = null;
   
@@ -297,8 +303,14 @@ async function main() {
     // Historical Lido data
     // Disk: stored in LIDO_FILE
     // Memory: same data returned as rawLido
-    let rawLido = await fetchHistoricalLido(LIDO_FILE, config.timeWindowDays);
-    console.log(`[Main] Loaded ${rawLido.length} historical Lido records.`);
+    let rawLido;
+    try {
+      rawLido = await fetchHistoricalLido(LIDO_FILE, config.timeWindowDays);
+      console.log(`[Main] Loaded ${rawLido.length} historical Lido records.`);
+    } catch (err) {
+      console.error('[Main] Failed to fetch historical Lido:', err);
+      process.exit(1);
+    }
     
     // Normalize and compute price
     historicalLido = rawLido.map(rec => ({
