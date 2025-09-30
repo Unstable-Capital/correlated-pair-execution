@@ -1,5 +1,6 @@
 import { wsUrl, poolAbi } from "../config/websocketConfig.js";
 import { WebSocketProvider, Contract } from "ethers";
+import { retry } from './retry.js';
 
 /**
  * Subscribes to Uniswap Swap events via WebSocket.
@@ -40,8 +41,17 @@ export async function subscribeSwaps(onSwap, poolAddress) {
       tick,          // int24
       event          // Event object
     ) => {
-      // Fetch block for timestamp (and fallback blockNumber)
-      const block = await event.getBlock();
+      // Fetch block for timestamp (and fallback blockNumber) with retry; skip event after all retries fail
+      let block;
+      try {
+        block = await retry(() => event.getBlock(), {
+          retries: 3, delayMs: 500, factor: 2,
+          onRetry: (err, attempt) => console.error(`[SubscribeSwap] getBlock retry attempt ${attempt}:`, err)
+        });
+      } catch (err) {
+        console.error('[SubscribeSwap] Failed to get block after retries; skipping event:', err);
+        return; // skips only this event
+      }
 
       // Build a normalized swap object, converting BigInts/BigNumbers → strings
       const swap = {
