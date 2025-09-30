@@ -335,7 +335,13 @@ async function main() {
   });
   
   // Start executor with both datasets
-  const executor = new Executor(historicalSwaps, historicalLido, executeMeanRevertSignal, config);  
+  const executor = new Executor(historicalSwaps, historicalLido, executeMeanRevertSignal, config);
+  try {
+    if (executor.ready) await executor.ready;
+  } catch (err) {
+    console.error('[Main] Failed to initialize executor:', err);
+    process.exit(1);
+  }
 
   subscribeSwaps(async swap => {
     executor.emit("newSwap", swap);

@@ -31,7 +31,7 @@ export class Executor extends EventEmitter {
     this.lido = null; // lido contract
     
     if (this.requireLido) {
-      this.ready = this.initLido();
+      this.ready = this.initLido(); // error will be caught in main
     } else {
       // No need to wait for anything in non-Lido mode
       this.ready = null;
@@ -44,8 +44,13 @@ export class Executor extends EventEmitter {
     this.on('newSwap', async swap => {
       await this.updateSwapData(swap);
       if (this.requireLido) {
-        await this.ready;
-        await this.updateLidoData(swap.timestamp);
+        try {
+          await this.ready;
+          await this.updateLidoData(swap.timestamp);
+        } catch (err) {
+          console.error('[Executor] updateLidoData on newSwap failed:', err);
+          // non-breaking: continue
+        }
       }
       this.updateCleanForSwap(swap);
       this.signalFn(this.cleanData, this.requireLido, this.config);
@@ -65,10 +70,15 @@ export class Executor extends EventEmitter {
   async initLido() {
     if (!this.requireLido) return;
     
-    const provider = new JsonRpcProvider(rpcUrl['mainnet']);
-    this.lido = new Contract(lidoAddress, lidoImplAbi, provider);
-    const now = Math.floor(Date.now() / 1000); // round milliseconds to whole seconds
-    await this.updateLidoData(now);
+    try {
+      const provider = new JsonRpcProvider(rpcUrl['mainnet']);
+      this.lido = new Contract(lidoAddress, lidoImplAbi, provider);
+      const now = Math.floor(Date.now() / 1000); // round milliseconds to whole seconds
+      await this.updateLidoData(now);
+    } catch (err) {
+      console.error('[Executor] initLido encountered an error:', err);
+      throw err;
+    }
   }
 
   /** Append new swap to memory and file */
@@ -94,29 +104,34 @@ export class Executor extends EventEmitter {
   async updateLidoData(timestamp) {
     if (!this.requireLido) return;
     
-    const [pooled, shares] = await Promise.all([
-      this.lido.getTotalPooledEther(),
-      this.lido.getTotalShares()
-    ]);
-    const totalPooledEther = Number(pooled.toString());
-    const totalShares = Number(shares.toString());
-    const lidoPrice = totalShares ? totalPooledEther / totalShares : 0;
+    try {
+      const [pooled, shares] = await Promise.all([
+        this.lido.getTotalPooledEther(),
+        this.lido.getTotalShares()
+      ]);
+      const totalPooledEther = Number(pooled.toString());
+      const totalShares = Number(shares.toString());
+      const lidoPrice = totalShares ? totalPooledEther / totalShares : 0;
 
-    this.newLido = { timestamp, totalPooledEther, totalShares, lidoPrice };
-    this.data.lido.push(this.newLido);
-    fs.appendFileSync(
-      LIDO_FILE,
-      JSON.stringify(this.newLido) + os.EOL,
-      'utf8'
-    );
+      this.newLido = { timestamp, totalPooledEther, totalShares, lidoPrice };
+      this.data.lido.push(this.newLido);
+      fs.appendFileSync(
+        LIDO_FILE,
+        JSON.stringify(this.newLido) + os.EOL,
+        'utf8'
+      );
 
-    // drop older than cutoff to keep the memory always 7 days of data
-    this.removeOlderThanCutoff(this.data.lido);
+      // drop older than cutoff to keep the memory always 7 days of data
+      this.removeOlderThanCutoff(this.data.lido);
 
-    console.log(
-      `[Executor] Updated Lido snapshot @${timestamp} in memory and file: ` +
-      `pooled=${totalPooledEther}, shares=${totalShares}, price=${lidoPrice}`
-    );
+      console.log(
+        `[Executor] Updated Lido snapshot @${timestamp} in memory and file: ` +
+        `pooled=${totalPooledEther}, shares=${totalShares}, price=${lidoPrice}`
+      );
+    } catch (err) {
+      console.error('[Executor] updateLidoData failed:', err);
+      throw err;
+    }
   }
 
   /** Build per-minute merged clean data from swaps and Lido history */
@@ -273,11 +288,16 @@ export class Executor extends EventEmitter {
   async handleMinuteTick() {
     // update raw data --> update clean data --> produce signal
     if (this.requireLido) {
-      await this.ready;
-      const nowMs = Date.now();
-      // align to the nearest whole minute
-      const nowMin = Math.floor(nowMs / 1000 / 60) * 60;
-      await this.updateLidoData(nowMin);
+      try {
+        await this.ready;
+        const nowMs = Date.now();
+        // align to the nearest whole minute
+        const nowMin = Math.floor(nowMs / 1000 / 60) * 60;
+        await this.updateLidoData(nowMin);
+      } catch (err) {
+        console.error('[Executor] updateLidoData on minute tick failed:', err);
+        // non-breaking: continue
+      }
     }
     this.updateCleanOnMinute();
     this.signalFn(this.cleanData, this.requireLido, this.config);
