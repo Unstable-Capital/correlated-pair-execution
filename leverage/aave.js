@@ -418,13 +418,13 @@ export async function leverage({
         const walletBalanceHuman = ethers.formatUnits(walletBalance, targetDecimals);
         console.log(`[Leverage] Found ${walletBalanceHuman} ${targetSymbol} in wallet. Supplying as additional collateral...`);
         
-              const supplyHash = await aaveSupply({
-        asset: targetTokenAddress,
-        amount: walletBalanceHuman,
-        assetDecimals: targetDecimals,
-        approve: approveToken,
-        referralCode: 0
-      });
+        const supplyHash = await aaveSupply({
+          asset: targetTokenAddress,
+          amount: walletBalanceHuman,
+          assetDecimals: targetDecimals,
+          approve: approveToken,
+          referralCode: 0
+        });
         lastHash = supplyHash;
         console.log(`[Leverage] Successfully supplied additional ${walletBalanceHuman} ${targetSymbol} as collateral`);
       }

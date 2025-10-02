@@ -2,7 +2,6 @@ import jStat from 'jstat';
 import { ethers } from 'ethers';
 import fs from 'fs';
 import { PK } from '../config/walletConfig.js';
-import { executeSwap } from '../aggregator/swapUtils.js';
 import { leverage, deleverage } from '../leverage/aave.js';
 
 // Enums for type safety and consistency
@@ -37,6 +36,24 @@ export const Action = {
 
 let position = null;   // Position enum value or null
 let entryRatio = null; // ratio at entry (for Lido mode) or price at entry (for non-Lido mode)
+
+export class WalletBalanceError extends Error {
+  constructor(message, { cause, details } = {}) {
+    super(message, { cause });
+    this.name = 'WalletBalanceError';
+    this.code = 'WalletBalanceError';
+    this.details = details;
+  }
+}
+
+export class AaveQueryError extends Error {
+  constructor(message, { cause, details } = {}) {
+    super(message, { cause });
+    this.name = 'AaveQueryError';
+    this.code = 'AaveQueryError';
+    this.details = details;
+  }
+}
 
 /**
  * Determine position based on net token balances (wallet + aToken - debt) in USD value
@@ -263,114 +280,83 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
  */
 export async function checkPosition(tokenContracts, userAddress, aaveContracts = null) {
   try {
-    // Get wallet balances
-    const [balance1, balance2] = await Promise.all([
-      tokenContracts.token1.balanceOf(userAddress),
-      tokenContracts.token2.balanceOf(userAddress)
-    ]);
+    // Initialize result object upfront to allow incremental population
+    const result = {
+      // Basic token info (from cached metadata)
+      token1Symbol: tokenContracts.token1Symbol,
+      token2Symbol: tokenContracts.token2Symbol,
+      token1Decimals: Number(tokenContracts.token1Decimals),
+      token2Decimals: Number(tokenContracts.token2Decimals),
 
-    // Use cached metadata from tokenContracts
-    const symbol1 = tokenContracts.token1Symbol;
-    const symbol2 = tokenContracts.token2Symbol;
-    const decimals1 = tokenContracts.token1Decimals;
-    const decimals2 = tokenContracts.token2Decimals;
-
-    // Convert basic balances to human readable format
-    const token1WalletBalance = ethers.formatUnits(balance1, decimals1);
-    const token2WalletBalance = ethers.formatUnits(balance2, decimals2);
-    
-    // Get token addresses
-    const token1Address = tokenContracts.token1.target;
-    const token2Address = tokenContracts.token2.target;
-
-    // Initialize default values for Aave data
-    let token1ATokenBalance = '0';
-    let token2ATokenBalance = '0';
-    let token1VariableDebt = '0';
-    let token2VariableDebt = '0';
-    let token1UsdPrice = '0';
-    let token2UsdPrice = '0';
-
-    // If Aave contracts are provided, get Aave position data and oracle prices
-    if (aaveContracts) {
-      try {
-        const [
-          token1ReserveData,
-          token2ReserveData,
-          token1Price,
-          token2Price
-        ] = await Promise.all([
-          aaveContracts.contracts.dataProvider.getUserReserveData(token1Address, userAddress),
-          aaveContracts.contracts.dataProvider.getUserReserveData(token2Address, userAddress),
-          aaveContracts.contracts.oracle.getAssetPrice(token1Address),
-          aaveContracts.contracts.oracle.getAssetPrice(token2Address)
-        ]);
-
-        // Convert Aave data to human readable format
-        token1ATokenBalance = ethers.formatUnits(token1ReserveData.currentATokenBalance, decimals1);
-        token2ATokenBalance = ethers.formatUnits(token2ReserveData.currentATokenBalance, decimals2);
-        
-        token1VariableDebt = ethers.formatUnits(token1ReserveData.currentVariableDebt, decimals1);
-        token2VariableDebt = ethers.formatUnits(token2ReserveData.currentVariableDebt, decimals2);
-
-        // Oracle prices are typically in USD with 8 decimals
-        token1UsdPrice = ethers.formatUnits(token1Price, 8);
-        token2UsdPrice = ethers.formatUnits(token2Price, 8);
-
-        console.log(`[Position Check] ${symbol1} wallet: ${token1WalletBalance}, aToken: ${token1ATokenBalance}, debt: ${token1VariableDebt}, price: $${token1UsdPrice}`);
-        console.log(`[Position Check] ${symbol2} wallet: ${token2WalletBalance}, aToken: ${token2ATokenBalance}, debt: ${token2VariableDebt}, price: $${token2UsdPrice}`);
-      } catch (aaveError) {
-        console.error('[Position Check] Error fetching Aave data, continuing with wallet balances only:', aaveError);
-      }
-    } else {
-      console.log(`[Position Check] No Aave contracts provided, using wallet balances only`);
-      console.log(`[Position Check] ${symbol1} wallet: ${token1WalletBalance}`);
-      console.log(`[Position Check] ${symbol2} wallet: ${token2WalletBalance}`);
-    }
-
-    return {
-      // Basic token info
-      token1Symbol: symbol1,
-      token2Symbol: symbol2,
-      token1Decimals: Number(decimals1),
-      token2Decimals: Number(decimals2),
-      
-      // Wallet balances
-      token1Balance: token1WalletBalance,
-      token2Balance: token2WalletBalance,
-      
-      // Aave positions
-      token1ATokenBalance: token1ATokenBalance,
-      token2ATokenBalance: token2ATokenBalance,
-      token1VariableDebt: token1VariableDebt,
-      token2VariableDebt: token2VariableDebt,
-      
-      // Oracle prices (USD)
-      token1UsdPrice: token1UsdPrice,
-      token2UsdPrice: token2UsdPrice,
-      
-      // Contract addresses for reference
-      token1Address: token1Address,
-      token2Address: token2Address
-    };
-  } catch (error) {
-    console.error('[Position Check] Error checking position:', error);
-    return {
+      // Wallet balances (human-readable strings)
       token1Balance: '0',
       token2Balance: '0',
-      token1Symbol: 'UNKNOWN',
-      token2Symbol: 'UNKNOWN',
-      token1Decimals: 18,
-      token2Decimals: 18,
+
+      // Aave positions (defaults)
       token1ATokenBalance: '0',
       token2ATokenBalance: '0',
       token1VariableDebt: '0',
       token2VariableDebt: '0',
+
+      // Oracle prices (USD, as strings)
       token1UsdPrice: '0',
       token2UsdPrice: '0',
-      token1Address: '',
-      token2Address: ''
+
+      // Contract addresses for reference
+      token1Address: tokenContracts.token1.target,
+      token2Address: tokenContracts.token2.target
     };
+
+    // 1) Wallet balances
+    try {
+      const [balance1, balance2] = await Promise.all([
+        tokenContracts.token1.balanceOf(userAddress),
+        tokenContracts.token2.balanceOf(userAddress)
+      ]);
+      result.token1Balance = ethers.formatUnits(balance1, result.token1Decimals);
+      result.token2Balance = ethers.formatUnits(balance2, result.token2Decimals);
+    } catch (err) {
+      throw new WalletBalanceError('[Position Check] Failed to fetch wallet balances', {
+        cause: err,
+        details: { userAddress, token1Address: result.token1Address, token2Address: result.token2Address }
+      });
+    }
+
+    // 2) Aave data (if provided)
+    if (aaveContracts) {
+      try {
+        const [token1ReserveData, token2ReserveData, token1Price, token2Price] = await Promise.all([
+          aaveContracts.contracts.dataProvider.getUserReserveData(result.token1Address, userAddress),
+          aaveContracts.contracts.dataProvider.getUserReserveData(result.token2Address, userAddress),
+          aaveContracts.contracts.oracle.getAssetPrice(result.token1Address),
+          aaveContracts.contracts.oracle.getAssetPrice(result.token2Address)
+        ]);
+
+        result.token1ATokenBalance = ethers.formatUnits(token1ReserveData.currentATokenBalance, result.token1Decimals);
+        result.token2ATokenBalance = ethers.formatUnits(token2ReserveData.currentATokenBalance, result.token2Decimals);
+        result.token1VariableDebt = ethers.formatUnits(token1ReserveData.currentVariableDebt, result.token1Decimals);
+        result.token2VariableDebt = ethers.formatUnits(token2ReserveData.currentVariableDebt, result.token2Decimals);
+        result.token1UsdPrice = ethers.formatUnits(token1Price, 8);
+        result.token2UsdPrice = ethers.formatUnits(token2Price, 8);
+
+        console.log(`[Position Check] ${result.token1Symbol} wallet: ${result.token1Balance}, aToken: ${result.token1ATokenBalance}, debt: ${result.token1VariableDebt}, price: $${result.token1UsdPrice}`);
+        console.log(`[Position Check] ${result.token2Symbol} wallet: ${result.token2Balance}, aToken: ${result.token2ATokenBalance}, debt: ${result.token2VariableDebt}, price: $${result.token2UsdPrice}`);
+      } catch (err) {
+        throw new AaveQueryError('[Position Check] Failed to fetch Aave data', {
+          cause: err,
+          details: { userAddress, token1Address: result.token1Address, token2Address: result.token2Address }
+        });
+      }
+    } else {
+      // Panic here because Aave contracts should have been set up at initialization
+      console.log('[Position Check] No Aave contracts provided');
+      process.exit(1);
+    }
+
+    return result;
+  } catch (error) {
+    console.error('[Position Check] Error checking position:', error);
+    throw error;
   }
 }
 
@@ -475,6 +461,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         console.log(`[Signal] Position after token1 leverage: ${position}`);
       } catch (error) {
         console.error('[Signal] Failed to execute token1 leverage:', error);
+        throw error;
       }
     } else if (action === Action.TOKEN2_LEVERAGE) {
       const actionDesc = requireLido ? 'LONG ETH (leverage token2)' : 'LONG token2 (leverage token2)';
@@ -502,6 +489,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         console.log(`[Signal] Position after token2 leverage: ${position}`);
       } catch (error) {
         console.error('[Signal] Failed to execute token2 leverage:', error);
+        throw error;
       }
     } else if (action === Action.TOKEN1_DELEVERAGE) {
       const actionDesc = requireLido ? 'Deleverage token1 (close/reduce wstETH position)' : 'Deleverage token1 (close/reduce token1 position)';
@@ -529,6 +517,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         console.log(`[Signal] Position after token1 deleverage: ${position}`);
       } catch (error) {
         console.error('[Signal] Failed to execute token1 deleverage:', error);
+        throw error;
       }
     } else if (action === Action.TOKEN2_DELEVERAGE) {
       const actionDesc = requireLido ? 'Deleverage token2 (close/reduce ETH position)' : 'Deleverage token2 (close/reduce token2 position)';
@@ -556,11 +545,13 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         console.log(`[Signal] Position after token2 deleverage: ${position}`);
       } catch (error) {
         console.error('[Signal] Failed to execute token2 deleverage:', error);
+        throw error;
       }
     } else if (action === Action.NO_ACTION) {
       console.log('⏸️ No action required based on current signal and position');
     }
   } catch (error) {
+    // Just log error here because `executeMeanRevertSignal` is called in a loop
     console.error('[Signal] Error in signal execution:', error);
     return;
   }
