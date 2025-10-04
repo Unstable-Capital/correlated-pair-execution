@@ -15,6 +15,7 @@ import { approvalAddress as kyberApprovalAddress } from "./aggregator/adapters/k
 import { calculateTargetLtv } from "./leverage/utils.js";
 import { JsonRpcProvider, Wallet, Contract, MaxUint256 } from 'ethers';
 import { retry } from './services/retry.js';
+import { initRateLimiter, scheduleRpc } from './services/rateLimiter.js';
 
 // where we persist our history
 const LIDO_FILE = process.env.LIDO_FILE || path.join(__dirname, "lidoHistory.ndjson");
@@ -36,7 +37,11 @@ function parseArgs() {
     safetyMarginPercent: 2.0,
     roundingMarginPercent: 0.1,
     // number of leverage cycles used to derive target LTV
-    targetNumTrades: 5
+    targetNumTrades: 5,
+
+    // rate limit defaults
+    rollingRateLimitPeriodSec: 1,
+    rollingRateLimitNumRequest: 15
   };
 
   for (let i = 0; i < args.length; i++) {
@@ -81,6 +86,13 @@ function parseArgs() {
         // presence of flag enables one-shot approve behavior during swaps (legacy). Default false keeps pre-approval mode.
         config.approveToken = true;
         break;
+      case '--rolling-rate-limit-period':
+        // seconds (float accepted)
+        config.rollingRateLimitPeriodSec = parseFloat(args[++i]);
+        break;
+      case '--rolling-rate-limit-num-request':
+        config.rollingRateLimitNumRequest = parseInt(args[++i]);
+        break;
       case '--help':
         console.log(`
 Usage: node index.js [options]
@@ -98,6 +110,8 @@ Options:
   --rounding-margin <percent>  Rounding buffer subtracted from collateral LTV (default: 0.1)
   --target-num-trades <int>    Number of leverage cycles to derive target LTV (default: 3)
   --approve-token             Approve per-swap (legacy behavior). Default: pre-approve at startup (false)
+  --rolling-rate-limit-period <sec>    Rolling window in seconds for RPC/WS limiter (default: 1)
+  --rolling-rate-limit-num-request <n> Max requests allowed in the window (default: 15)
   --help                       Show this help message
 
 Examples:
@@ -124,6 +138,12 @@ Examples:
 async function main() {
   const config = parseArgs();
   
+  // Initialize global rolling rate limiter for RPC/WS
+  initRateLimiter({
+    periodMs: Math.max(1, Math.round((config.rollingRateLimitPeriodSec || 1) * 1000)),
+    maxInPeriod: Math.max(1, Number(config.rollingRateLimitNumRequest || 15))
+  });
+
   console.log(`[Main] Starting with configuration:`, config);
 
   // Initialize token contracts for position checking
@@ -247,8 +267,8 @@ async function main() {
         for (const spender of spenders) {
           console.log(`[Main] Approving ${config.tokenContracts.token1Symbol} for ${spender}`);
           await retry(async () => {
-            const tx = await token1.approve(spender, MaxUint256);
-            await tx.wait();
+            const tx = await scheduleRpc(() => token1.approve(spender, MaxUint256));
+            await scheduleRpc(() => tx.wait());
           }, {
             retries: 3, // Retry 3 times max or throw error
             delayMs: 500, // First delay between retry is 500ms
@@ -260,8 +280,8 @@ async function main() {
 
           console.log(`[Main] Approving ${config.tokenContracts.token2Symbol} for ${spender}`);
           await retry(async () => {
-            const tx = await token2.approve(spender, MaxUint256);
-            await tx.wait();
+            const tx = await scheduleRpc(() => token2.approve(spender, MaxUint256));
+            await scheduleRpc(() => tx.wait());
           }, {
             retries: 3,
             delayMs: 500,

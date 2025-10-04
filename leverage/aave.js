@@ -4,6 +4,7 @@ import { RPC, SK } from "../config/walletConfig.js";
 import { chainId } from "../config/chainIdConfig.js";
 import { aavePoolProxyImplAbi, erc20Abi, aaveAddressesProviderAbi, aavePoolDataProviderAbi, aavePriceOracleAbi } from "../config/rpcConfig.js";
 import { executeSwap } from "../aggregator/swapUtils.js";
+import { scheduleRpc } from "../services/rateLimiter.js";
 
 // TODO: chainId hardcoded to base for now, make it generic
 const provider = new ethers.JsonRpcProvider(RPC, chainId.base);
@@ -30,13 +31,13 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token1
     const aavePool = new ethers.Contract(poolProxyAddress, aavePoolProxyImplAbi, provider);
 
     // Get addresses provider from pool contract
-    const addressesProviderAddress = await aavePool.ADDRESSES_PROVIDER();
+    const addressesProviderAddress = await scheduleRpc(() => aavePool.ADDRESSES_PROVIDER());
     const addressesProvider = new ethers.Contract(addressesProviderAddress, aaveAddressesProviderAbi, provider);
 
     // Get oracle and data provider addresses
     const [oracleAddress, dataProviderAddress] = await Promise.all([
-      addressesProvider.getPriceOracle(),
-      addressesProvider.getPoolDataProvider()
+      scheduleRpc(() => addressesProvider.getPriceOracle()),
+      scheduleRpc(() => addressesProvider.getPoolDataProvider())
     ]);
 
     // Create oracle and data provider contracts
@@ -47,8 +48,8 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token1
     let tokenLtvs = null;
     try {
       const tasks = [];
-      if (token1Address) tasks.push(dataProvider.getReserveConfigurationData(token1Address));
-      if (token2Address) tasks.push(dataProvider.getReserveConfigurationData(token2Address));
+      if (token1Address) tasks.push(scheduleRpc(() => dataProvider.getReserveConfigurationData(token1Address)));
+      if (token2Address) tasks.push(scheduleRpc(() => dataProvider.getReserveConfigurationData(token2Address)));
 
       const results = tasks.length > 0 ? await Promise.all(tasks) : [];
 
@@ -126,22 +127,22 @@ export async function aaveSupply({
     // Step 1: Approve token spending (if needed)
     if (approve) {
       console.log('[Aave Supply] Approving token spending...');
-      const approveTx = await tokenContract.approve(poolProxyAddress, amountInWei);
+      const approveTx = await scheduleRpc(() => tokenContract.approve(poolProxyAddress, amountInWei));
       console.log('[Aave Supply] Approval transaction sent:', approveTx.hash);
       
       // Wait for approval confirmation
-      const approveReceipt = await approveTx.wait();
+      const approveReceipt = await scheduleRpc(() => approveTx.wait());
       console.log('[Aave Supply] Approval confirmed in block:', approveReceipt.blockNumber);
       lastHash = approveReceipt.hash;
     }
 
     // Step 2: Supply tokens to Aave
     console.log('[Aave Supply] Supplying tokens to Aave...');
-    const supplyTx = await aavePool.supply(asset, amountInWei, signer.address, referralCode);
+    const supplyTx = await scheduleRpc(() => aavePool.supply(asset, amountInWei, signer.address, referralCode));
     console.log('[Aave Supply] Supply transaction sent:', supplyTx.hash);
     
     // Wait for supply confirmation
-    const supplyReceipt = await supplyTx.wait();
+    const supplyReceipt = await scheduleRpc(() => supplyTx.wait());
     console.log('[Aave Supply] Supply confirmed in block:', supplyReceipt.blockNumber);
     lastHash = supplyReceipt.hash;
 
@@ -191,11 +192,11 @@ export async function aaveWithdraw({
   try {
     // Withdraw tokens from Aave (no approval needed for withdrawals)
     console.log('[Aave Withdraw] Withdrawing tokens from Aave...');
-    const withdrawTx = await aavePool.withdraw(asset, amountInWei, withdrawTo);
+    const withdrawTx = await scheduleRpc(() => aavePool.withdraw(asset, amountInWei, withdrawTo));
     console.log('[Aave Withdraw] Withdraw transaction sent:', withdrawTx.hash);
     
     // Wait for withdrawal confirmation
-    const withdrawReceipt = await withdrawTx.wait();
+    const withdrawReceipt = await scheduleRpc(() => withdrawTx.wait());
     console.log('[Aave Withdraw] Withdrawal confirmed in block:', withdrawReceipt.blockNumber);
 
     console.log('[Aave Withdraw] Aave withdrawal completed successfully!');
@@ -240,11 +241,11 @@ export async function aaveBorrow({
   try {
     // Borrow tokens from Aave (no approval needed for borrowing)
     console.log('[Aave Borrow] Borrowing tokens from Aave...');
-    const borrowTx = await aavePool.borrow(asset, amountInWei, interestRateMode, referralCode, borrowOnBehalfOf);
+    const borrowTx = await scheduleRpc(() => aavePool.borrow(asset, amountInWei, interestRateMode, referralCode, borrowOnBehalfOf));
     console.log('[Aave Borrow] Borrow transaction sent:', borrowTx.hash);
     
     // Wait for borrow confirmation
-    const borrowReceipt = await borrowTx.wait();
+    const borrowReceipt = await scheduleRpc(() => borrowTx.wait());
     console.log('[Aave Borrow] Borrow confirmed in block:', borrowReceipt.blockNumber);
 
     console.log('[Aave Borrow] Aave borrow completed successfully!');
@@ -302,21 +303,21 @@ export async function aaveRepay({
     const tokenContract = new ethers.Contract(asset, erc20Abi, signer);
     if (approve) {
       console.log('[Aave Repay] Approving token spending for repayment...');
-      const approveTx = await tokenContract.approve(poolProxyAddress, amountInWei);
+      const approveTx = await scheduleRpc(() => tokenContract.approve(poolProxyAddress, amountInWei));
       console.log('[Aave Repay] Approval transaction sent:', approveTx.hash);
       
       // Wait for approval confirmation
-      const approveReceipt = await approveTx.wait();
+      const approveReceipt = await scheduleRpc(() => approveTx.wait());
       console.log('[Aave Repay] Approval confirmed in block:', approveReceipt.blockNumber);
     }
 
     // Now execute the repayment
     console.log('[Aave Repay] Executing repayment...');
-    const repayTx = await aavePool.repay(asset, amountInWei, interestRateMode, repayOnBehalfOf);
+    const repayTx = await scheduleRpc(() => aavePool.repay(asset, amountInWei, interestRateMode, repayOnBehalfOf));
     console.log('[Aave Repay] Repay transaction sent:', repayTx.hash);
     
     // Wait for repay confirmation
-    const repayReceipt = await repayTx.wait();
+    const repayReceipt = await scheduleRpc(() => repayTx.wait());
     console.log('[Aave Repay] Repay confirmed in block:', repayReceipt.blockNumber);
 
     console.log('[Aave Repay] Aave repayment completed successfully!');
@@ -412,7 +413,7 @@ export async function leverage({
       }
       
       // Still check if there are tokens in wallet to supply as collateral
-      const walletBalance = await targetTokenContract.balanceOf(userAddress);
+      const walletBalance = await scheduleRpc(() => targetTokenContract.balanceOf(userAddress));
       
       if (walletBalance > 0n) {
         const walletBalanceHuman = ethers.formatUnits(walletBalance, targetDecimals);
@@ -448,7 +449,7 @@ export async function leverage({
     lastHash = borrowHash;
 
     // Step 2: Swap all borrow tokens in wallet for target token
-    const borrowWalletBalance = await borrowTokenContract.balanceOf(userAddress);
+    const borrowWalletBalance = await scheduleRpc(() => borrowTokenContract.balanceOf(userAddress));
     
     if (borrowWalletBalance > 0n) {
       const borrowWalletBalanceHuman = ethers.formatUnits(borrowWalletBalance, borrowDecimals);
@@ -460,7 +461,7 @@ export async function leverage({
     }
 
     // Step 3: Supply all target tokens in wallet to Aave
-    const walletBalance = await targetTokenContract.balanceOf(userAddress);
+    const walletBalance = await scheduleRpc(() => targetTokenContract.balanceOf(userAddress));
     
     if (walletBalance > 0n) {
       const walletBalanceHuman = ethers.formatUnits(walletBalance, targetDecimals);
@@ -594,7 +595,7 @@ export async function deleverage({
       }
       
       // Check if there are debt tokens in wallet to repay
-      const walletBalance = await debtTokenContract.balanceOf(userAddress);
+      const walletBalance = await scheduleRpc(() => debtTokenContract.balanceOf(userAddress));
       
       if (walletBalance > 0n) {
         const walletBalanceHuman = ethers.formatUnits(walletBalance, debtDecimals);
@@ -651,7 +652,7 @@ export async function deleverage({
     lastHash = withdrawHash;
 
     // Step 2: Swap all collateral tokens in wallet for debt token
-    const collateralWalletBalance = await collateralTokenContract.balanceOf(userAddress);
+    const collateralWalletBalance = await scheduleRpc(() => collateralTokenContract.balanceOf(userAddress));
     
     if (collateralWalletBalance > 0n) {
       const collateralWalletBalanceHuman = ethers.formatUnits(collateralWalletBalance, collateralDecimals);
@@ -663,7 +664,7 @@ export async function deleverage({
     }
 
     // Step 3: Use all tokens in wallet to repay debt
-    const walletBalance = await debtTokenContract.balanceOf(userAddress);
+    const walletBalance = await scheduleRpc(() => debtTokenContract.balanceOf(userAddress));
     
     if (walletBalance > 0n) {
       const walletBalanceHuman = ethers.formatUnits(walletBalance, debtDecimals);

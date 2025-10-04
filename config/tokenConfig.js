@@ -1,5 +1,6 @@
 import { ethers } from 'ethers';
 import { erc20Abi } from './rpcConfig.js';
+import { scheduleRpc } from '../services/rateLimiter.js';
 
 /**
  * Initialize token contracts for given token addresses
@@ -14,12 +15,12 @@ export async function initializeTokenContracts(token1Address, token2Address, pro
     const token1Contract = new ethers.Contract(token1Address, erc20Abi, provider);
     const token2Contract = new ethers.Contract(token2Address, erc20Abi, provider);
     
-    // Get token metadata in parallel
+    // Get token metadata in parallel with rate limiting
     const [token1Decimals, token2Decimals, token1Symbol, token2Symbol] = await Promise.all([
-      token1Contract.decimals(),
-      token2Contract.decimals(),
-      token1Contract.symbol(),
-      token2Contract.symbol()
+      scheduleRpc(() => token1Contract.decimals()),
+      scheduleRpc(() => token2Contract.decimals()),
+      scheduleRpc(() => token1Contract.symbol()),
+      scheduleRpc(() => token2Contract.symbol())
     ]);
     
     return {

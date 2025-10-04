@@ -5,6 +5,7 @@ import EventEmitter from 'events';
 import { JsonRpcProvider, Contract } from 'ethers';
 import { rpcUrl, lidoAddress, lidoImplAbi } from '../config/rpcConfig.js';
 import { fetchParams    } from "../config/historicalConfig.js";
+import { scheduleRpc } from '../services/rateLimiter.js';
 
 const LIDO_FILE = process.env.LIDO_FILE || path.join(process.cwd(), 'lidoHistory.ndjson');
 
@@ -106,8 +107,8 @@ export class Executor extends EventEmitter {
     
     try {
       const [pooled, shares] = await Promise.all([
-        this.lido.getTotalPooledEther(),
-        this.lido.getTotalShares()
+        scheduleRpc(() => this.lido.getTotalPooledEther()),
+        scheduleRpc(() => this.lido.getTotalShares())
       ]);
       const totalPooledEther = Number(pooled.toString());
       const totalShares = Number(shares.toString());
