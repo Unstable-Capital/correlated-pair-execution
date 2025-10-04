@@ -53,7 +53,7 @@ function scheduleProcess(name) {
         const task = q.pending.shift();
         q.timestamps.push(Date.now());
         // Fire and forget; don't await to allow parallel within available slots
-        runTask(task);
+        runTask(task); // network task error handling is done in `runTask` and thrown to the caller of `scheduleRpc`
         available -= 1;
       }
 
@@ -75,8 +75,12 @@ function scheduleProcess(name) {
         q.draining = false; // Set draining to false so we can run the next `scheduleProcess` loop
         scheduleProcess(name);
       }, delay);
-    } catch (_) {
+    } catch (error) {
       q.draining = false;
+      // This catches non network task related error in the `scheduleProcess` loop per se
+      // Network task error is handled in `runTask`
+      console.error(`[RateLimiter] Error in ${name} scheduleProcess loop:`, error);
+      throw error;
     }
   };
 
