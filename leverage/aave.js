@@ -6,17 +6,6 @@ import { aavePoolProxyImplAbi, erc20Abi, aaveAddressesProviderAbi, aavePoolDataP
 import { executeSwap } from "../aggregator/swapUtils.js";
 import { scheduleRpc } from "../services/rateLimiter.js";
 
-// TODO: chainId hardcoded to base for now, make it generic
-const provider = new ethers.JsonRpcProvider(RPC, chainId.base);
-const signer = new ethers.Wallet(SK, provider);
-
-// Create contract instances
-const poolProxyAddress = address.base?.aave?.poolProxy;
-if (!poolProxyAddress) {
-  throw new Error('Aave pool proxy not configured for base chain');
-}
-const aavePool = new ethers.Contract(poolProxyAddress, aavePoolProxyImplAbi, signer);
-
 /**
  * Initialize Aave contracts for a given pool proxy address
  * @param {string} poolProxyAddress - Aave pool proxy address
@@ -106,14 +95,13 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token1
  * @returns {Promise<string>} Transaction hash
  */
 export async function aaveSupply({
-  asset,
+  signingSupplyTokenContract,
+  signingAavePool,
   amount,
   assetDecimals,
   approve = true,
   referralCode = 0
 }) {
-  const tokenContract = new ethers.Contract(asset, erc20Abi, signer);
-
   // Convert amount to wei using provided decimals
   const amountInWei = ethers.parseUnits(amount.toString(), assetDecimals);
   
@@ -127,7 +115,7 @@ export async function aaveSupply({
     // Step 1: Approve token spending (if needed)
     if (approve) {
       console.log('[Aave Supply] Approving token spending...');
-      const approveTx = await scheduleRpc(() => tokenContract.approve(poolProxyAddress, amountInWei));
+      const approveTx = await scheduleRpc(() => signingSupplyTokenContract.approve(signingAavePool.target, amountInWei));
       console.log('[Aave Supply] Approval transaction sent:', approveTx.hash);
       
       // Wait for approval confirmation
@@ -138,7 +126,8 @@ export async function aaveSupply({
 
     // Step 2: Supply tokens to Aave
     console.log('[Aave Supply] Supplying tokens to Aave...');
-    const supplyTx = await scheduleRpc(() => aavePool.supply(asset, amountInWei, signer.address, referralCode));
+    const signerAddress = signingAavePool.runner.address;
+    const supplyTx = await scheduleRpc(() => signingAavePool.supply(signingSupplyTokenContract.target, amountInWei, signerAddress, referralCode));
     console.log('[Aave Supply] Supply transaction sent:', supplyTx.hash);
     
     // Wait for supply confirmation
@@ -165,13 +154,15 @@ export async function aaveSupply({
  * @returns {Promise<string>} Transaction hash
  */
 export async function aaveWithdraw({
-  asset,
+  withdrawTokenContract,
+  signingAavePool,
   amount,
   assetDecimals,
   to = null
 }) {
   // Default to signer address if no 'to' address specified
-  const withdrawTo = to || signer.address;
+  const signerAddress = signingAavePool.runner.address;
+  const withdrawTo = to || signerAddress;
 
   // Determine the amount to withdraw
   let amountInWei;
@@ -192,7 +183,7 @@ export async function aaveWithdraw({
   try {
     // Withdraw tokens from Aave (no approval needed for withdrawals)
     console.log('[Aave Withdraw] Withdrawing tokens from Aave...');
-    const withdrawTx = await scheduleRpc(() => aavePool.withdraw(asset, amountInWei, withdrawTo));
+    const withdrawTx = await scheduleRpc(() => signingAavePool.withdraw(withdrawTokenContract.target, amountInWei, withdrawTo));
     console.log('[Aave Withdraw] Withdraw transaction sent:', withdrawTx.hash);
     
     // Wait for withdrawal confirmation
@@ -219,7 +210,8 @@ export async function aaveWithdraw({
  * @returns {Promise<string>} Transaction hash
  */
 export async function aaveBorrow({
-  asset,
+  borrowTokenContract,
+  signingAavePool,
   amount,
   assetDecimals,
   interestRateMode = 2, // TODO: is 1 for stable and 2 for variable? Need to understand this better
@@ -227,7 +219,8 @@ export async function aaveBorrow({
   onBehalfOf = null
 }) {
   // Default to signer address if no onBehalfOf address specified
-  const borrowOnBehalfOf = onBehalfOf || signer.address;
+  const signerAddress = signingAavePool.runner.address;
+  const borrowOnBehalfOf = onBehalfOf || signerAddress;
 
   // Convert amount to wei using provided decimals
   const amountInWei = ethers.parseUnits(amount.toString(), assetDecimals);
@@ -241,7 +234,7 @@ export async function aaveBorrow({
   try {
     // Borrow tokens from Aave (no approval needed for borrowing)
     console.log('[Aave Borrow] Borrowing tokens from Aave...');
-    const borrowTx = await scheduleRpc(() => aavePool.borrow(asset, amountInWei, interestRateMode, referralCode, borrowOnBehalfOf));
+    const borrowTx = await scheduleRpc(() => signingAavePool.borrow(borrowTokenContract.target, amountInWei, interestRateMode, referralCode, borrowOnBehalfOf));
     console.log('[Aave Borrow] Borrow transaction sent:', borrowTx.hash);
     
     // Wait for borrow confirmation
@@ -268,7 +261,8 @@ export async function aaveBorrow({
  * @returns {Promise<string>} Transaction hash
  */
 export async function aaveRepay({
-  asset,
+  signingRepayTokenContract,
+  signingAavePool,
   amount = "max", // Default to max repayment
   assetDecimals,
   interestRateMode = 2, // 1 = stable, 2 = variable
@@ -276,7 +270,8 @@ export async function aaveRepay({
   approve = true
 }) {
   // Default to signer address if no onBehalfOf address specified
-  const repayOnBehalfOf = onBehalfOf || signer.address;
+  const signerAddress = signingAavePool.runner.address;
+  const repayOnBehalfOf = onBehalfOf || signerAddress;
 
   // Determine the amount to repay
   let amountInWei;
@@ -300,10 +295,9 @@ export async function aaveRepay({
     console.log('[Aave Repay] Repaying tokens to Aave...');
     
     // First approve the pool to spend the tokens for repayment
-    const tokenContract = new ethers.Contract(asset, erc20Abi, signer);
     if (approve) {
       console.log('[Aave Repay] Approving token spending for repayment...');
-      const approveTx = await scheduleRpc(() => tokenContract.approve(poolProxyAddress, amountInWei));
+      const approveTx = await scheduleRpc(() => signingRepayTokenContract.approve(signingAavePool.target, amountInWei));
       console.log('[Aave Repay] Approval transaction sent:', approveTx.hash);
       
       // Wait for approval confirmation
@@ -313,7 +307,7 @@ export async function aaveRepay({
 
     // Now execute the repayment
     console.log('[Aave Repay] Executing repayment...');
-    const repayTx = await scheduleRpc(() => aavePool.repay(asset, amountInWei, interestRateMode, repayOnBehalfOf));
+    const repayTx = await scheduleRpc(() => signingAavePool.repay(signingRepayTokenContract.target, amountInWei, interestRateMode, repayOnBehalfOf));
     console.log('[Aave Repay] Repay transaction sent:', repayTx.hash);
     
     // Wait for repay confirmation
@@ -337,7 +331,7 @@ export async function aaveRepay({
  * @param {string} params.userAddress - User address
  * @param {Object} params.tokenContracts - Token contract instances with metadata
  * @param {number} params.tradingLtv - Trading loan-to-value ratio (default: 0.7 = 70%)
- * @param {string} params.chain - Chain identifier (default: 'base')
+ * @param {string} params.chain - Chain identifier
  * @param {string} params.aggregator - DEX aggregator to use (default: 'kyberswap')
  * @param {string} params.slippage - Slippage tolerance (default: '0.5')
  * @param {boolean} params.approveToken - Whether to approve token spending for each swap
@@ -347,9 +341,10 @@ export async function leverage({
   targetToken, // 'token1' or 'token2'
   positionData,
   userAddress,
-  tokenContracts,
+  signingTokenContracts,
+  signingAavePool,
   tradingLtv = 0.7,
-  chain = 'base',
+  chain,
   aggregator = 'kyberswap',
   slippage = '0.5',
   approveToken = false
@@ -359,8 +354,8 @@ export async function leverage({
   const targetTokenAddress = isToken1Target ? positionData.token1Address : positionData.token2Address;
   const borrowTokenAddress = isToken1Target ? positionData.token2Address : positionData.token1Address;
 
-  const targetTokenContract = isToken1Target ? tokenContracts.token1 : tokenContracts.token2;
-  const borrowTokenContract = isToken1Target ? tokenContracts.token2 : tokenContracts.token1;
+  const targetTokenContract = isToken1Target ? signingTokenContracts.token1 : signingTokenContracts.token2;
+  const borrowTokenContract = isToken1Target ? signingTokenContracts.token2 : signingTokenContracts.token1;
   
   const targetSymbol = isToken1Target ? positionData.token1Symbol : positionData.token2Symbol;
   const borrowSymbol = isToken1Target ? positionData.token2Symbol : positionData.token1Symbol;
@@ -420,7 +415,8 @@ export async function leverage({
         console.log(`[Leverage] Found ${walletBalanceHuman} ${targetSymbol} in wallet. Supplying as additional collateral...`);
         
         const supplyHash = await aaveSupply({
-          asset: targetTokenAddress,
+          signingSupplyTokenContract: targetTokenContract,
+          signingAavePool: signingAavePool,
           amount: walletBalanceHuman,
           assetDecimals: targetDecimals,
           approve: approveToken,
@@ -439,7 +435,8 @@ export async function leverage({
     // Step 1: Borrow additional tokens
     console.log(`[Leverage] Borrowing ${additionalBorrowAmount.toFixed(6)} ${borrowSymbol}...`);
     const borrowHash = await aaveBorrow({
-      asset: borrowTokenAddress,
+      borrowTokenContract: borrowTokenContract,
+      signingAavePool: signingAavePool,
       amount: additionalBorrowAmount.toFixed(6),
       assetDecimals: borrowDecimals,
       interestRateMode: 2, // Variable rate
@@ -468,7 +465,8 @@ export async function leverage({
       console.log(`[Leverage] Supplying ${walletBalanceHuman} ${targetSymbol} to Aave as collateral...`);
       
       const supplyHash = await aaveSupply({
-        asset: targetTokenAddress,
+        signingSupplyTokenContract: targetTokenContract,
+        signingAavePool: signingAavePool,
         amount: walletBalanceHuman,
         assetDecimals: targetDecimals,
         approve: approveToken,
@@ -498,7 +496,7 @@ export async function leverage({
  * @param {string} params.userAddress - User address  
  * @param {Object} params.tokenContracts - Token contract instances with metadata
  * @param {number} params.tradingLtv - Trading loan-to-value ratio after deleveraging (default: 0.7 = 70%)
- * @param {string} params.chain - Chain identifier (default: 'base')
+ * @param {string} params.chain - Chain identifier
  * @param {string} params.aggregator - DEX aggregator to use (default: 'kyberswap')
  * @param {string} params.slippage - Slippage tolerance (default: '1.0')
  * @param {boolean} params.approveToken - Whether to approve token spending for each swap
@@ -508,9 +506,10 @@ export async function deleverage({
   collateralToken, // 'token1' or 'token2'
   positionData,
   userAddress,
-  tokenContracts,
+  signingTokenContracts,
+  signingAavePool,
   tradingLtv = 0.7,
-  chain = 'base', 
+  chain, 
   aggregator = 'kyberswap',
   slippage = '1.0',
   approveToken = false
@@ -520,8 +519,8 @@ export async function deleverage({
   const collateralTokenAddress = isToken1Collateral ? positionData.token1Address : positionData.token2Address;
   const debtTokenAddress = isToken1Collateral ? positionData.token2Address : positionData.token1Address;
 
-  const collateralTokenContract = isToken1Collateral ? tokenContracts.token1 : tokenContracts.token2;
-  const debtTokenContract = isToken1Collateral ? tokenContracts.token2 : tokenContracts.token1;
+  const collateralTokenContract = isToken1Collateral ? signingTokenContracts.token1 : signingTokenContracts.token2;
+  const debtTokenContract = isToken1Collateral ? signingTokenContracts.token2 : signingTokenContracts.token1;
   
   const collateralSymbol = isToken1Collateral ? positionData.token1Symbol : positionData.token2Symbol;
   const debtSymbol = isToken1Collateral ? positionData.token2Symbol : positionData.token1Symbol;
@@ -549,7 +548,8 @@ export async function deleverage({
       
       if (parseFloat(currentCollateral) > 0) {
         const withdrawHash = await aaveWithdraw({
-          asset: collateralTokenAddress,
+          withdrawTokenContract: collateralTokenContract,
+          signingAavePool: signingAavePool,
           amount: "max", // Withdraw everything
           assetDecimals: collateralDecimals,
           to: userAddress
@@ -609,7 +609,8 @@ export async function deleverage({
           console.log(`[Deleverage] Wallet balance (${walletBalanceHuman}) >= debt (${currentDebt}). Repaying max debt...`);
           
           const repayHash = await aaveRepay({
-            asset: debtTokenAddress,
+            signingRepayTokenContract: debtTokenContract,
+            signingAavePool: signingAavePool,
             amount: "max", // Repay all debt
             assetDecimals: debtDecimals,
             interestRateMode: 2, // Variable rate
@@ -622,7 +623,8 @@ export async function deleverage({
           console.log(`[Deleverage] Repaying ${walletBalanceHuman} ${debtSymbol} debt (partial repayment)...`);
           
           const repayHash = await aaveRepay({
-            asset: debtTokenAddress,
+            signingRepayTokenContract: debtTokenContract,
+            signingAavePool: signingAavePool,
             amount: walletBalanceHuman,
             assetDecimals: debtDecimals,
             interestRateMode: 2, // Variable rate
@@ -644,7 +646,8 @@ export async function deleverage({
     // Step 1: Withdraw collateral from Aave
     console.log(`[Deleverage] Withdrawing ${withdrawAmount.toFixed(6)} ${collateralSymbol} from Aave...`);
     const withdrawHash = await aaveWithdraw({
-      asset: collateralTokenAddress,
+      withdrawTokenContract: collateralTokenContract,
+      signingAavePool: signingAavePool,
       amount: withdrawAmount.toFixed(6),
       assetDecimals: collateralDecimals,
       to: userAddress
@@ -676,7 +679,8 @@ export async function deleverage({
         console.log(`[Deleverage] Wallet balance (${walletBalanceHuman}) >= debt (${currentDebt}). Repaying max debt...`);
         
         const repayHash = await aaveRepay({
-          asset: debtTokenAddress,
+          signingRepayTokenContract: debtTokenContract,
+          signingAavePool: signingAavePool,
           amount: "max", // Repay all debt
           assetDecimals: debtDecimals,
           interestRateMode: 2, // Variable rate
@@ -689,7 +693,8 @@ export async function deleverage({
         console.log(`[Deleverage] Repaying ${walletBalanceHuman} ${debtSymbol} debt (partial repayment)...`);
         
         const repayHash = await aaveRepay({
-          asset: debtTokenAddress,
+          signingRepayTokenContract: debtTokenContract,
+          signingAavePool: signingAavePool,
           amount: walletBalanceHuman,
           assetDecimals: debtDecimals,
           interestRateMode: 2, // Variable rate

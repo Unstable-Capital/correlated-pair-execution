@@ -33,6 +33,11 @@ export const address = {
     lbtc: "0x8236a87084f8B84306f72007F36F2618A5634494", // 8 decimals, borrow disabled on AAVE
     tbbtc: "0x18084fbA666a33d37592fA2633fD49a74DD93a88", // 18 decimals
   },
+  arbitrum: {
+    aave: {
+      poolProxy: "0x794a61358D6845594F94dc1DB02A252b5b4814aD"
+    }
+  }
 }
 
 // univ3 base usdt usdc 0xD56da2B74bA826f19015E6B7Dd9Dae1903E85DA1

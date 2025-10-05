@@ -28,12 +28,6 @@ export const Action = {
   NO_ACTION: 'NO_ACTION'
 };
 
-// Placeholder: configure provider, signer, and contract instances
-// const provider = new ethers.providers.JsonRpcProvider(RPC_URL_BASE);
-// const signer   = provider.getSigner(ADDRESS);
-// const uniswapContract = new ethers.Contract(UNI_POOL_ADDRESS, UNI_POOL_ABI, signer);
-// const lidoContract    = new ethers.Contract(LIDO_ADDRESS, LIDO_ABI, signer);
-
 let position = null;   // Position enum value or null
 let entryRatio = null; // ratio at entry (for Lido mode) or price at entry (for non-Lido mode)
 
@@ -419,6 +413,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
     return;
   }
 
+  // These contracts are all signing
   const { tokenContracts, aaveContracts, token1TargetLTV, token2TargetLTV, token1TradingLTV, token2TradingLTV } = config;
   
   try {
@@ -445,9 +440,10 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           targetToken: 'token1',
           positionData: positionData,
           userAddress: PK,
-          tokenContracts: tokenContracts,
+          signingTokenContracts: tokenContracts,
+          signingAavePool: aaveContracts.contracts.pool,
           tradingLtv: token1TradingLTV,
-          chain: 'base',
+          chain: config.chain,
           aggregator: 'kyberswap',
           slippage: '0.5',
           approveToken: config.approveToken === true
@@ -473,9 +469,10 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           targetToken: 'token2',
           positionData: positionData,
           userAddress: PK,
-          tokenContracts: tokenContracts,
+          signingTokenContracts: tokenContracts,
+          signingAavePool: aaveContracts.contracts.pool,
           tradingLtv: token2TradingLTV,
-          chain: 'base',
+          chain: config.chain,
           aggregator: 'kyberswap',
           slippage: '0.5',
           approveToken: config.approveToken === true
@@ -501,9 +498,10 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           collateralToken: 'token1',
           positionData: positionData,
           userAddress: PK,
-          tokenContracts: tokenContracts,
+          signingTokenContracts: tokenContracts,
+          signingAavePool: aaveContracts.contracts.pool,
           tradingLtv: token1TradingLTV,
-          chain: 'base',
+          chain: config.chain,
           aggregator: 'kyberswap',
           slippage: '1.0',
           approveToken: config.approveToken === true
@@ -529,9 +527,10 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           collateralToken: 'token2',
           positionData: positionData,
           userAddress: PK,
-          tokenContracts: tokenContracts,
+          signingTokenContracts: tokenContracts,
+          signingAavePool: aaveContracts.contracts.pool,
           tradingLtv: token2TradingLTV,
-          chain: 'base',
+          chain: config.chain,
           aggregator: 'kyberswap',
           slippage: '1.0',
           approveToken: config.approveToken === true

@@ -123,7 +123,7 @@ export async function swap({ tokens, fromAmount, rawQuote, eip5792, chain }) {
 		tokenApprovalAddress: routers[chain]
 	});
 
-	const tx = await sendTx(txs);
+	const tx = await sendTx(txs, chain);
 
 	return tx;
 }

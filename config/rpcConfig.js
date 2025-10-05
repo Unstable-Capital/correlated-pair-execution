@@ -3,6 +3,7 @@ import "dotenv/config";
 export const rpcUrl = {
   base: process.env.RPC_URL_BASE,
   mainnet: process.env.RPC_URL_MAINNET,
+  arbitrum: process.env.RPC_URL_ARBITRUM,
 };
 export const lidoAddress = process.env.LIDO_ADDRESS;
 

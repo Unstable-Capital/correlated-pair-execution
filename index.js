@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { ethers } from "ethers";
 import path from "path";
 import fs from "fs";
 import os from "os";
@@ -7,7 +8,9 @@ import { fetchHistoricalLido } from "./services/fetchHistoricalLido.js";
 import { subscribeSwaps  } from "./services/subscribeSwap.js";
 import { Executor       } from "./services/executor.js";
 import { executeMeanRevertSignal } from "./services/meanRevertSignal.js";
-import { rpcUrl, erc20Abi } from "./config/rpcConfig.js";
+import { rpcUrl, erc20Abi, aavePoolProxyImplAbi } from "./config/rpcConfig.js";
+import { wsUrl } from "./config/websocketConfig.js";
+import { uniswapSubgraphUrl } from "./config/historicalConfig.js";
 import { address } from "./config/addressConfig.js";
 import { initializeAaveContracts } from "./leverage/aave.js";
 import { initializeTokenContracts } from "./config/tokenConfig.js";
@@ -37,7 +40,7 @@ function parseArgs() {
     safetyMarginPercent: 2.0,
     roundingMarginPercent: 0.1,
     // number of leverage cycles used to derive target LTV
-    targetNumTrades: 5,
+    targetNumTrades: 3,
 
     // rate limit defaults
     rollingRateLimitPeriodSec: 1,
@@ -146,13 +149,38 @@ async function main() {
 
   console.log(`[Main] Starting with configuration:`, config);
 
-  // Initialize token contracts for position checking
+  // Resolve URLs and addresses for the chosen chain
+  if (!rpcUrl[config.chain]) {
+    console.error(`[Main] Missing RPC URL for chain ${config.chain}`);
+    process.exit(1);
+  }
+  if (!wsUrl[config.chain]) {
+    console.error(`[Main] Missing WebSocket URL for chain ${config.chain}`);
+    process.exit(1);
+  }
+  if (!uniswapSubgraphUrl[config.chain]) {
+    console.error(`[Main] Missing Uniswap Subgraph URL for chain ${config.chain}`);
+    process.exit(1);
+  }
+  if (!address[config.chain]?.aave?.poolProxy) {
+    console.error(`[Main] Missing Aave pool proxy address for chain ${config.chain}`);
+    process.exit(1);
+  }
+
+  // Create provider and signer
+  const SK = process.env.TEST_USER_SK; // reuse wallet secret if available
+  if (!SK) {
+    console.error('[Main] SK not set');
+    process.exit(1);
+  } 
   const provider = new JsonRpcProvider(rpcUrl[config.chain]);
+  const signer = new Wallet(SK, provider);
 
   // Initialize token contracts using helper function
   try {
     console.log(`[Main] Initializing token contracts...`);
-    config.tokenContracts = await initializeTokenContracts(config.token1, config.token2, provider);
+    // Initialize with signing provider
+    config.tokenContracts = await initializeTokenContracts(config.token1, config.token2, signer);
     
     console.log(`[Main] Token contracts initialized successfully`);
     console.log(`[Main] - ${config.tokenContracts.token1Symbol}(${config.tokenContracts.token1Decimals} decimals): ${config.tokenContracts.addresses.token1}`);
@@ -163,70 +191,65 @@ async function main() {
   }
 
   // Initialize Aave contracts (only for supported chains)
-  if (address[config.chain]?.aave?.poolProxy) {
-    try {
-      console.log(`[Main] Initializing Aave contracts for ${config.chain}...`);
-      
-      const poolProxyAddress = address[config.chain].aave.poolProxy;
-      const aaveContracts = await initializeAaveContracts(
-        poolProxyAddress,
-        provider,
-        config.tokenContracts.addresses.token1,
-        config.tokenContracts.addresses.token2
-      );
-      
-      config.aaveContracts = aaveContracts;
-      
-      console.log(`[Main] Aave contracts initialized successfully`);
-      console.log(`[Main] - Pool: ${aaveContracts.addresses.poolProxy}`);
-      console.log(`[Main] - AddressesProvider: ${aaveContracts.addresses.addressesProvider}`);
-      console.log(`[Main] - Oracle: ${aaveContracts.addresses.oracle}`);
-      console.log(`[Main] - DataProvider: ${aaveContracts.addresses.dataProvider}`);
+  try {
+    console.log(`[Main] Initializing Aave contracts for ${config.chain}...`);
+    
+    const poolProxyAddress = address[config.chain].aave.poolProxy;
+    const aaveContracts = await initializeAaveContracts(
+      poolProxyAddress,
+      signer,
+      config.tokenContracts.addresses.token1,
+      config.tokenContracts.addresses.token2
+    );
+    
+    config.aaveContracts = aaveContracts;
+    
+    console.log(`[Main] Aave contracts initialized successfully`);
+    console.log(`[Main] - Pool: ${aaveContracts.addresses.poolProxy}`);
+    console.log(`[Main] - AddressesProvider: ${aaveContracts.addresses.addressesProvider}`);
+    console.log(`[Main] - Oracle: ${aaveContracts.addresses.oracle}`);
+    console.log(`[Main] - DataProvider: ${aaveContracts.addresses.dataProvider}`);
 
-      // Compute trading LTVs from Aave reserve configuration (basis points)
-      const safetyMarginBps = Math.max(0, Math.round((config.safetyMarginPercent ?? 2.0) * 100));
-      const roundingMarginBps = Math.max(0, Math.round((config.roundingMarginPercent ?? 0.1) * 100));
+    // Compute trading LTVs from Aave reserve configuration (basis points)
+    const safetyMarginBps = Math.max(0, Math.round((config.safetyMarginPercent ?? 2.0) * 100));
+    const roundingMarginBps = Math.max(0, Math.round((config.roundingMarginPercent ?? 0.1) * 100));
 
-      if (aaveContracts.tokenLtvs) {
-        const t1 = aaveContracts.tokenLtvs.token1;
-        const t2 = aaveContracts.tokenLtvs.token2;
+    if (aaveContracts.tokenLtvs) {
+      const t1 = aaveContracts.tokenLtvs.token1;
+      const t2 = aaveContracts.tokenLtvs.token2;
 
-        if (t1) {
-          const token1LtvBps = Number(t1.borrowLtv);
-          const token1LiqBps = Number(t1.liquidationLtv);
-          const token1TradingBps = Math.max(0, Math.min(token1LiqBps - safetyMarginBps, token1LtvBps - roundingMarginBps));
-          config.token1TradingLTV = token1TradingBps / 10000;
-          console.log(`[Main] Token1 Aave LTVs (bps): collateral=${token1LtvBps}, liquidation=${token1LiqBps}`);
-          console.log(`[Main] Token1 trading LTV computed (bps): ${token1TradingBps} -> ${(config.token1TradingLTV * 100).toFixed(2)}%`);
-        } else {
-          config.token1TradingLTV = 0.7;
-          console.warn('[Main] Token1 Aave LTVs missing; defaulting trading LTV to 0.7');
-        }
-
-        if (t2) {
-          const token2LtvBps = Number(t2.borrowLtv);
-          const token2LiqBps = Number(t2.liquidationLtv);
-          const token2TradingBps = Math.max(0, Math.min(token2LiqBps - safetyMarginBps, token2LtvBps - roundingMarginBps));
-          config.token2TradingLTV = token2TradingBps / 10000;
-          console.log(`[Main] Token2 Aave LTVs (bps): collateral=${token2LtvBps}, liquidation=${token2LiqBps}`);
-          console.log(`[Main] Token2 trading LTV computed (bps): ${token2TradingBps} -> ${(config.token2TradingLTV * 100).toFixed(2)}%`);
-        } else {
-          config.token2TradingLTV = 0.7;
-          console.warn('[Main] Token2 Aave LTVs missing; defaulting trading LTV to 0.7');
-        }
+      if (t1) {
+        const token1LtvBps = Number(t1.borrowLtv);
+        const token1LiqBps = Number(t1.liquidationLtv);
+        const token1TradingBps = Math.max(0, Math.min(token1LiqBps - safetyMarginBps, token1LtvBps - roundingMarginBps));
+        config.token1TradingLTV = token1TradingBps / 10000;
+        console.log(`[Main] Token1 Aave LTVs (bps): collateral=${token1LtvBps}, liquidation=${token1LiqBps}`);
+        console.log(`[Main] Token1 trading LTV computed (bps): ${token1TradingBps} -> ${(config.token1TradingLTV * 100).toFixed(2)}%`);
       } else {
-        // Fallback in case tokenLtvs not present
-        config.token1TradingLTV = config.token1TradingLTV ?? 0.7;
-        config.token2TradingLTV = config.token2TradingLTV ?? 0.7;
-        console.warn('[Main] Aave token LTVs not available; using default trading LTVs');
+        config.token1TradingLTV = 0.7;
+        console.warn('[Main] Token1 Aave LTVs missing; defaulting trading LTV to 0.7');
       }
-      
-    } catch (error) {
-      console.error(`[Main] Failed to initialize Aave contracts:`, error);
-      process.exit(1);
+
+      if (t2) {
+        const token2LtvBps = Number(t2.borrowLtv);
+        const token2LiqBps = Number(t2.liquidationLtv);
+        const token2TradingBps = Math.max(0, Math.min(token2LiqBps - safetyMarginBps, token2LtvBps - roundingMarginBps));
+        config.token2TradingLTV = token2TradingBps / 10000;
+        console.log(`[Main] Token2 Aave LTVs (bps): collateral=${token2LtvBps}, liquidation=${token2LiqBps}`);
+        console.log(`[Main] Token2 trading LTV computed (bps): ${token2TradingBps} -> ${(config.token2TradingLTV * 100).toFixed(2)}%`);
+      } else {
+        config.token2TradingLTV = 0.7;
+        console.warn('[Main] Token2 Aave LTVs missing; defaulting trading LTV to 0.7');
+      }
+    } else {
+      // Fallback in case tokenLtvs not present
+      config.token1TradingLTV = config.token1TradingLTV ?? 0.7;
+      config.token2TradingLTV = config.token2TradingLTV ?? 0.7;
+      console.warn('[Main] Aave token LTVs not available; using default trading LTVs');
     }
-  } else {
-    console.log(`[Main] Aave not configured for chain ${config.chain}`);
+    
+  } catch (error) {
+    console.error(`[Main] Failed to initialize Aave contracts:`, error);
     process.exit(1);
   }
 
@@ -245,54 +268,47 @@ async function main() {
   // Approve for: 1) Aave Pool Proxy (deposits/repay), 2) Aggregator router (swaps)
   if (!config.approveToken) {
     try {
-      const SK = process.env.TEST_USER_SK; // reuse wallet secret if available
-      if (!SK) {
-        console.error('[Main] SK not set');
-        process.exit(1);
-      } else {
-        const signer = new Wallet(SK, provider);
-        const token1 = new Contract(config.tokenContracts.addresses.token1, erc20Abi, signer);
-        const token2 = new Contract(config.tokenContracts.addresses.token2, erc20Abi, signer);
+      const token1 = new Contract(config.tokenContracts.addresses.token1, erc20Abi, signer);
+      const token2 = new Contract(config.tokenContracts.addresses.token2, erc20Abi, signer);
 
-        const aaveSpender = address[config.chain]?.aave?.poolProxy;
+      const aaveSpender = address[config.chain]?.aave?.poolProxy;
 
-        // Get aggregator router address via kyberswap adapter (current default)
-        // TODO: make this configurable when we support multiple aggregators
-        const aggregatorSpender = kyberApprovalAddress();
+      // Get aggregator router address via kyberswap adapter (current default)
+      // TODO: make this configurable when we support multiple aggregators
+      const aggregatorSpender = kyberApprovalAddress();
 
-        const spenders = [aaveSpender, aggregatorSpender].filter(Boolean);
+      const spenders = [aaveSpender, aggregatorSpender].filter(Boolean);
 
-        console.log(`[Main] Pre-approving unlimited allowances for spenders:`, spenders);
+      console.log(`[Main] Pre-approving unlimited allowances for spenders:`, spenders);
 
-        for (const spender of spenders) {
-          console.log(`[Main] Approving ${config.tokenContracts.token1Symbol} for ${spender}`);
-          await retry(async () => {
-            const tx = await scheduleRpc(() => token1.approve(spender, MaxUint256));
-            await scheduleRpc(() => tx.wait());
-          }, {
-            retries: 3, // Retry 3 times max or throw error
-            delayMs: 500, // First delay between retry is 500ms
-            factor: 2, // Delay after the first is 2 times the previous
-            onRetry: (err, attempt) => { // Log error after each retry failed
-              console.error(`[Main] Attempt ${attempt} failed approving ${config.tokenContracts.token1Symbol} for ${spender}:`, err);
-            }
-          });
+      for (const spender of spenders) {
+        console.log(`[Main] Approving ${config.tokenContracts.token1Symbol} for ${spender}`);
+        await retry(async () => {
+          const tx = await scheduleRpc(() => token1.approve(spender, MaxUint256));
+          await scheduleRpc(() => tx.wait());
+        }, {
+          retries: 3, // Retry 3 times max or throw error
+          delayMs: 500, // First delay between retry is 500ms
+          factor: 2, // Delay after the first is 2 times the previous
+          onRetry: (err, attempt) => { // Log error after each retry failed
+            console.error(`[Main] Attempt ${attempt} failed approving ${config.tokenContracts.token1Symbol} for ${spender}:`, err);
+          }
+        });
 
-          console.log(`[Main] Approving ${config.tokenContracts.token2Symbol} for ${spender}`);
-          await retry(async () => {
-            const tx = await scheduleRpc(() => token2.approve(spender, MaxUint256));
-            await scheduleRpc(() => tx.wait());
-          }, {
-            retries: 3,
-            delayMs: 500,
-            factor: 2,
-            onRetry: (err, attempt) => {
-              console.error(`[Main] Attempt ${attempt} failed approving ${config.tokenContracts.token2Symbol} for ${spender}:`, err);
-            }
-          });
-        }
-        console.log('[Main] Pre-approval completed');
+        console.log(`[Main] Approving ${config.tokenContracts.token2Symbol} for ${spender}`);
+        await retry(async () => {
+          const tx = await scheduleRpc(() => token2.approve(spender, MaxUint256));
+          await scheduleRpc(() => tx.wait());
+        }, {
+          retries: 3,
+          delayMs: 500,
+          factor: 2,
+          onRetry: (err, attempt) => {
+            console.error(`[Main] Attempt ${attempt} failed approving ${config.tokenContracts.token2Symbol} for ${spender}:`, err);
+          }
+        });
       }
+      console.log('[Main] Pre-approval completed');
     } catch (err) {
       // Exit if we failed retrying any of the pre-approvals 3 times.
       console.error('[Main] Pre-approval failed:', err); 
@@ -310,7 +326,12 @@ async function main() {
   // Memory: same data returned as historicalSwaps
   let historicalSwaps;
   try {
-    historicalSwaps = await fetchHistorical(config.swapFilePath, config.poolAddress, config.timeWindowDays);
+    historicalSwaps = await fetchHistorical(
+      config.swapFilePath,
+      config.poolAddress,
+      config.timeWindowDays,
+      config.chain,
+    );
     console.log(`[Main] Loaded ${historicalSwaps.length} historical swaps.`);
   } catch (err) {
     console.error('[Main] Failed to fetch historical swaps:', err);
@@ -365,7 +386,7 @@ async function main() {
 
   subscribeSwaps(async swap => {
     executor.emit("newSwap", swap);
-  }, config.poolAddress);
+  }, config.poolAddress, config.chain);
 }
 
 main().catch(console.error);

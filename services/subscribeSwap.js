@@ -7,9 +7,9 @@ import { scheduleRpc } from './rateLimiter.js';
  * Subscribes to Uniswap Swap events via WebSocket.
  * @param {Function} onSwap - callback invoked with a parsed swap object
  */
-export async function subscribeSwaps(onSwap, poolAddress) {
+export async function subscribeSwaps(onSwap, poolAddress, chain) {
   // Create a WebSocket provider
-  const provider = new WebSocketProvider(wsUrl);
+  const provider = new WebSocketProvider(wsUrl[chain]);
 
   // Contract tied to the provider
   const pool = new Contract(poolAddress, poolAbi, provider);
@@ -21,7 +21,7 @@ export async function subscribeSwaps(onSwap, poolAddress) {
     });
     provider.websocket.on("close", () => {
       console.warn("WS closed — reconnecting in 1s…");
-      setTimeout(() => subscribeSwaps(onSwap, poolAddress), 1000);
+      setTimeout(() => subscribeSwaps(onSwap, poolAddress, chain), 1000);
     });
   } else {
     console.warn(

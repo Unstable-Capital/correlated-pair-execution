@@ -103,7 +103,7 @@ export async function getQuote(
 	};
 }
 
-export async function swap({ tokens, fromAmount, rawQuote, eip5792 }) {
+export async function swap({ tokens, fromAmount, rawQuote, eip5792, chain }) {
 	const txs = getTxs({
 		fromAddress: rawQuote.from,
 		routerAddress: rawQuote.to,
@@ -115,7 +115,7 @@ export async function swap({ tokens, fromAmount, rawQuote, eip5792 }) {
 		tokenApprovalAddress: rawQuote.tokenApprovalAddress,
 	});
 
-	const tx = await sendTx(txs);
+	const tx = await sendTx(txs, chain);
 
 	return tx;
 }

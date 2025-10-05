@@ -1,5 +1,5 @@
 import fs from 'fs';
-import { subgraphUrl, fetchParams, fields } from '../config/historicalConfig.js';
+import { uniswapSubgraphUrl, fetchParams, fields } from '../config/historicalConfig.js';
 import { request, gql } from "graphql-request";
 import { retry } from './retry.js';
 
@@ -7,7 +7,7 @@ import { retry } from './retry.js';
  * Fetches a single page of swaps from The Graph,
  * filtering for swaps with timestamp >= timestampGte.
  */
-async function fetchSwaps(skip, first, timestampGte, poolAddress) {
+async function fetchSwaps(skip, first, timestampGte, poolAddress, chain) {
   try {
     const query = gql`
       query swaps(
@@ -27,8 +27,9 @@ async function fetchSwaps(skip, first, timestampGte, poolAddress) {
         }
       }
     `;
-    const vars = { first, skip, pool: poolAddress, timestampGte };
-    const { swaps } = await request(subgraphUrl, query, vars);
+    // Pool address must be lower case for subgraph to recognize
+    const vars = { first, skip, pool: poolAddress.toLowerCase(), timestampGte };
+    const { swaps } = await request(uniswapSubgraphUrl[chain], query, vars);
     return swaps;
   } catch (err) {
     console.error(`[FetchHistorical] Failed to fetch swaps (usually because we fetched all available data and should break out the loop): ${err}`);
@@ -43,7 +44,7 @@ async function fetchSwaps(skip, first, timestampGte, poolAddress) {
  *
  * @param {string} filePath Output file path (NDJSON—one JSON object per line)
  */
-export async function fetchHistorical(filePath, poolAddress, timeWindowDays) {
+export async function fetchHistorical(filePath, poolAddress, timeWindowDays, chain) {
   const { first, threads } = fetchParams;
   const now = Math.floor(Date.now() / 1000);
   const timestampGte = now - timeWindowDays * 24 * 3600;
@@ -65,7 +66,7 @@ export async function fetchHistorical(filePath, poolAddress, timeWindowDays) {
       try {
         // Retry fetch on transient/network errors. If retries exhausted, propagate by breaking out.
         const batch = await retry(
-          () => fetchSwaps(mySkip, first, timestampGte, poolAddress),
+          () => fetchSwaps(mySkip, first, timestampGte, poolAddress, chain),
           { retries: 3, delayMs: 500, factor: 2,
             onRetry: (err, attempt) => console.error(`[FetchHistorical] Worker ${workerId} retry ${attempt} at skip=${mySkip}:`, err)
           }
