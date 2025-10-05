@@ -279,34 +279,48 @@ async function main() {
 
       const spenders = [aaveSpender, aggregatorSpender].filter(Boolean);
 
-      console.log(`[Main] Pre-approving unlimited allowances for spenders:`, spenders);
+      console.log(`[Main] Pre-approving unlimited allowances for spenders if allowance is under HALF_MAX:`, spenders);
+
+      const HALF_MAX = MaxUint256 / 2n;
 
       for (const spender of spenders) {
         console.log(`[Main] Approving ${config.tokenContracts.token1Symbol} for ${spender}`);
-        await retry(async () => {
-          const tx = await scheduleRpc(() => token1.approve(spender, MaxUint256));
-          await scheduleRpc(() => tx.wait());
-        }, {
-          retries: 3, // Retry 3 times max or throw error
-          delayMs: 500, // First delay between retry is 500ms
-          factor: 2, // Delay after the first is 2 times the previous
-          onRetry: (err, attempt) => { // Log error after each retry failed
-            console.error(`[Main] Attempt ${attempt} failed approving ${config.tokenContracts.token1Symbol} for ${spender}:`, err);
-          }
-        });
+        // Check if approved amount is more than half of MAX and if yes, skip approval
+        const token1Allowance = await token1.allowance(signer.address, spender);
+        if (token1Allowance > HALF_MAX) {
+          console.log(`[Main] ${config.tokenContracts.token1Symbol} already approved for ${spender} in amount ${token1Allowance}, skipping...`);
+        } else {
+          await retry(async () => {
+            const tx = await scheduleRpc(() => token1.approve(spender, MaxUint256));
+            await scheduleRpc(() => tx.wait());
+          }, {
+            retries: 3, // Retry 3 times max or throw error
+            delayMs: 500, // First delay between retry is 500ms
+            factor: 2, // Delay after the first is 2 times the previous
+            onRetry: (err, attempt) => { // Log error after each retry failed
+              console.error(`[Main] Attempt ${attempt} failed approving ${config.tokenContracts.token1Symbol} for ${spender}:`, err);
+            }
+          });
+        }
 
         console.log(`[Main] Approving ${config.tokenContracts.token2Symbol} for ${spender}`);
-        await retry(async () => {
-          const tx = await scheduleRpc(() => token2.approve(spender, MaxUint256));
-          await scheduleRpc(() => tx.wait());
-        }, {
-          retries: 3,
-          delayMs: 500,
-          factor: 2,
-          onRetry: (err, attempt) => {
-            console.error(`[Main] Attempt ${attempt} failed approving ${config.tokenContracts.token2Symbol} for ${spender}:`, err);
-          }
-        });
+        // Check if approved amount is more than half of MAX and if yes, skip approval
+        const token2Allowance = await token2.allowance(signer.address, spender);
+        if (token2Allowance > HALF_MAX) {
+          console.log(`[Main] ${config.tokenContracts.token2Symbol} already approved for ${spender} in amount ${token2Allowance}, skipping...`);
+        } else {
+          await retry(async () => {
+            const tx = await scheduleRpc(() => token2.approve(spender, MaxUint256));
+            await scheduleRpc(() => tx.wait());
+          }, {
+            retries: 3,
+            delayMs: 500,
+            factor: 2,
+            onRetry: (err, attempt) => {
+              console.error(`[Main] Attempt ${attempt} failed approving ${config.tokenContracts.token2Symbol} for ${spender}:`, err);
+            }
+          });
+        }
       }
       console.log('[Main] Pre-approval completed');
     } catch (err) {
