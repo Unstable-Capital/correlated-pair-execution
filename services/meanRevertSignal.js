@@ -3,6 +3,7 @@ import { ethers } from 'ethers';
 import fs from 'fs';
 import { PK } from '../config/walletConfig.js';
 import { leverage, deleverage } from '../leverage/aave.js';
+import { WalletBalanceError, AaveQueryError } from '../errors.js';
 
 // Enums for type safety and consistency
 export const Position = {
@@ -30,24 +31,6 @@ export const Action = {
 
 let position = null;   // Position enum value or null
 let entryRatio = null; // ratio at entry (for Lido mode) or price at entry (for non-Lido mode)
-
-export class WalletBalanceError extends Error {
-  constructor(message, { cause, details } = {}) {
-    super(message, { cause });
-    this.name = 'WalletBalanceError';
-    this.code = 'WalletBalanceError';
-    this.details = details;
-  }
-}
-
-export class AaveQueryError extends Error {
-  constructor(message, { cause, details } = {}) {
-    super(message, { cause });
-    this.name = 'AaveQueryError';
-    this.code = 'AaveQueryError';
-    this.details = details;
-  }
-}
 
 /**
  * Determine position based on net token balances (wallet + aToken - debt) in USD value
