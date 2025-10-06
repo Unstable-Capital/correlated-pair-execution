@@ -1,6 +1,6 @@
 import { leverage, deleverage, initializeAaveContracts } from '../../aave.js';
 import { initializeTokenContracts } from '../../../config/tokenConfig.js';
-import { checkPosition } from '../../../services/meanRevertSignal.js';
+import { checkPosition } from '../../../services/utils.js';
 import { address } from '../../../config/addressConfig.js';
 import { PK, RPC } from '../../../config/walletConfig.js';
 import { chainId } from '../../../config/chainIdConfig.js';

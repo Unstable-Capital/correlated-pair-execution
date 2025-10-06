@@ -3,7 +3,7 @@ import { ethers } from 'ethers';
 import fs from 'fs';
 import { PK } from '../config/walletConfig.js';
 import { leverage, deleverage } from '../leverage/aave.js';
-import { WalletBalanceError, AaveQueryError } from '../errors.js';
+import { checkPosition } from './utils.js';
 
 // Enums for type safety and consistency
 export const Position = {
@@ -248,95 +248,6 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
   return { mu, thresholdHigh, thresholdLow, ratios: values };
 }
 
-/**
- * Check current position by querying token balances including Aave positions and oracle prices
- * @param {Object} tokenContracts - Object containing token contracts and metadata
- * @param {string} userAddress - User address to check
- * @param {Object} aaveContracts - Pre-initialized Aave contracts (optional)
- * @returns {Object} Position data with balances, Aave data, and oracle prices
- */
-export async function checkPosition(tokenContracts, userAddress, aaveContracts = null) {
-  try {
-    // Initialize result object upfront to allow incremental population
-    const result = {
-      // Basic token info (from cached metadata)
-      token1Symbol: tokenContracts.token1Symbol,
-      token2Symbol: tokenContracts.token2Symbol,
-      token1Decimals: Number(tokenContracts.token1Decimals),
-      token2Decimals: Number(tokenContracts.token2Decimals),
-
-      // Wallet balances (human-readable strings)
-      token1Balance: '0',
-      token2Balance: '0',
-
-      // Aave positions (defaults)
-      token1ATokenBalance: '0',
-      token2ATokenBalance: '0',
-      token1VariableDebt: '0',
-      token2VariableDebt: '0',
-
-      // Oracle prices (USD, as strings)
-      token1UsdPrice: '0',
-      token2UsdPrice: '0',
-
-      // Contract addresses for reference
-      token1Address: tokenContracts.token1.target,
-      token2Address: tokenContracts.token2.target
-    };
-
-    // 1) Wallet balances
-    try {
-      const [balance1, balance2] = await Promise.all([
-        tokenContracts.token1.balanceOf(userAddress),
-        tokenContracts.token2.balanceOf(userAddress)
-      ]);
-      result.token1Balance = ethers.formatUnits(balance1, result.token1Decimals);
-      result.token2Balance = ethers.formatUnits(balance2, result.token2Decimals);
-    } catch (err) {
-      throw new WalletBalanceError('[Position Check] Failed to fetch wallet balances', {
-        cause: err,
-        details: { userAddress, token1Address: result.token1Address, token2Address: result.token2Address }
-      });
-    }
-
-    // 2) Aave data (if provided)
-    if (aaveContracts) {
-      try {
-        const [token1ReserveData, token2ReserveData, token1Price, token2Price] = await Promise.all([
-          aaveContracts.contracts.dataProvider.getUserReserveData(result.token1Address, userAddress),
-          aaveContracts.contracts.dataProvider.getUserReserveData(result.token2Address, userAddress),
-          aaveContracts.contracts.oracle.getAssetPrice(result.token1Address),
-          aaveContracts.contracts.oracle.getAssetPrice(result.token2Address)
-        ]);
-
-        result.token1ATokenBalance = ethers.formatUnits(token1ReserveData.currentATokenBalance, result.token1Decimals);
-        result.token2ATokenBalance = ethers.formatUnits(token2ReserveData.currentATokenBalance, result.token2Decimals);
-        result.token1VariableDebt = ethers.formatUnits(token1ReserveData.currentVariableDebt, result.token1Decimals);
-        result.token2VariableDebt = ethers.formatUnits(token2ReserveData.currentVariableDebt, result.token2Decimals);
-        result.token1UsdPrice = ethers.formatUnits(token1Price, 8);
-        result.token2UsdPrice = ethers.formatUnits(token2Price, 8);
-
-        console.log(`[Position Check] ${result.token1Symbol} wallet: ${result.token1Balance}, aToken: ${result.token1ATokenBalance}, debt: ${result.token1VariableDebt}, price: $${result.token1UsdPrice}`);
-        console.log(`[Position Check] ${result.token2Symbol} wallet: ${result.token2Balance}, aToken: ${result.token2ATokenBalance}, debt: ${result.token2VariableDebt}, price: $${result.token2UsdPrice}`);
-      } catch (err) {
-        throw new AaveQueryError('[Position Check] Failed to fetch Aave data', {
-          cause: err,
-          details: { userAddress, token1Address: result.token1Address, token2Address: result.token2Address }
-        });
-      }
-    } else {
-      // Panic here because Aave contracts should have been set up at initialization
-      console.log('[Position Check] No Aave contracts provided');
-      process.exit(1);
-    }
-
-    return result;
-  } catch (error) {
-    console.error('[Position Check] Error checking position:', error);
-    throw error;
-  }
-}
-
 // determine position (assume we only have one pair of collateral / debt):
 // 1. token balance = (balance of token in wallet + getUserReserveData(user, token).currentAtokenBalance - getUserReserveData(user, token).currentVariableDebt) * token oracle USD price
 // 2. position = token 1 if balance of token 1 is positive and balance of token 2 is negative, vice versa for token 2; if neither (both positive or both negative), then position is null
@@ -400,17 +311,18 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
   const { tokenContracts, aaveContracts, token1TargetLTV, token2TargetLTV, token1TradingLTV, token2TradingLTV } = config;
   
   try {
-    // Get current position and signal
-    const positionData = await checkPosition(tokenContracts, PK, aaveContracts);
-    const newPosition = determinePosition(positionData, token1TargetLTV, token2TargetLTV);
-    const newSignal = determineSignal(thresholdHigh, thresholdLow, mu, currentValue);
-    const action = determineAction(newPosition, newSignal);
+    // If `config.positionData` is not cached (usually because prior actions threw errors and explicitly set `config.positionData = null`)
+    // we check and cache position data again
+    // If prior actions are successful, `config.positionData` is cached and this is skipped
+    if (!config.positionData) {
+      config.positionData = await checkPosition(tokenContracts, PK, aaveContracts);
+    }
+    position = determinePosition(config.positionData, token1TargetLTV, token2TargetLTV);
+    const signal = determineSignal(thresholdHigh, thresholdLow, mu, currentValue);
+    const action = determineAction(position, signal);
     
-    // Update global position
-    position = newPosition;
-    
-    console.log(`[Signal] position=${position} (${positionData.token1Symbol}: ${positionData.token1Balance}, ${positionData.token2Symbol}: ${positionData.token2Balance})`);
-    console.log(`[Signal] signal=${newSignal}, action=${action}`);
+    console.log(`[Signal] position=${position} (${config.positionData.token1Symbol}: ${config.positionData.token1Balance}, ${config.positionData.token2Symbol}: ${config.positionData.token2Balance})`);
+    console.log(`[Signal] signal=${signal}, action=${action}`);
 
     // Execute the determined action
     if (action === Action.TOKEN1_LEVERAGE) {
@@ -421,7 +333,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         // Use Aave leverage function
         await leverage({
           targetToken: 'token1',
-          positionData: positionData,
+          positionData: config.positionData,
           userAddress: PK,
           signingTokenContracts: tokenContracts,
           signingAavePool: aaveContracts.contracts.pool,
@@ -432,10 +344,9 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           approveToken: config.approveToken === true
         });
         
-        // Check position again after leverage
-        const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
-        const updatedPosition = determinePosition(updatedPositionData, token1TargetLTV, token2TargetLTV);
-        position = updatedPosition;
+        // Check and cache updated position if leverage successful
+        config.positionData = await checkPosition(tokenContracts, PK, aaveContracts);
+        position = determinePosition(config.positionData, token1TargetLTV, token2TargetLTV);
         
         console.log(`[Signal] Position after token1 leverage: ${position}`);
       } catch (error) {
@@ -450,7 +361,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         // Use Aave leverage function
         await leverage({
           targetToken: 'token2',
-          positionData: positionData,
+          positionData: config.positionData,
           userAddress: PK,
           signingTokenContracts: tokenContracts,
           signingAavePool: aaveContracts.contracts.pool,
@@ -461,10 +372,9 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           approveToken: config.approveToken === true
         });
         
-        // Check position again after leverage
-        const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
-        const updatedPosition = determinePosition(updatedPositionData, token1TargetLTV, token2TargetLTV);
-        position = updatedPosition;
+        // Check and cache updated position if leverage successful
+        config.positionData = await checkPosition(tokenContracts, PK, aaveContracts);
+        position = determinePosition(config.positionData, token1TargetLTV, token2TargetLTV);
         
         console.log(`[Signal] Position after token2 leverage: ${position}`);
       } catch (error) {
@@ -479,7 +389,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         // Use Aave deleverage function
         await deleverage({
           collateralToken: 'token1',
-          positionData: positionData,
+          positionData: config.positionData,
           userAddress: PK,
           signingTokenContracts: tokenContracts,
           signingAavePool: aaveContracts.contracts.pool,
@@ -490,10 +400,9 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           approveToken: config.approveToken === true
         });
         
-        // Check position again after deleverage
-        const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
-        const updatedPosition = determinePosition(updatedPositionData, token1TargetLTV, token2TargetLTV);
-        position = updatedPosition;
+        // Check and cache updated position if deleverage successful
+        config.positionData = await checkPosition(tokenContracts, PK, aaveContracts);
+        position = determinePosition(config.positionData, token1TargetLTV, token2TargetLTV);
         
         console.log(`[Signal] Position after token1 deleverage: ${position}`);
       } catch (error) {
@@ -508,7 +417,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         // Use Aave deleverage function
         await deleverage({
           collateralToken: 'token2',
-          positionData: positionData,
+          positionData: config.positionData,
           userAddress: PK,
           signingTokenContracts: tokenContracts,
           signingAavePool: aaveContracts.contracts.pool,
@@ -519,10 +428,9 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           approveToken: config.approveToken === true
         });
         
-        // Check position again after deleverage
-        const updatedPositionData = await checkPosition(tokenContracts, PK, aaveContracts);
-        const updatedPosition = determinePosition(updatedPositionData, token1TargetLTV, token2TargetLTV);
-        position = updatedPosition;
+        // Check and cache updated position if deleverage successful
+        config.positionData = await checkPosition(tokenContracts, PK, aaveContracts);
+        position = determinePosition(config.positionData, token1TargetLTV, token2TargetLTV);
         
         console.log(`[Signal] Position after token2 deleverage: ${position}`);
       } catch (error) {
@@ -533,6 +441,8 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
       console.log('⏸️ No action required based on current signal and position');
     }
   } catch (error) {
+    // If any action errors out, reset `config.positionData` so that next `executeMeanRevertSignal` call updates it
+    config.positionData = null;
     // Just log error here because `executeMeanRevertSignal` is called in a loop
     console.error('[Signal] Error in signal execution:', error);
     return;

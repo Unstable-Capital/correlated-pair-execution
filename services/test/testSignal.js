@@ -1,4 +1,4 @@
-import { checkPosition } from '../meanRevertSignal.js';
+import { checkPosition } from '../utils.js';
 import { PK, RPC } from '../../config/walletConfig.js';
 import { chainId } from '../../config/chainIdConfig.js';
 import { ethers } from 'ethers';

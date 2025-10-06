@@ -19,6 +19,7 @@ import { calculateTargetLtv } from "./leverage/utils.js";
 import { JsonRpcProvider, Wallet, Contract, MaxUint256 } from 'ethers';
 import { retry } from './services/retry.js';
 import { initRateLimiter, scheduleRpc } from './services/rateLimiter.js';
+import { checkPosition } from "./services/utils.js";
 
 // where we persist our history
 const LIDO_FILE = process.env.LIDO_FILE || path.join(__dirname, "lidoHistory.ndjson");
@@ -250,6 +251,14 @@ async function main() {
     
   } catch (error) {
     console.error(`[Main] Failed to initialize Aave contracts:`, error);
+    process.exit(1);
+  }
+
+  // Check and cache account position data (token balances and Aave balances)
+  try {
+    config.positionData = await checkPosition(config.tokenContracts, signer.address, config.aaveContracts);
+  } catch (error) {
+    console.error(`[Main] Failed to check and cache initial position data:`, error);
     process.exit(1);
   }
 
