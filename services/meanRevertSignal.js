@@ -55,8 +55,8 @@ function determinePosition(positionData, token1TargetLTV = 0.5, token2TargetLTV 
     const token1UsdValue = token1NetBalance * parseFloat(positionData.token1UsdPrice);
     const token2UsdValue = token2NetBalance * parseFloat(positionData.token2UsdPrice);
     
-    console.log(`[Position Check] ${positionData.token1Symbol} net balance: ${token1NetBalance.toFixed(6)} (~$${token1UsdValue.toFixed(2)})`);
-    console.log(`[Position Check] ${positionData.token2Symbol} net balance: ${token2NetBalance.toFixed(6)} (~$${token2UsdValue.toFixed(2)})`);
+    console.log(`[Position Determined] ${positionData.token1Symbol} net balance: ${token1NetBalance.toFixed(6)} (~$${token1UsdValue.toFixed(2)})`);
+    console.log(`[Position Determined] ${positionData.token2Symbol} net balance: ${token2NetBalance.toFixed(6)} (~$${token2UsdValue.toFixed(2)})`);
     
     // Determine position based on which token has positive balance and the other negative
     // token1 position: token1 balance is positive and token2 balance is negative
@@ -64,10 +64,10 @@ function determinePosition(positionData, token1TargetLTV = 0.5, token2TargetLTV 
       // Check if position is fully leveraged
       const leverageRatio = Math.abs(token1UsdValue) * token1TargetLTV;
       if (leverageRatio <= Math.abs(token2UsdValue)) {
-        console.log(`[Position Check] ${positionData.token1Symbol} Fully Leveraged (leverage ratio: ${leverageRatio.toFixed(2)} <= debt: ${Math.abs(token2UsdValue).toFixed(2)})`);
+        console.log(`[Position Determined] ${positionData.token1Symbol} Fully Leveraged (leverage ratio: ${leverageRatio.toFixed(2)} <= debt: ${Math.abs(token2UsdValue).toFixed(2)})`);
         return Position.TOKEN1_FULLY_LEVERAGED;
       } else {
-        console.log(`[Position Check] ${positionData.token1Symbol} (can leverage more: ${leverageRatio.toFixed(2)} > debt: ${Math.abs(token2UsdValue).toFixed(2)})`);
+        console.log(`[Position Determined] ${positionData.token1Symbol} (can leverage more: ${leverageRatio.toFixed(2)} > debt: ${Math.abs(token2UsdValue).toFixed(2)})`);
         return Position.TOKEN1;
       }
     }
@@ -77,21 +77,21 @@ function determinePosition(positionData, token1TargetLTV = 0.5, token2TargetLTV 
       // Check if position is fully leveraged
       const leverageRatio = Math.abs(token2UsdValue) * token2TargetLTV;
       if (leverageRatio <= Math.abs(token1UsdValue)) {
-        console.log(`[Position Check] ${positionData.token2Symbol} Fully Leveraged (leverage ratio: ${leverageRatio.toFixed(2)} <= debt: ${Math.abs(token1UsdValue).toFixed(2)})`);
+        console.log(`[Position Determined] ${positionData.token2Symbol} Fully Leveraged (leverage ratio: ${leverageRatio.toFixed(2)} <= debt: ${Math.abs(token1UsdValue).toFixed(2)})`);
         return Position.TOKEN2_FULLY_LEVERAGED;
       } else {
-        console.log(`[Position Check] ${positionData.token2Symbol} (can leverage more: ${leverageRatio.toFixed(2)} > debt: ${Math.abs(token1UsdValue).toFixed(2)})`);
+        console.log(`[Position Determined] ${positionData.token2Symbol} (can leverage more: ${leverageRatio.toFixed(2)} > debt: ${Math.abs(token1UsdValue).toFixed(2)})`);
         return Position.TOKEN2;
       }
     }
     
     // Otherwise, position is neutral
-    console.log('[Position Check] Neutral');
+    console.log('[Position Determined] Neutral');
     return Position.NEUTRAL;
     
   } catch (error) {
     const errorMsg = `Error determining position: ${error.message}`;
-    console.error(`[Position Check] ${errorMsg}`);
+    console.error(`[Position Determined] ${errorMsg}`);
     throw new Error(errorMsg);
   }
 }
