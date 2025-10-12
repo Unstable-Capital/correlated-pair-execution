@@ -237,10 +237,10 @@ export class Executor extends EventEmitter {
     // on-disk: append only
     fs.appendFileSync(this.config.cleanFilePath, JSON.stringify(rec) + os.EOL, 'utf8');
 
-    console.log(
-      '[Executor] After updateCleanForSwap, cleanData length =',
-      this.cleanData.length
-    );
+    // console.log(
+    //   '[Executor] After updateCleanForSwap, cleanData length =',
+    //   this.cleanData.length
+    // );
   }
 
   removeOlderThanCutoff(data) {

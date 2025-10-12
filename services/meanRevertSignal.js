@@ -35,12 +35,12 @@ let entryRatio = null; // ratio at entry (for Lido mode) or price at entry (for 
 /**
  * Determine position based on net token balances (wallet + aToken - debt) in USD value
  * @param {Object} positionData - Object containing token balances, Aave data, and oracle prices
- * @param {number} token1TargetLTV - Target LTV for token1 position (default: 0.5)
- * @param {number} token2TargetLTV - Target LTV for token2 position (default: 0.5)
+ * @param {number} token1TargetLTV - Target LTV for token1 position
+ * @param {number} token2TargetLTV - Target LTV for token2 position
  * @returns {string} - Position enum value
  * @throws {Error} - If unable to determine position due to invalid data
  */
-function determinePosition(positionData, token1TargetLTV = 0.5, token2TargetLTV = 0.5) {
+function determinePosition(positionData, token1TargetLTV, token2TargetLTV) {
   try {
     // Calculate net balances: wallet + aToken - debt
     const token1NetBalance = parseFloat(positionData.token1Balance) + 
@@ -55,19 +55,19 @@ function determinePosition(positionData, token1TargetLTV = 0.5, token2TargetLTV 
     const token1UsdValue = token1NetBalance * parseFloat(positionData.token1UsdPrice);
     const token2UsdValue = token2NetBalance * parseFloat(positionData.token2UsdPrice);
     
-    console.log(`[Position Determined] ${positionData.token1Symbol} net balance: ${token1NetBalance.toFixed(6)} (~$${token1UsdValue.toFixed(2)})`);
-    console.log(`[Position Determined] ${positionData.token2Symbol} net balance: ${token2NetBalance.toFixed(6)} (~$${token2UsdValue.toFixed(2)})`);
+    const baseMsg = `${positionData.token1Symbol} net: ${token1NetBalance.toFixed(6)} (~$${token1UsdValue.toFixed(2)}), ${positionData.token2Symbol} net: ${token2NetBalance.toFixed(6)} (~$${token2UsdValue.toFixed(2)})`;
     
     // Determine position based on which token has positive balance and the other negative
     // token1 position: token1 balance is positive and token2 balance is negative
     if (token1UsdValue > 0 && token2UsdValue < 0) {
       // Check if position is fully leveraged
-      const leverageRatio = Math.abs(token1UsdValue) * token1TargetLTV;
-      if (leverageRatio <= Math.abs(token2UsdValue)) {
-        console.log(`[Position Determined] ${positionData.token1Symbol} Fully Leveraged (leverage ratio: ${leverageRatio.toFixed(2)} <= debt: ${Math.abs(token2UsdValue).toFixed(2)})`);
+      const targetLeverage = 1 / (1 - token1TargetLTV); // TODO: this can be cached in config
+      const currLeverage = Math.abs(token1UsdValue) / (Math.abs(token1UsdValue) - Math.abs(token2UsdValue)); // leverage = asset / (asset - debt)
+      if (targetLeverage <= currLeverage) {
+        console.log(`[Position] TOKEN1_FULLY_LEVERAGED (target: ${targetLeverage.toFixed(2)}x <= current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
         return Position.TOKEN1_FULLY_LEVERAGED;
       } else {
-        console.log(`[Position Determined] ${positionData.token1Symbol} (can leverage more: ${leverageRatio.toFixed(2)} > debt: ${Math.abs(token2UsdValue).toFixed(2)})`);
+        console.log(`[Position] TOKEN1 (can leverage more: ${targetLeverage.toFixed(2)}x > current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
         return Position.TOKEN1;
       }
     }
@@ -75,23 +75,24 @@ function determinePosition(positionData, token1TargetLTV = 0.5, token2TargetLTV 
     // token2 position: token2 balance is positive and token1 balance is negative  
     if (token2UsdValue > 0 && token1UsdValue < 0) {
       // Check if position is fully leveraged
-      const leverageRatio = Math.abs(token2UsdValue) * token2TargetLTV;
-      if (leverageRatio <= Math.abs(token1UsdValue)) {
-        console.log(`[Position Determined] ${positionData.token2Symbol} Fully Leveraged (leverage ratio: ${leverageRatio.toFixed(2)} <= debt: ${Math.abs(token1UsdValue).toFixed(2)})`);
+      const targetLeverage = 1 / (1 - token2TargetLTV); // TODO: this can be cached in config
+      const currLeverage = Math.abs(token2UsdValue) / (Math.abs(token2UsdValue) - Math.abs(token1UsdValue)); // leverage = asset / (asset - debt)
+      if (targetLeverage <= currLeverage) {
+        console.log(`[Position] TOKEN2_FULLY_LEVERAGED (target: ${targetLeverage.toFixed(2)}x <= current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
         return Position.TOKEN2_FULLY_LEVERAGED;
       } else {
-        console.log(`[Position Determined] ${positionData.token2Symbol} (can leverage more: ${leverageRatio.toFixed(2)} > debt: ${Math.abs(token1UsdValue).toFixed(2)})`);
+        console.log(`[Position] TOKEN2 (can leverage more: ${targetLeverage.toFixed(2)}x > current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
         return Position.TOKEN2;
       }
     }
     
     // Otherwise, position is neutral
-    console.log('[Position Determined] Neutral');
+    console.log(`[Position] NEUTRAL, ${baseMsg}`);
     return Position.NEUTRAL;
     
   } catch (error) {
     const errorMsg = `Error determining position: ${error.message}`;
-    console.error(`[Position Determined] ${errorMsg}`);
+    console.error(`[Position] ${errorMsg}`);
     throw new Error(errorMsg);
   }
 }
@@ -123,21 +124,21 @@ function determineSignal(thresholdHigh, thresholdLow, mu, currentValue) {
     
     // Determine signal based on current value
     if (currentValue >= thresholdHigh) {
-      console.log(`[Signal] token1BuySignal: currentValue (${currentValue.toFixed(10)}) >= thresholdHigh (${thresholdHigh.toFixed(10)})`);
+      console.log(`[Signal] TOKEN1_BUY: price (${currentValue.toFixed(10)}) >= thresholdHigh (${thresholdHigh.toFixed(10)})`);
       return Signal.TOKEN1_BUY;
     } else if (currentValue >= mu && currentValue < thresholdHigh) {
-      console.log(`[Signal] token2MeanRevertSignal: thresholdHigh (${thresholdHigh.toFixed(10)}) > currentValue (${currentValue.toFixed(10)}) >= mu (${mu.toFixed(10)})`);
+      console.log(`[Signal] TOKEN2_MEAN_REVERT: thresholdHigh (${thresholdHigh.toFixed(10)}) > price (${currentValue.toFixed(10)}) >= mu (${mu.toFixed(10)})`);
       return Signal.TOKEN2_MEAN_REVERT;
     } else if (currentValue > thresholdLow && currentValue < mu) {
-      console.log(`[Signal] token1MeanRevertSignal: mu (${mu.toFixed(10)}) > currentValue (${currentValue.toFixed(10)}) > thresholdLow (${thresholdLow.toFixed(10)})`);
+      console.log(`[Signal] TOKEN1_MEAN_REVERT: mu (${mu.toFixed(10)}) > price (${currentValue.toFixed(10)}) > thresholdLow (${thresholdLow.toFixed(10)})`);
       return Signal.TOKEN1_MEAN_REVERT;
     } else if (currentValue <= thresholdLow) {
-      console.log(`[Signal] token2BuySignal: currentValue (${currentValue.toFixed(10)}) <= thresholdLow (${thresholdLow.toFixed(10)})`);
+      console.log(`[Signal] TOKEN2_BUY: price (${currentValue.toFixed(10)}) <= thresholdLow (${thresholdLow.toFixed(10)})`);
       return Signal.TOKEN2_BUY;
     }
     
     // This should never be reached given the logic above, but adding for safety
-    throw new Error(`Unable to categorize currentValue (${currentValue}) with thresholds`);
+    throw new Error(`Unable to categorize price (${currentValue}) with thresholds`);
     
   } catch (error) {
     const errorMsg = `Error determining signal: ${error.message}`;
@@ -153,15 +154,13 @@ function determineSignal(thresholdHigh, thresholdLow, mu, currentValue) {
  * @returns {string} - Action enum value
  */
 function determineAction(newPosition, newSignal) {
-  console.log(`[Action] Evaluating signal=${newSignal}, position=${newPosition}`);
-  
   // token1BuySignal actions
   if (newSignal === Signal.TOKEN1_BUY) {
     if (newPosition === Position.TOKEN1 || newPosition === Position.NEUTRAL) {
-      console.log('[Action] token1Leverage: signal=token1BuySignal, position=token1 OR neutral');
+      console.log('[Action] TOKEN1_LEVERAGE: signal=${newSignal}, position=${newPosition}');
       return Action.TOKEN1_LEVERAGE;
     } else if (newPosition === Position.TOKEN2 || newPosition === Position.TOKEN2_FULLY_LEVERAGED) {
-      console.log('[Action] token2Deleverage: signal=token1BuySignal, position=token2 OR token2FullyLeveraged');
+      console.log('[Action] TOKEN2_DELEVERAGE: signal=${newSignal}, position=${newPosition}');
       return Action.TOKEN2_DELEVERAGE;
     }
   }
@@ -169,7 +168,7 @@ function determineAction(newPosition, newSignal) {
   // token1MeanRevertSignal actions
   else if (newSignal === Signal.TOKEN1_MEAN_REVERT) {
     if (newPosition === Position.TOKEN1_FULLY_LEVERAGED || newPosition === Position.TOKEN1) {
-      console.log('[Action] token1Deleverage: signal=token1MeanRevertSignal, position=token1FullyLeveraged OR token1');
+      console.log('[Action] TOKEN1_DELEVERAGE: signal=${newSignal}, position=${newPosition}');
       return Action.TOKEN1_DELEVERAGE;
     }
   }
@@ -177,10 +176,10 @@ function determineAction(newPosition, newSignal) {
   // token2BuySignal actions
   else if (newSignal === Signal.TOKEN2_BUY) {
     if (newPosition === Position.TOKEN2 || newPosition === Position.NEUTRAL) {
-      console.log('[Action] token2Leverage: signal=token2BuySignal, position=token2 OR neutral');
+      console.log('[Action] TOKEN2_LEVERAGE: signal=${newSignal}, position=${newPosition}');
       return Action.TOKEN2_LEVERAGE;
     } else if (newPosition === Position.TOKEN1 || newPosition === Position.TOKEN1_FULLY_LEVERAGED) {
-      console.log('[Action] token1Deleverage: signal=token2BuySignal, position=token1 OR token1FullyLeveraged');
+      console.log('[Action] TOKEN1_DELEVERAGE: signal=${newSignal}, position=${newPosition}');
       return Action.TOKEN1_DELEVERAGE;
     }
   }
@@ -188,13 +187,13 @@ function determineAction(newPosition, newSignal) {
   // token2MeanRevertSignal actions
   else if (newSignal === Signal.TOKEN2_MEAN_REVERT) {
     if (newPosition === Position.TOKEN2_FULLY_LEVERAGED || newPosition === Position.TOKEN2) {
-      console.log('[Action] token2Deleverage: signal=token2MeanRevertSignal, position=token2FullyLeveraged OR token2');
+      console.log('[Action] TOKEN2_DELEVERAGE: signal=${newSignal}, position=${newPosition}');
       return Action.TOKEN2_DELEVERAGE;
     }
   }
   
   // All other combinations result in no action
-  console.log(`[Action] noAction: signal=${newSignal}, position=${newPosition} combination requires no action`);
+  console.log(`[Action] NO_ACTION`);
   return Action.NO_ACTION;
 }
 
@@ -225,7 +224,7 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
   }
 
   if (values.length < 2) {
-    console.log(`[Signal] Insufficient history for threshold window. Found ${values.length} valid records.`);
+    console.log(`[Threshold] Insufficient history for threshold window. Found ${values.length} valid records.`);
     return { mu: null, thresholdHigh: null, thresholdLow: null, ratios: null };
   }
 
@@ -233,48 +232,17 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
   const sortedValues = values.slice().sort((a, b) => a - b);
   const stream = fs.createWriteStream(ratioFilePath, { flags: 'w', encoding: 'utf8' });
   sortedValues.forEach(value => stream.write(value.toFixed(10) + '\n'));
-  console.log(`[Signal] Sorted ${requireLido ? 'ratios' : 'prices'} written to ${ratioFilePath}`);
 
   const mu = jStat.mean(values);
   const sigma = jStat.stdev(values, true);
   const thresholdHigh = jStat.normal.inv(highPct / 100, mu, sigma);
   const thresholdLow  = jStat.normal.inv(lowPct  / 100, mu, sigma);
 
-  const dataType = requireLido ? 'ratios' : 'prices';
   console.log(
-    `[Signal] ${values.length} ${dataType} in signal window of ${windowDays} days, µ=${mu.toFixed(10)}, ` +
-    `low(${lowPct}%)=${thresholdLow.toFixed(10)}, high(${highPct}%)=${thresholdHigh.toFixed(10)}`
+    `[Threshold] µ=${mu.toFixed(6)}, low(${lowPct}%)=${thresholdLow.toFixed(6)}, high(${highPct}%)=${thresholdHigh.toFixed(6)}, n=${values.length}`
   );
   return { mu, thresholdHigh, thresholdLow, ratios: values };
 }
-
-// determine position (assume we only have one pair of collateral / debt):
-// 1. token balance = (balance of token in wallet + getUserReserveData(user, token).currentAtokenBalance - getUserReserveData(user, token).currentVariableDebt) * token oracle USD price
-// 2. position = token 1 if balance of token 1 is positive and balance of token 2 is negative, vice versa for token 2; if neither (both positive or both negative), then position is null
-// 3. borrow ratio = liquidationThreshold - a margin (note that the result must be lowerthan ltv)
-// 4. if in position token 1, token 1 is the collateral, and we reach fully leveraged position if abs(balance of token2) / balance of token 1 > borrow ratio; vice versa for token 2
-
-// buy/sell signals
-// 1. there are 5 signals: 
-// token 1 is cheap (buy token 1 sell token 2 if not leveraged enough), token 2 is cheap (buy token 2 sell token 1 if not leveraged enough), 
-// token 1 mean revert (if we in token 1 position, we can undo it up till null position), token 2 mean revert (if we in token 2 position, we can undo it up till null position),
-// none of the above (do nothing)
-
-// place trades
-// 1. if signal shows that token 1 is cheap and we haven't reached fully leveraged position on token 1, then buy token 1 and sell token 2; vice versa for token 2
-// 2. signal = token 2 is cheap; position = token 2 but not fully leveraged OR null -> LEVERAGE MORE
-// a. if token 2 collateral is positive, borrow token 1 up to ltv (TODO: default for now but might need a lower one). sell all token 1 in wallet for token 2. place all token 2 in wallet as collateral
-// b. (left over check) check if we have token 1 in wallet. if yes, sell all token 1 for token 2 and place all token 2 in wallet as collateral
-// c. (left over check) check if we have token 2 in wallet (might be from failed collateral placement in prior trade). if yes, place all token 2 in wallet as collateral
-// 3. signal = token 2 is cheap; position = token 1 (regardless of leverage) -> DELEVERAGE
-// a. if token 1 collateral is positive, withdraw token 1 collateral up till we reach ltv. sell all token 1 for token 2. use all token 2 in wallet to repay or repay max
-// b. (left over check) check if we have token 1 in wallet. if yes, sell all token 1 for token 2 and use all token 2 in wallet to repay or repay max
-// c. (left over check) check if we have token 2 in wallet (might be from failed debt repay in prior trade). use all token 2 in wallet to repay or repay max
-// 4. signal = token 2 is cheap; position = token 2 but fully leveraged -> DO NOTHING
-// 5. #2 #3 #4 are vice versa for when signal = token 1 is cheap
-// 6. signal = token 1 mean revert; position = token 1 (regardless of leverage) -> DELEVERAGE (action similar to #3)
-// 7. signal = token 2 mean revert; position = token 2 (regardless of leverage) -> DELEVERAGE (action similar to #3)
-
 
 /**
  * Main signal: calculates thresholds and evaluates trade entry/exit.
@@ -285,8 +253,7 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
  * @param {Boolean} requireLido - whether to use Lido ratio or just mid price
  * @param {Object} config     - configuration object with token contracts
  */
-export async function executeMeanRevertSignal(cleanData, requireLido = false, config = null) {
-
+export async function executeMeanRevertSignal(cleanData, requireLido = false, config) {
   // derive thresholds + mean
   const { mu, thresholdHigh, thresholdLow, ratios } = computeThresholds(
     cleanData, config.timeWindowDays, config.highPercentile, config.lowPercentile, requireLido, config.ratioFilePath
@@ -299,11 +266,11 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
   const pct = (rank / ratios.length) * 100;
   
   const dataType = requireLido ? 'price ratio' : 'mid price';
-  console.log(`[Signal] current ${dataType}=${currentValue.toFixed(10)}, percentile=${pct.toFixed(2)}%`);
+  console.log(`[Mean Revert] current ${dataType}=${currentValue.toFixed(6)}, pct=${pct.toFixed(2)}%`);
 
   // Check position using token contracts from config
   if (!config || !config.tokenContracts) {
-    console.error('[Signal] No token contracts provided in config');
+    console.error('[Mean Revert] No token contracts provided in config');
     return;
   }
 
@@ -320,9 +287,6 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
     position = determinePosition(config.positionData, token1TargetLTV, token2TargetLTV);
     const signal = determineSignal(thresholdHigh, thresholdLow, mu, currentValue);
     const action = determineAction(position, signal);
-    
-    console.log(`[Signal] position=${position} (${config.positionData.token1Symbol}: ${config.positionData.token1Balance}, ${config.positionData.token2Symbol}: ${config.positionData.token2Balance})`);
-    console.log(`[Signal] signal=${signal}, action=${action}`);
 
     // Execute the determined action
     if (action === Action.TOKEN1_LEVERAGE) {
@@ -348,9 +312,9 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         config.positionData = await checkPosition(tokenContracts, PK, aaveContracts);
         position = determinePosition(config.positionData, token1TargetLTV, token2TargetLTV);
         
-        console.log(`[Signal] Position after token1 leverage: ${position}`);
+        console.log(`[Mean Revert] Position after token1 leverage: ${position}`);
       } catch (error) {
-        console.error('[Signal] Failed to execute token1 leverage:', error);
+        console.error('[Mean Revert] Failed to execute token1 leverage:', error);
         throw error;
       }
     } else if (action === Action.TOKEN2_LEVERAGE) {
@@ -376,9 +340,9 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         config.positionData = await checkPosition(tokenContracts, PK, aaveContracts);
         position = determinePosition(config.positionData, token1TargetLTV, token2TargetLTV);
         
-        console.log(`[Signal] Position after token2 leverage: ${position}`);
+        console.log(`[Mean Revert] Position after token2 leverage: ${position}`);
       } catch (error) {
-        console.error('[Signal] Failed to execute token2 leverage:', error);
+        console.error('[Mean Revert] Failed to execute token2 leverage:', error);
         throw error;
       }
     } else if (action === Action.TOKEN1_DELEVERAGE) {
@@ -404,9 +368,9 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         config.positionData = await checkPosition(tokenContracts, PK, aaveContracts);
         position = determinePosition(config.positionData, token1TargetLTV, token2TargetLTV);
         
-        console.log(`[Signal] Position after token1 deleverage: ${position}`);
+        console.log(`[Mean Revert] Position after token1 deleverage: ${position}`);
       } catch (error) {
-        console.error('[Signal] Failed to execute token1 deleverage:', error);
+        console.error('[Mean Revert] Failed to execute token1 deleverage:', error);
         throw error;
       }
     } else if (action === Action.TOKEN2_DELEVERAGE) {
@@ -432,19 +396,19 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         config.positionData = await checkPosition(tokenContracts, PK, aaveContracts);
         position = determinePosition(config.positionData, token1TargetLTV, token2TargetLTV);
         
-        console.log(`[Signal] Position after token2 deleverage: ${position}`);
+        console.log(`[Mean Revert] Position after token2 deleverage: ${position}`);
       } catch (error) {
-        console.error('[Signal] Failed to execute token2 deleverage:', error);
+        console.error('[Mean Revert] Failed to execute token2 deleverage:', error);
         throw error;
       }
     } else if (action === Action.NO_ACTION) {
-      console.log('⏸️ No action required based on current signal and position');
+      // Do nothing
     }
   } catch (error) {
     // If any action errors out, reset `config.positionData` so that next `executeMeanRevertSignal` call updates it
     config.positionData = null;
     // Just log error here because `executeMeanRevertSignal` is called in a loop
-    console.error('[Signal] Error in signal execution:', error);
+    console.error('[Mean Revert] Error in signal execution:', error);
     return;
   }
 }

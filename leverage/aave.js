@@ -343,7 +343,7 @@ export async function leverage({
   userAddress,
   signingTokenContracts,
   signingAavePool,
-  tradingLtv = 0.7,
+  tradingLtv,
   chain,
   aggregator = 'kyberswap',
   slippage = '0.5',
