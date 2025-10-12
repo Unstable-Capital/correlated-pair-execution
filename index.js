@@ -295,7 +295,7 @@ async function main() {
       for (const spender of spenders) {
         console.log(`[Main] Approving ${config.tokenContracts.token1Symbol} for ${spender}`);
         // Check if approved amount is more than half of MAX and if yes, skip approval
-        const token1Allowance = await token1.allowance(signer.address, spender);
+        const token1Allowance = await scheduleRpc(() => token1.allowance(signer.address, spender));
         if (token1Allowance > HALF_MAX) {
           console.log(`[Main] ${config.tokenContracts.token1Symbol} already approved for ${spender} in amount ${token1Allowance}, skipping...`);
         } else {
@@ -314,7 +314,7 @@ async function main() {
 
         console.log(`[Main] Approving ${config.tokenContracts.token2Symbol} for ${spender}`);
         // Check if approved amount is more than half of MAX and if yes, skip approval
-        const token2Allowance = await token2.allowance(signer.address, spender);
+        const token2Allowance = await scheduleRpc(() => token2.allowance(signer.address, spender));
         if (token2Allowance > HALF_MAX) {
           console.log(`[Main] ${config.tokenContracts.token2Symbol} already approved for ${spender} in amount ${token2Allowance}, skipping...`);
         } else {

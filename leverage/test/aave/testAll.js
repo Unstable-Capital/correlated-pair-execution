@@ -87,7 +87,7 @@ async function testAllAaveFunctions() {
     
   } catch (error) {
     console.error('=== ❌ Test Suite Failed ===');
-    console.error('Error during test execution:', error);
+    console.error('Error during test execution');
     throw error;
   }
 }

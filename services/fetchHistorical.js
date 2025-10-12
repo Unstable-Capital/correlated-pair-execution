@@ -32,7 +32,7 @@ async function fetchSwaps(skip, first, timestampGte, poolAddress, chain) {
     const { swaps } = await request(uniswapSubgraphUrl[chain], query, vars);
     return swaps;
   } catch (err) {
-    console.error(`[FetchHistorical] Failed to fetch swaps (usually because we fetched all available data and should break out the loop): ${err}`);
+    console.error(`[FetchHistorical] Failed to fetch swaps (usually because we fetched all available data and should break out the loop)`);
     throw err;
   }
 }
@@ -81,7 +81,7 @@ export async function fetchHistorical(filePath, poolAddress, timeWindowDays, cha
         allSwaps.push(...batch);
       } catch (err) {
         // If fetch failed 3 times, throw the error upwards
-        console.error(`[FetchHistorical] Worker ${workerId} failed to fetch swaps:`, err);
+        console.error(`[FetchHistorical] Worker ${workerId} failed to fetch swaps`);
         throw err;
       }
     }

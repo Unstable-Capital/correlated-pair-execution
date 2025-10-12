@@ -36,7 +36,7 @@ export async function initializeTokenContracts(token1Address, token2Address, pro
       }
     };
   } catch (error) {
-    console.error('[Token Init] Failed to initialize token contracts:', error);
+    console.error('[Token Init] Failed to initialize token contracts');
     throw error;
   }
 } 

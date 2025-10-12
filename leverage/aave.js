@@ -60,7 +60,7 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token1
         } : null
       };
     } catch (ltvErr) {
-      console.error('[Aave Init] Failed to fetch reserve configuration data:', ltvErr);
+      console.error('[Aave Init] Failed to fetch reserve configuration data');
       throw ltvErr;
     }
 
@@ -80,7 +80,7 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token1
       tokenLtvs
     };
   } catch (error) {
-    console.error('[Aave Init] Failed to initialize Aave contracts:', error);
+    console.error('[Aave Init] Failed to initialize Aave contracts');
     throw error;
   }
 }
@@ -139,8 +139,7 @@ export async function aaveSupply({
     return lastHash;
     
   } catch (error) {
-    console.error('[Aave Supply] Error in Aave supply process:', error);
-    console.error('[Aave Supply] Last successful transaction hash:', lastHash || 'None');
+    console.error('[Aave Supply] Error with last successful transaction hash:', lastHash || 'None');
     throw error;
   }
 }
@@ -194,7 +193,7 @@ export async function aaveWithdraw({
     return withdrawReceipt.hash;
     
   } catch (error) {
-    console.error('[Aave Withdraw] Error in Aave withdrawal process:', error);
+    console.error('[Aave Withdraw] Error with last successful transaction hash:', lastHash || 'None');
     throw error;
   }
 }
@@ -245,7 +244,7 @@ export async function aaveBorrow({
     return borrowReceipt.hash;
     
   } catch (error) {
-    console.error('[Aave Borrow] Error in Aave borrow process:', error);
+    console.error('[Aave Borrow] Error with last successful transaction hash:', lastHash || 'None');
     throw error;
   }
 }
@@ -318,7 +317,7 @@ export async function aaveRepay({
     return repayReceipt.hash;
     
   } catch (error) {
-    console.error('[Aave Repay] Error in Aave repayment process:', error);
+    console.error('[Aave Repay] Error with last successful transaction hash:', lastHash || 'None');
     throw error;
   }
 }
@@ -482,8 +481,7 @@ export async function leverage({
     return lastHash;
 
   } catch (error) {
-    console.error('[Leverage] Error in leverage operation:', error);
-    console.error('[Leverage] Last successful transaction hash:', lastHash || 'None');
+    console.error('[Leverage] Error with last successful transaction hash:', lastHash || 'None');
     throw error;
   }
 }
@@ -709,8 +707,7 @@ export async function deleverage({
     return lastHash;
 
   } catch (error) {
-    console.error('[Deleverage] Error in deleverage operation:', error);
-    console.error('[Deleverage] Last successful transaction hash:', lastHash || 'None');
+    console.error('[Deleverage] Error with last successful transaction hash:', lastHash || 'None');
     throw error;
   }
 }

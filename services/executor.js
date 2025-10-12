@@ -43,18 +43,22 @@ export class Executor extends EventEmitter {
 
     // update raw data --> update clean data --> produce signal
     this.on('newSwap', async swap => {
-      await this.updateSwapData(swap);
-      if (this.requireLido) {
-        try {
+      try {
+        await this.updateSwapData(swap);
+        if (this.requireLido) {
           await this.ready;
-          await this.updateLidoData(swap.timestamp);
-        } catch (err) {
-          console.error('[Executor] updateLidoData on newSwap failed:', err);
-          // non-breaking: continue
+          await this.updateLidoDataOnTimestamp(swap.timestamp);
         }
+        this.updateCleanForSwap(swap);
+        console.log(`[Executor] Updated data on newSwap @${swap.timestamp}`);
+  
+        this.signalFn(this.cleanData, this.requireLido, this.config);
+        // console.log(`[SWAP MEMORY] ${this.data.swaps.length} records on newSwap`);
+        // console.log(`[CLEAN MEMORY] ${this.cleanData.length} records on newSwap`);
+      } catch (error) {
+        console.error('[Executor] newSwap failed @${swap.timestamp}:', error);
+        // Non breaking: continue
       }
-      this.updateCleanForSwap(swap);
-      this.signalFn(this.cleanData, this.requireLido, this.config);
     });
 
     const now = Date.now();
@@ -78,7 +82,7 @@ export class Executor extends EventEmitter {
       const now = Math.floor(Date.now() / 1000); // round milliseconds to whole seconds
       await this.updateLidoData(now);
     } catch (err) {
-      console.error('[Executor] initLido encountered an error:', err);
+      console.error('[Executor] initLido encountered an error');
       throw err;
     }
   }
@@ -97,13 +101,10 @@ export class Executor extends EventEmitter {
 
     // append the new swap to the file (file is not truncated to 7 days of data but keeps growing)
     fs.appendFileSync(this.config.swapFilePath, JSON.stringify(swap) + os.EOL, 'utf8');
-    console.log(
-      `[Executor] newSwap @ ${swap.timestamp} pushed to memory and file`
-    );
   }
 
   /** Fetch Lido on-chain, store snapshot in memory and file */
-  async updateLidoData(timestamp) {
+  async updateLidoDataOnTimestamp(timestamp) {
     if (!this.requireLido) return;
     
     try {
@@ -125,13 +126,8 @@ export class Executor extends EventEmitter {
 
       // drop older than cutoff to keep the memory always 7 days of data
       this.removeOlderThanCutoff(this.data.lido);
-
-      console.log(
-        `[Executor] Updated Lido snapshot @${timestamp} in memory and file: ` +
-        `pooled=${totalPooledEther}, shares=${totalShares}, price=${lidoPrice}`
-      );
     } catch (err) {
-      console.error('[Executor] updateLidoData failed:', err);
+      console.error('[Executor] updateLidoDataOnTimestamp failed');
       throw err;
     }
   }
@@ -236,11 +232,6 @@ export class Executor extends EventEmitter {
 
     // on-disk: append only
     fs.appendFileSync(this.config.cleanFilePath, JSON.stringify(rec) + os.EOL, 'utf8');
-
-    // console.log(
-    //   '[Executor] After updateCleanForSwap, cleanData length =',
-    //   this.cleanData.length
-    // );
   }
 
   removeOlderThanCutoff(data) {
@@ -252,14 +243,11 @@ export class Executor extends EventEmitter {
   }
 
   // on every minute: update clean data using the latest Lido snapshot and carry swap data from the latest minute forward
-  updateCleanOnMinute() {
-    const nowMs = Date.now();
-    const m = Math.floor(nowMs / 1000 / 60) * 60;
-    
+  updateCleanOnTimestamp(timestamp) {
     // get last clean entry for swap fields
     const last = this.cleanData[this.cleanData.length - 1] || {};
     const swapRec = { // only copy over price because no real volume incurred in data carried over
-      timestamp: m,
+      timestamp: timestamp,
       amount0: 0,
       amount1: 0,
       amountUSD: 0,
@@ -275,34 +263,38 @@ export class Executor extends EventEmitter {
     const rec = { ...swapRec, ...lidoRec };
 
     // in-memory: replace or push
-    const idx = this.cleanData.findIndex(c => c.timestamp === m);
+    const idx = this.cleanData.findIndex(c => c.timestamp === timestamp);
     if (idx >= 0) this.cleanData[idx] = rec;
     else this.cleanData.push(rec);
 
+    // drop older than cutoff to keep the memory always 7 days of data
+    this.removeOlderThanCutoff(this.cleanData);
+
     // on-disk: append only
     fs.appendFileSync(this.config.cleanFilePath, JSON.stringify(rec) + os.EOL, 'utf8');
-
-    const mode = this.requireLido ? 'Lido mode' : 'non-Lido mode';
-    console.log(`[Executor] Clean data in memory and file updated on minute @${m} (${mode})`);
   }
 
   /** Handle clock-aligned ticks: fetch Lido and backfill clean data */
   async handleMinuteTick() {
-    // update raw data --> update clean data --> produce signal
-    if (this.requireLido) {
-      try {
+    try {
+      // align to the nearest whole minute
+      const nowMs = Date.now();
+      const timestamp = Math.floor(nowMs / 1000 / 60) * 60;
+  
+      // update raw data --> update clean data --> produce signal
+      if (this.requireLido) {
         await this.ready;
-        const nowMs = Date.now();
-        // align to the nearest whole minute
-        const nowMin = Math.floor(nowMs / 1000 / 60) * 60;
-        await this.updateLidoData(nowMin);
-      } catch (err) {
-        console.error('[Executor] updateLidoData on minute tick failed:', err);
-        // non-breaking: continue
+        await this.updateLidoDataOnTimestamp(timestamp);
       }
+      this.updateCleanOnTimestamp(timestamp);
+      console.log(`[Executor] Updated data periodically @${timestamp}`);
+      // console.log(`[SWAP MEMORY] ${this.data.swaps.length} records on minute`);
+      // console.log(`[CLEAN MEMORY] ${this.cleanData.length} records on minute`);
+      this.signalFn(this.cleanData, this.requireLido, this.config);
+    } catch (err) {
+      console.error('[Executor] handleMinuteTick failed @${timestamp}:', err);
+      // non-breaking: continue
     }
-    this.updateCleanOnMinute();
-    this.signalFn(this.cleanData, this.requireLido, this.config);
   }
   
   /** Aggregate Lido records within a minute */

@@ -60,7 +60,7 @@ export async function executeSwap(chain, fromToken, toToken, amount, userAddress
     return swapTx;
     
   } catch (error) {
-    console.error('[Swap] Error executing swap:', error);
+    console.error('[Swap] Error executing swap');
     throw error;
   }
 }
@@ -96,7 +96,7 @@ export async function getSwapQuote(chain, fromToken, toToken, amount, userAddres
     return quote;
     
   } catch (error) {
-    console.error('[Quote] Error getting quote:', error);
+    console.error('[Quote] Error getting quote');
     throw error;
   }
 } 

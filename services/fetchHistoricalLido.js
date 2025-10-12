@@ -50,7 +50,7 @@ async function fetchTransfers(skip, first, timestampGte) {
     const res = await request(lidoSubgraphUrl, query, vars);
     return res.lidoTransfers || [];
   } catch (err) {
-    console.error(`[FetchHistoricalLido] Failed to fetch Lido transfers (usually because we fetched all available data and should break out the loop): ${err}`);
+    console.error(`[FetchHistoricalLido] Failed to fetch Lido transfers (usually because we fetched all available data and should break out the loop)`);
     throw err;
   }
 }
@@ -94,7 +94,7 @@ export async function fetchHistoricalLido(outFile, timeWindowDays) {
 
         all.push(...batch);
       } catch (err) {
-        console.error(`[FetchHistoricalLido] Worker ${id} failed to fetch Lido transfers:`, err);
+        console.error(`[FetchHistoricalLido] Worker ${id} failed to fetch Lido transfers`);
         throw err;
       }
     }

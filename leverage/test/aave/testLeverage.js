@@ -85,7 +85,7 @@ async function testLeverage() {
     
   } catch (error) {
     console.error('=== ❌ Leverage Test Failed ===');
-    console.error('Error during leverage test:', error);
+    console.error('Error during leverage test');
     throw error;
   }
 }
@@ -180,7 +180,7 @@ async function testDeleverage() {
     
   } catch (error) {
     console.error('=== ❌ Deleverage Test Failed ===');
-    console.error('Error during deleverage test:', error);
+    console.error('Error during deleverage test');
     throw error;
   }
 }
@@ -257,7 +257,7 @@ async function testEdgeCases() {
     
   } catch (error) {
     console.error('=== ❌ Edge Case Test Failed ===');
-    console.error('Error during edge case test:', error);
+    console.error('Error during edge case test');
     throw error;
   }
 }

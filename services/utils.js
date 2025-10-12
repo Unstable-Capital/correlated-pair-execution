@@ -79,7 +79,7 @@ export async function checkPosition(tokenContracts, userAddress, aaveContracts) 
 
     return result;
   } catch (error) {
-    console.error('[Position Check] Error checking position:', error);
+    console.error('[Position Check] Error checking position');
     throw error;
   }
 }

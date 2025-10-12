@@ -91,9 +91,8 @@ function determinePosition(positionData, token1TargetLTV, token2TargetLTV) {
     return Position.NEUTRAL;
     
   } catch (error) {
-    const errorMsg = `Error determining position: ${error.message}`;
-    console.error(`[Position] ${errorMsg}`);
-    throw new Error(errorMsg);
+    console.error(`[Position] Error determining position`);
+    throw error;
   }
 }
 
@@ -141,9 +140,8 @@ function determineSignal(thresholdHigh, thresholdLow, mu, currentValue) {
     throw new Error(`Unable to categorize price (${currentValue}) with thresholds`);
     
   } catch (error) {
-    const errorMsg = `Error determining signal: ${error.message}`;
-    console.error(`[Signal] ${errorMsg}`);
-    throw new Error(errorMsg);
+    console.error(`[Signal] Error determining signal`);
+    throw error;
   }
 }
 
@@ -207,19 +205,17 @@ function determineAction(newPosition, newSignal) {
  * @returns {{mu: Number, thresholdHigh: Number, thresholdLow: Number, ratios: Number[]}}
  */
 export function computeThresholds(cleanData, windowDays, highPct, lowPct, requireLido = false, ratioFilePath = null) {
-  const now = cleanData[cleanData.length - 1].timestamp;
-  const cutoff = now - windowDays * 24 * 3600; // seconds
-  
+  // cleanData should be cutoff to the appropriate period already
   let values;
   if (requireLido) {
     // Lido mode: use ratio of lidoPrice / lastMidPrice
     values = cleanData
-      .filter(r => r.timestamp > cutoff && r.lidoPrice !== 0 && r.lastMidPrice !== 0)
+      .filter(r => r.lidoPrice !== 0 && r.lastMidPrice !== 0)
       .map(r => r.lidoPrice / r.lastMidPrice);
   } else {
     // Non-Lido mode: use just the lastMidPrice
     values = cleanData
-      .filter(r => r.timestamp > cutoff && r.lastMidPrice !== 0)
+      .filter(r => r.lastMidPrice !== 0)
       .map(r => r.lastMidPrice);
   }
 
@@ -314,7 +310,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         
         console.log(`[Mean Revert] Position after token1 leverage: ${position}`);
       } catch (error) {
-        console.error('[Mean Revert] Failed to execute token1 leverage:', error);
+        console.error('[Mean Revert] Failed to execute token1 leverage');
         throw error;
       }
     } else if (action === Action.TOKEN2_LEVERAGE) {
@@ -342,7 +338,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         
         console.log(`[Mean Revert] Position after token2 leverage: ${position}`);
       } catch (error) {
-        console.error('[Mean Revert] Failed to execute token2 leverage:', error);
+        console.error('[Mean Revert] Failed to execute token2 leverage');
         throw error;
       }
     } else if (action === Action.TOKEN1_DELEVERAGE) {
@@ -370,7 +366,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         
         console.log(`[Mean Revert] Position after token1 deleverage: ${position}`);
       } catch (error) {
-        console.error('[Mean Revert] Failed to execute token1 deleverage:', error);
+        console.error('[Mean Revert] Failed to execute token1 deleverage');
         throw error;
       }
     } else if (action === Action.TOKEN2_DELEVERAGE) {
@@ -398,7 +394,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         
         console.log(`[Mean Revert] Position after token2 deleverage: ${position}`);
       } catch (error) {
-        console.error('[Mean Revert] Failed to execute token2 deleverage:', error);
+        console.error('[Mean Revert] Failed to execute token2 deleverage');
         throw error;
       }
     } else if (action === Action.NO_ACTION) {
