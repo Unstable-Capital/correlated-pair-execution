@@ -506,7 +506,8 @@ export async function deleverage({
   userAddress,
   signingTokenContracts,
   signingAavePool,
-  tradingLtv = 0.7,
+  tradingLtv,
+  otherTradingLtv,
   chain, 
   aggregator = 'kyberswap',
   slippage = '1.0',
@@ -536,11 +537,17 @@ export async function deleverage({
     const currentDebt = isToken1Collateral ? positionData.token2VariableDebt : positionData.token1VariableDebt;
     const collateralPriceUsd = isToken1Collateral ? positionData.token1UsdPrice : positionData.token2UsdPrice;
     const debtPriceUsd = isToken1Collateral ? positionData.token2UsdPrice : positionData.token1UsdPrice;
+    
+    // ERROR SCENARIO NOTE: otherCollateral and otherDebt are only non-zero in an error scenario
+    // Because we might have more than one token debt or collateral
+    const otherCollateral = isToken1Collateral ? positionData.token2ATokenBalance : positionData.token1ATokenBalance;
+    const otherDebt = isToken1Collateral ? positionData.token1VariableDebt : positionData.token2VariableDebt;
 
     console.log(`[Deleverage] Current ${collateralSymbol} collateral: ${currentCollateral} (~$${(parseFloat(currentCollateral) * parseFloat(collateralPriceUsd)).toFixed(2)})`);
     console.log(`[Deleverage] Current ${debtSymbol} debt: ${currentDebt} (~$${(parseFloat(currentDebt) * parseFloat(debtPriceUsd)).toFixed(2)})`);
 
     // Debt is zero: withdraw max amount and return
+    // ERROR SCENARIO NOTE: in case of BOTH_COLLATERAL_NO_DEBT, this will withdraw max amount of one collateral and become a valid scenario
     if (parseFloat(currentDebt) === 0) {
       console.log(`[Deleverage] No debt found. Withdrawing all collateral...`);
       
@@ -564,8 +571,19 @@ export async function deleverage({
     // Debt is greater than zero: calculate how much collateral we can withdraw while maintaining target LTV
     const collateralValueUsd = parseFloat(currentCollateral) * parseFloat(collateralPriceUsd);
     const debtValueUsd = parseFloat(currentDebt) * parseFloat(debtPriceUsd);
-    const targetCollateralValueUsd = debtValueUsd / tradingLtv;
-    const excessCollateralValueUsd = collateralValueUsd - targetCollateralValueUsd;
+    
+    // ERROR SCENARIO NOTE: otherCollateral and otherDebt are only non-zero in an error scenario
+    const otherCollateralValueUsd = parseFloat(otherCollateral) * parseFloat(debtPriceUsd);
+    const otherDebtValueUsd = parseFloat(otherDebt) * parseFloat(collateralPriceUsd);
+
+    // After withdrawing collateral amount `w`, the following equation must hold: 
+    // (collateralValueUsd - w) * tradingLtv + otherCollateralValueUsd * otherTradingLtv >= debtValueUsd + otherDebtValueUsd
+    // Solve for `w`: w <= (collateralValueUsd * tradingLtv + otherCollateralValueUsd * otherTradingLtv - debtValueUsd - otherDebtValueUsd) / tradingLtv
+    const numerator = collateralValueUsd * tradingLtv + otherCollateralValueUsd * otherTradingLtv - debtValueUsd - otherDebtValueUsd;
+    // This value can be negative (when we are above tradingLtv, potentially due to price fluctuations)
+    // OR greater than collateralValueUsd (when we can withdraw all collateral)
+    // These conditions are checked below
+    const excessCollateralValueUsd = numerator / tradingLtv; 
     
     if (excessCollateralValueUsd <= 0) {
       console.log(`[Deleverage] Already at or below trading LTV. No collateral can be withdrawn.`);
@@ -638,19 +656,31 @@ export async function deleverage({
       return lastHash;
     }
 
-    const withdrawAmount = Math.min(excessCollateralValueUsd / parseFloat(collateralPriceUsd), parseFloat(currentCollateral));
-    console.log(`[Deleverage] Can withdraw ${withdrawAmount.toFixed(6)} ${collateralSymbol} (~$${(withdrawAmount * parseFloat(collateralPriceUsd)).toFixed(2)})`);
-
     // Step 1: Withdraw collateral from Aave
-    console.log(`[Deleverage] Withdrawing ${withdrawAmount.toFixed(6)} ${collateralSymbol} from Aave...`);
-    const withdrawHash = await aaveWithdraw({
-      withdrawTokenContract: collateralTokenContract,
-      signingAavePool: signingAavePool,
-      amount: withdrawAmount.toFixed(6),
-      assetDecimals: collateralDecimals,
-      to: userAddress
-    });
-    lastHash = withdrawHash;
+    if (excessCollateralValueUsd >= collateralValueUsd) {
+      console.log(`[Deleverage] Excess collateral value (${excessCollateralValueUsd.toFixed(2)} USD) > collateral value (${collateralValueUsd.toFixed(2)} USD). Withdrawing max collateral...`);
+      const withdrawHash = await aaveWithdraw({
+        withdrawTokenContract: collateralTokenContract,
+        signingAavePool: signingAavePool,
+        amount: "max", // Withdraw everything
+        assetDecimals: collateralDecimals,
+        to: userAddress
+      });
+      lastHash = withdrawHash;
+    } else {
+      // We technically don't need to do `Math.min` here if this arm has excessCollateralValueUsd < collateralValueUsd already, 
+      // but still do it anyways in case of rounding errors (so that we don't withdraw too much and abort the whole `deleverage`).
+      const withdrawAmount = Math.min(excessCollateralValueUsd / parseFloat(collateralPriceUsd), parseFloat(currentCollateral));
+      console.log(`[Deleverage] Withdrawing ${withdrawAmount.toFixed(6)} ${collateralSymbol} (~$${(withdrawAmount * parseFloat(collateralPriceUsd)).toFixed(2)}) from Aave...`);
+      const withdrawHash = await aaveWithdraw({
+        withdrawTokenContract: collateralTokenContract,
+        signingAavePool: signingAavePool,
+        amount: withdrawAmount.toFixed(6),
+        assetDecimals: collateralDecimals,
+        to: userAddress
+      });
+      lastHash = withdrawHash;
+    }
 
     // Step 2: Swap all collateral tokens in wallet for debt token
     const collateralWalletBalance = await scheduleRpc(() => collateralTokenContract.balanceOf(userAddress));

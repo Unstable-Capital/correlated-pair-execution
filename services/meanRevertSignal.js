@@ -7,11 +7,25 @@ import { checkPosition } from './utils.js';
 
 // Enums for type safety and consistency
 export const Position = {
+  // Valid positions
   TOKEN1: 'TOKEN1',
   TOKEN1_FULLY_LEVERAGED: 'TOKEN1_FULLY_LEVERAGED',
   TOKEN2: 'TOKEN2', 
   TOKEN2_FULLY_LEVERAGED: 'TOKEN2_FULLY_LEVERAGED',
-  NEUTRAL: 'NEUTRAL'
+  NEUTRAL: 'NEUTRAL',
+
+  // Error positions to correct back to valid ones
+  BOTH_DEBT_BOTH_COLLATERAL: 'BOTH_DEBT_BOTH_COLLATERAL',
+  BOTH_DEBT_TOKEN1_COLLATERAL: 'BOTH_DEBT_TOKEN1_COLLATERAL',
+  BOTH_DEBT_TOKEN2_COLLATERAL: 'BOTH_DEBT_TOKEN2_COLLATERAL',
+  BOTH_DEBT_NO_COLLATERAL: 'BOTH_DEBT_NO_COLLATERAL',
+
+  BOTH_COLLATERAL_TOKEN1_DEBT: 'BOTH_COLLATERAL_TOKEN1_DEBT',
+  BOTH_COLLATERAL_TOKEN2_DEBT: 'BOTH_COLLATERAL_TOKEN2_DEBT',
+  BOTH_COLLATERAL_NO_DEBT: 'BOTH_COLLATERAL_NO_DEBT',
+
+  TOKEN1_COLLATERAL_AND_DEBT: 'TOKEN1_COLLATERAL_AND_DEBT',
+  TOKEN2_COLLATERAL_AND_DEBT: 'TOKEN2_COLLATERAL_AND_DEBT',
 };
 
 export const Signal = {
@@ -42,6 +56,7 @@ let entryRatio = null; // ratio at entry (for Lido mode) or price at entry (for 
  */
 function determinePosition(positionData, token1TargetLTV, token2TargetLTV) {
   try {
+    // ERROR SCENARIOS
     // Calculate net balances: wallet + aToken - debt
     const token1NetBalance = parseFloat(positionData.token1Balance) + 
                             parseFloat(positionData.token1ATokenBalance) - 
@@ -57,6 +72,54 @@ function determinePosition(positionData, token1TargetLTV, token2TargetLTV) {
     
     const baseMsg = `${positionData.token1Symbol} net: ${token1NetBalance.toFixed(6)} (~$${token1UsdValue.toFixed(2)}), ${positionData.token2Symbol} net: ${token2NetBalance.toFixed(6)} (~$${token2UsdValue.toFixed(2)})`;
     
+    // All scenarios with debt on both tokens
+    if (positionData.token1VariableDebt > 0 && positionData.token2VariableDebt > 0) {
+      if (positionData.token1ATokenBalance > 0) {
+        if (positionData.token2ATokenBalance > 0) {
+          console.log(`[Position] BOTH_DEBT_BOTH_COLLATERAL, ${baseMsg}`);
+          return Position.BOTH_DEBT_BOTH_COLLATERAL;
+        }
+        console.log(`[Position] BOTH_DEBT_TOKEN1_COLLATERAL, ${baseMsg}`);
+        return Position.BOTH_DEBT_TOKEN1_COLLATERAL;
+      } 
+      if (positionData.token2ATokenBalance > 0) {
+        console.log(`[Position] BOTH_DEBT_TOKEN2_COLLATERAL, ${baseMsg}`);
+        return Position.BOTH_DEBT_TOKEN2_COLLATERAL;
+      } 
+      console.log(`[Position] BOTH_DEBT_NO_COLLATERAL, ${baseMsg}`);
+      return Position.BOTH_DEBT_NO_COLLATERAL;
+    } 
+    
+    // All scenarios with collateral on both tokens (except both debt both collateral, which is already covered)
+    if (positionData.token1ATokenBalance > 0 && positionData.token2ATokenBalance > 0) {
+      if (positionData.token1VariableDebt > 0) {
+        console.log(`[Position] BOTH_COLLATERAL_TOKEN1_DEBT, ${baseMsg}`);
+        return Position.BOTH_COLLATERAL_TOKEN1_DEBT;
+      } 
+      if (positionData.token2VariableDebt > 0) {
+        console.log(`[Position] BOTH_COLLATERAL_TOKEN2_DEBT, ${baseMsg}`);
+        return Position.BOTH_COLLATERAL_TOKEN2_DEBT;
+      } 
+      console.log(`[Position] BOTH_COLLATERAL_NO_DEBT, ${baseMsg}`);
+      return Position.BOTH_COLLATERAL_NO_DEBT;
+    }
+    
+    // All scenarios with one debt and one collateral on the same token
+    if (positionData.token1ATokenBalance > 0 && positionData.token1VariableDebt > 0) {
+      console.log(`[Position] TOKEN1_COLLATERAL_AND_DEBT, ${baseMsg}`);
+      return Position.TOKEN1_COLLATERAL_AND_DEBT;
+    }
+    if (positionData.token2ATokenBalance > 0 && positionData.token2VariableDebt > 0) {
+      console.log(`[Position] TOKEN2_COLLATERAL_AND_DEBT, ${baseMsg}`);
+      return Position.TOKEN2_COLLATERAL_AND_DEBT;
+    }
+
+    // Because we accounted for all scenarios with debts on two tokens OR collateral on two tokens, 
+    // and we also accounted for all scenario with one debt and one collateral on the same token,
+    // the ones left have to have at most one debt and at most one collateral, and if both, on different tokens.
+    // These are "valid scenarios"
+
+    // VALID SCENARIOS
     // Determine position based on which token has positive balance and the other negative
     // token1 position: token1 balance is positive and token2 balance is negative
     if (token1UsdValue > 0 && token2UsdValue < 0) {
@@ -66,10 +129,9 @@ function determinePosition(positionData, token1TargetLTV, token2TargetLTV) {
       if (targetLeverage <= currLeverage) {
         console.log(`[Position] TOKEN1_FULLY_LEVERAGED (target: ${targetLeverage.toFixed(2)}x <= current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
         return Position.TOKEN1_FULLY_LEVERAGED;
-      } else {
-        console.log(`[Position] TOKEN1 (can leverage more: ${targetLeverage.toFixed(2)}x > current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
-        return Position.TOKEN1;
       }
+      console.log(`[Position] TOKEN1 (can leverage more: ${targetLeverage.toFixed(2)}x > current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
+      return Position.TOKEN1;
     }
     
     // token2 position: token2 balance is positive and token1 balance is negative  
@@ -80,16 +142,14 @@ function determinePosition(positionData, token1TargetLTV, token2TargetLTV) {
       if (targetLeverage <= currLeverage) {
         console.log(`[Position] TOKEN2_FULLY_LEVERAGED (target: ${targetLeverage.toFixed(2)}x <= current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
         return Position.TOKEN2_FULLY_LEVERAGED;
-      } else {
-        console.log(`[Position] TOKEN2 (can leverage more: ${targetLeverage.toFixed(2)}x > current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
-        return Position.TOKEN2;
       }
+      console.log(`[Position] TOKEN2 (can leverage more: ${targetLeverage.toFixed(2)}x > current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
+      return Position.TOKEN2;
     }
     
     // Otherwise, position is neutral
     console.log(`[Position] NEUTRAL, ${baseMsg}`);
     return Position.NEUTRAL;
-    
   } catch (error) {
     console.error(`[Position] Error determining position`);
     throw error;
@@ -152,19 +212,72 @@ function determineSignal(thresholdHigh, thresholdLow, mu, currentValue) {
  * @returns {string} - Action enum value
  */
 function determineAction(newPosition, newSignal) {
+  // ERROR SCENARIOS PART I - correct both debt scenario by repaying one debt
+  if (newPosition === Position.BOTH_DEBT_BOTH_COLLATERAL) {
+    // Repay one debt and eventually reduce to both collateral scenario
+    if (newSignal === Signal.TOKEN2_BUY || newSignal === Signal.TOKEN1_MEAN_REVERT) {
+      return Action.TOKEN1_DELEVERAGE;
+    }
+    return Action.TOKEN2_DELEVERAGE;
+  }
+  if (newPosition === Position.BOTH_DEBT_TOKEN1_COLLATERAL) {
+    // Repay debt for token 1 and eventually become a valid scenario
+    return Action.TOKEN2_DELEVERAGE;
+  }
+  if (newPosition === Position.BOTH_DEBT_TOKEN2_COLLATERAL) {
+    // Repay debt for token 2 and eventually become a valid scenario
+    return Action.TOKEN1_DELEVERAGE;
+  }
+  if (newPosition === Position.BOTH_DEBT_NO_COLLATERAL) {
+    // Repay one debt and eventually become a valid scenario
+    if (newSignal === Signal.TOKEN2_BUY || newSignal === Signal.TOKEN1_MEAN_REVERT) {
+      return Action.TOKEN1_DELEVERAGE;
+    }
+    return Action.TOKEN2_DELEVERAGE;
+  }
+
+  // ERROR SCENARIO PART II - correct both collateral scenario by repaying one collateral
+  if (newPosition === Position.BOTH_COLLATERAL_TOKEN1_DEBT) {
+    // Repay debt for token 1 and eventually reduce to both collateral no debt scenario
+    return Action.TOKEN2_DELEVERAGE;
+  }
+  if (newPosition === Position.BOTH_COLLATERAL_TOKEN2_DEBT) {
+    // Repay debt for token 2 and eventually reduce to both collateral no debt scenario
+    return Action.TOKEN1_DELEVERAGE;
+  }
+  if (newPosition === Position.BOTH_COLLATERAL_NO_DEBT) {
+    // Remove one collateral and eventually become a valid scenario
+    if (newSignal === Signal.TOKEN2_BUY || newSignal === Signal.TOKEN1_MEAN_REVERT) {
+      return Action.TOKEN1_DELEVERAGE;
+    }
+    return Action.TOKEN2_DELEVERAGE;
+  }
+
+  // ERROR SCENARIO PART III - correct one debt and one collateral on the same token scenario by repaying the debt
+  if (newPosition === Position.TOKEN1_COLLATERAL_AND_DEBT) {
+    // Repay debt for token 1 and eventually become a valid scenario
+    return Action.TOKEN2_DELEVERAGE;
+  }
+  if (newPosition === Position.TOKEN2_COLLATERAL_AND_DEBT) {
+    // Repay debt for token 2 and eventually become a valid scenario
+    return Action.TOKEN1_DELEVERAGE;
+  }
+
+  // VALID SCENARIOS
   // token1BuySignal actions
   if (newSignal === Signal.TOKEN1_BUY) {
     if (newPosition === Position.TOKEN1 || newPosition === Position.NEUTRAL) {
       console.log('[Action] TOKEN1_LEVERAGE: signal=${newSignal}, position=${newPosition}');
       return Action.TOKEN1_LEVERAGE;
-    } else if (newPosition === Position.TOKEN2 || newPosition === Position.TOKEN2_FULLY_LEVERAGED) {
+    } 
+    if (newPosition === Position.TOKEN2 || newPosition === Position.TOKEN2_FULLY_LEVERAGED) {
       console.log('[Action] TOKEN2_DELEVERAGE: signal=${newSignal}, position=${newPosition}');
       return Action.TOKEN2_DELEVERAGE;
     }
   }
   
   // token1MeanRevertSignal actions
-  else if (newSignal === Signal.TOKEN1_MEAN_REVERT) {
+  if (newSignal === Signal.TOKEN1_MEAN_REVERT) {
     if (newPosition === Position.TOKEN1_FULLY_LEVERAGED || newPosition === Position.TOKEN1) {
       console.log('[Action] TOKEN1_DELEVERAGE: signal=${newSignal}, position=${newPosition}');
       return Action.TOKEN1_DELEVERAGE;
@@ -172,18 +285,19 @@ function determineAction(newPosition, newSignal) {
   }
   
   // token2BuySignal actions
-  else if (newSignal === Signal.TOKEN2_BUY) {
+  if (newSignal === Signal.TOKEN2_BUY) {
     if (newPosition === Position.TOKEN2 || newPosition === Position.NEUTRAL) {
       console.log('[Action] TOKEN2_LEVERAGE: signal=${newSignal}, position=${newPosition}');
       return Action.TOKEN2_LEVERAGE;
-    } else if (newPosition === Position.TOKEN1 || newPosition === Position.TOKEN1_FULLY_LEVERAGED) {
+    } 
+    if (newPosition === Position.TOKEN1 || newPosition === Position.TOKEN1_FULLY_LEVERAGED) {
       console.log('[Action] TOKEN1_DELEVERAGE: signal=${newSignal}, position=${newPosition}');
       return Action.TOKEN1_DELEVERAGE;
     }
   }
   
   // token2MeanRevertSignal actions
-  else if (newSignal === Signal.TOKEN2_MEAN_REVERT) {
+  if (newSignal === Signal.TOKEN2_MEAN_REVERT) {
     if (newPosition === Position.TOKEN2_FULLY_LEVERAGED || newPosition === Position.TOKEN2) {
       console.log('[Action] TOKEN2_DELEVERAGE: signal=${newSignal}, position=${newPosition}');
       return Action.TOKEN2_DELEVERAGE;
@@ -354,6 +468,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           signingTokenContracts: tokenContracts,
           signingAavePool: aaveContracts.contracts.pool,
           tradingLtv: token1TradingLTV,
+          otherTradingLtv: token2TradingLTV,
           chain: config.chain,
           aggregator: 'kyberswap',
           slippage: '1.0',
@@ -382,6 +497,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           signingTokenContracts: tokenContracts,
           signingAavePool: aaveContracts.contracts.pool,
           tradingLtv: token2TradingLTV,
+          otherTradingLtv: token1TradingLTV,
           chain: config.chain,
           aggregator: 'kyberswap',
           slippage: '1.0',

@@ -46,6 +46,9 @@ function scheduleProcess(name) {
     try {
       const now = Date.now();
       pruneOldTimestamps(q, now);
+      // console.log("[queue] pending length: ", q.pending.length);
+      // console.log("[queue] in window length: ", q.timestamps.length);
+      
       let available = Math.max(0, config.maxInPeriod - q.timestamps.length);
 
       // Dispatch as many as allowed right now
@@ -66,8 +69,12 @@ function scheduleProcess(name) {
 
       // If we reach here, we still have pending tasks but no available slots, 
       // and therefore need to wait until the oldest timestamp leaves the window
+      // console.log("[queue limit hit] pending length: ", q.pending.length);
+      // console.log("[queue limit hit] in window length: ", q.timestamps.length);
+
       const oldest = q.timestamps[0];
       const delay = Math.max(0, oldest + config.periodMs - Date.now());
+      // console.log("[queue limit hit] delay: ", delay);
       if (q.timer) clearTimeout(q.timer);
       // Timer: callback is fired once delay is over
       q.timer = setTimeout(() => {
