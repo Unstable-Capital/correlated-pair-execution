@@ -1,5 +1,6 @@
 import { WalletBalanceError, AaveQueryError } from '../errors.js';
 import { ethers } from 'ethers';
+import { scheduleRpc } from './rateLimiter.js';
 
 /**
  * Check current position by querying token balances including Aave positions and oracle prices

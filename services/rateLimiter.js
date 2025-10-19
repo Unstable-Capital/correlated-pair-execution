@@ -1,3 +1,4 @@
+// Parallel fire-and-forget rate limiter
 const queues = new Map();
 let config = { periodMs: 1000, maxInPeriod: 15 };
 
@@ -117,4 +118,3 @@ export function scheduleRpc(fn) {
 export function scheduleWs(fn) {
   return schedule('ws', fn);
 }
-

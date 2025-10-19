@@ -6,6 +6,7 @@ import { JsonRpcProvider, Contract } from 'ethers';
 import { rpcUrl, lidoAddress, lidoImplAbi } from '../config/rpcConfig.js';
 import { fetchParams    } from "../config/historicalConfig.js";
 import { scheduleRpc } from '../services/rateLimiter.js';
+import { scheduleUpdateCleanRunSignal } from '../services/serialQueue.js';
 
 const LIDO_FILE = process.env.LIDO_FILE || path.join(process.cwd(), 'lidoHistory.ndjson');
 
@@ -44,17 +45,12 @@ export class Executor extends EventEmitter {
     // update raw data --> update clean data --> produce signal
     this.on('newSwap', async swap => {
       try {
+        // `updateSwapData` should be serialized for `this.data.swap` update in call order,
+        // because `this.data.swap` updates are synchrous and therefore atomic before the file write.
         await this.updateSwapData(swap);
-        if (this.requireLido) {
-          await this.ready;
-          await this.updateLidoDataOnTimestamp(swap.timestamp);
-        }
-        this.updateCleanForSwap(swap);
-        console.log(`[Executor] Updated data on newSwap @${swap.timestamp}`);
-  
-        this.signalFn(this.cleanData, this.requireLido, this.config);
-        // console.log(`[SWAP MEMORY] ${this.data.swaps.length} records on newSwap`);
-        // console.log(`[CLEAN MEMORY] ${this.cleanData.length} records on newSwap`);
+
+        // Clean and execute signal via serialized, debounced queue
+        scheduleUpdateCleanRunSignal(swap.timestamp, () => this.updateCleanRunSignal());
       } catch (error) {
         console.error('[Executor] newSwap failed @${swap.timestamp}:', error);
         // Non breaking: continue
@@ -100,7 +96,12 @@ export class Executor extends EventEmitter {
     this.removeOlderThanCutoff(this.data.swaps);
 
     // append the new swap to the file (file is not truncated to 7 days of data but keeps growing)
-    fs.appendFileSync(this.config.swapFilePath, JSON.stringify(swap) + os.EOL, 'utf8');
+    await fs.promises.appendFile(this.config.swapFilePath, JSON.stringify(swap) + os.EOL, { encoding: 'utf8' });
+
+    console.log(`[Executor] Updated swap data on newSwap @${swap.timestamp}, n=${this.data.swaps.length}`);
+    
+    // Debug only: log the last 6 swap records, one in each line
+    // this.data.swaps.slice(-6).forEach(s => console.log(`[Executor] Last 6 swap records:`, s));
   }
 
   /** Fetch Lido on-chain, store snapshot in memory and file */
@@ -118,14 +119,20 @@ export class Executor extends EventEmitter {
 
       this.newLido = { timestamp, totalPooledEther, totalShares, lidoPrice };
       this.data.lido.push(this.newLido);
-      fs.appendFileSync(
-        LIDO_FILE,
-        JSON.stringify(this.newLido) + os.EOL,
-        'utf8'
-      );
 
       // drop older than cutoff to keep the memory always 7 days of data
       this.removeOlderThanCutoff(this.data.lido);
+
+      await fs.promises.appendFile(
+        LIDO_FILE,
+        JSON.stringify(this.newLido) + os.EOL,
+        { encoding: 'utf8' }
+      );
+
+      console.log(`[Executor] Updated Lido data periodically @${timestamp}, n=${this.data.lido.length}`);
+
+      // Debug only: log the last 6 Lido records, one in each line
+      // this.data.lido.slice(-6).forEach(l => console.log(`[Executor] Last 6 Lido records:`, l));
     } catch (err) {
       console.error('[Executor] updateLidoDataOnTimestamp failed');
       throw err;
@@ -203,37 +210,6 @@ export class Executor extends EventEmitter {
     return clean;
   }
 
-  /** Update merged clean record for the minute of a swap */
-  updateCleanForSwap(swap) {
-    const m = Math.floor(swap.timestamp / 60) * 60;
-    const swapBucket = this.data.swaps.filter( // should contain the new swap data that's just pushed to this.data.swaps
-      s => Math.floor(s.timestamp / 60) * 60 === m
-    );
-    const swapRec = this.aggregateMinute(m, swapBucket);
-    
-    let lidoRec = {};
-    if (this.requireLido && this.newLido) {
-      lidoRec = {  // this is updated whenever updateLidoData is called (on swap and every minute)
-        totalPooledEther: this.newLido.totalPooledEther, 
-        totalShares: this.newLido.totalShares, 
-        lidoPrice: this.newLido.lidoPrice
-      };
-    }
-    
-    const rec = { ...swapRec, ...lidoRec };
-
-    // in-memory: replace or push
-    const idx = this.cleanData.findIndex(c => c.timestamp === m);
-    if (idx >= 0) this.cleanData[idx] = rec;
-    else this.cleanData.push(rec);
-
-    // drop older than cutoff to keep the memory always 7 days of data
-    this.removeOlderThanCutoff(this.cleanData);
-
-    // on-disk: append only
-    fs.appendFileSync(this.config.cleanFilePath, JSON.stringify(rec) + os.EOL, 'utf8');
-  }
-
   removeOlderThanCutoff(data) {
     const windowSecs = this.config.timeWindowDays * 24 * 3600;
     const cutoff = Math.floor(Date.now() / 1000) - windowSecs;
@@ -242,36 +218,120 @@ export class Executor extends EventEmitter {
     return data;
   }
 
-  // on every minute: update clean data using the latest Lido snapshot and carry swap data from the latest minute forward
-  updateCleanOnTimestamp(timestamp) {
-    // get last clean entry for swap fields
-    const last = this.cleanData[this.cleanData.length - 1] || {};
-    const swapRec = { // only copy over price because no real volume incurred in data carried over
-      timestamp: timestamp,
-      amount0: 0,
-      amount1: 0,
-      amountUSD: 0,
-      lastMidPrice: last.lastMidPrice || 0,
-      price: last.price || 0
-    };
-    
-    let lidoRec = {};
-    if (this.requireLido && this.newLido) {
-      lidoRec = this.newLido;
+  async updateCleanRunSignal() {
+    // These two awaits are sequential (signal is only run after clean data is updated)
+    // However, there's no guarantee that nothing runs between them (after the first await yields to the event loop) though
+    await this.updateClean();
+    await this.signalFn(this.cleanData, this.requireLido, this.config);
+  }
+
+  /** Update clean data starting from the last unsettled timestamp */
+  async updateClean() {
+    // Preconditions: require non-empty data sets (Lido only if required)
+    if (!this.cleanData.length) throw new Error('updateClean requires non-empty cleanData');
+    if (!this.data.swaps.length) throw new Error('updateClean requires non-empty swaps');
+    if (this.requireLido && !this.data.lido.length) throw new Error('updateClean requires non-empty lido when requireLido is true');
+
+    // Determine the last unsettled timestamp from clean, swaps, and (optionally) lido
+    const lastCleanTs = this.cleanData[this.cleanData.length - 1].timestamp;
+    const lastSwapTs  = this.data.swaps[this.data.swaps.length - 1].timestamp;
+    const lastLidoTs  = this.requireLido ? this.data.lido[this.data.lido.length - 1].timestamp : null;
+
+    // We subtract 60 from `lastCleanTs`, which is the start time of each minute bin, 
+    // because the bin might contain partial minute data for an unfinished minute and therefore isn't settled.
+    const candidates = [lastCleanTs - 60, lastSwapTs];
+    if (this.requireLido) candidates.push(lastLidoTs);
+
+    const startMinute = Math.floor(Math.min(...candidates) / 60) * 60;
+    // The `nowMinute` bin might include partial minute data but that's fine, because we want the most up to date clean data.
+    const nowMinute = Math.floor(Date.now() / 1000 / 60) * 60;
+
+    // Seed prior records for carry-forward when a minute lacks data
+    const prevClean = this.cleanData.find(c => c.timestamp === startMinute - 60);
+    if (!prevClean) throw new Error(`updateClean missing previous clean record at ${startMinute - 60}`);
+    let lastSwapRec = prevClean;
+    let lastLidoRec = prevClean;
+
+    // Prefilter swaps and (optionally) lido into per-minute buckets within the range
+    const swapBuckets = new Map();
+    for (const s of this.data.swaps) {
+      const m = Math.floor(s.timestamp / 60) * 60;
+      if (m < startMinute || m > nowMinute) continue;
+      const arr = swapBuckets.get(m) || [];
+      arr.push(s);
+      swapBuckets.set(m, arr);
     }
 
-    const rec = { ...swapRec, ...lidoRec };
+    const lidoBuckets = new Map();
+    if (this.requireLido) {
+      for (const r of this.data.lido) {
+        const m = Math.floor(r.timestamp / 60) * 60;
+        if (m < startMinute || m > nowMinute) continue;
+        const arr = lidoBuckets.get(m) || [];
+        arr.push(r);
+        lidoBuckets.set(m, arr);
+      }
+    }
 
-    // in-memory: replace or push
-    const idx = this.cleanData.findIndex(c => c.timestamp === timestamp);
-    if (idx >= 0) this.cleanData[idx] = rec;
-    else this.cleanData.push(rec);
+    const linesToAppend = [];
+    for (let t = startMinute; t <= nowMinute; t += 60) {
+      // Swaps: aggregate this minute or carry forward last price
+      const swapsInMinute = swapBuckets.get(t) || [];
+      let swapRec = {};
+      if (swapsInMinute.length) {
+        swapRec = this.aggregateMinute(t, swapsInMinute);
+        lastSwapRec = swapRec;
+      } else {
+        swapRec = {
+          timestamp: t,
+          amount0: 0,
+          amount1: 0,
+          amountUSD: 0,
+          lastMidPrice: lastSwapRec.lastMidPrice,
+          price: lastSwapRec.price
+        };
+      }
 
-    // drop older than cutoff to keep the memory always 7 days of data
+      // Lido: aggregate this minute or carry forward last snapshot (if required)
+      let lidoRec = {};
+      if (this.requireLido) {
+        const lidosInMinute = lidoBuckets.get(t) || [];
+        if (lidosInMinute.length) {
+          lidoRec = this.aggregateLidoMinute(t, lidosInMinute);
+          lastLidoRec = lidoRec;
+        } else {
+          lidoRec = {
+            timestamp: t,
+            totalPooledEther: lastLidoRec.totalPooledEther,
+            totalShares: lastLidoRec.totalShares,
+            lidoPrice: lastLidoRec.lidoPrice
+          };
+        }
+      }
+
+      const rec = { ...swapRec, ...lidoRec };
+
+      // Update in-memory clean data for this minute
+      const idx = this.cleanData.findIndex(c => c.timestamp === t);
+      if (idx >= 0) this.cleanData[idx] = rec;
+      else this.cleanData.push(rec);
+
+      // Defer disk writes; batch into a single append after trimming
+      linesToAppend.push(JSON.stringify(rec) + os.EOL);
+    }
+
+    // Trim memory to the configured window
     this.removeOlderThanCutoff(this.cleanData);
 
-    // on-disk: append only
-    fs.appendFileSync(this.config.cleanFilePath, JSON.stringify(rec) + os.EOL, 'utf8');
+    // Single append write for all updated records
+    if (linesToAppend.length) {
+      await fs.promises.appendFile(this.config.cleanFilePath, linesToAppend.join(''), { encoding: 'utf8' });
+    }
+
+    console.log(`[Executor] Updated clean data with last bin start @${nowMinute}, n=${this.cleanData.length}`);
+
+    // Debug only: log the last 6 clean records, one in each line
+    // this.cleanData.slice(-6).forEach(c => console.log(`[Executor] Last 6 clean records:`, c));
   }
 
   /** Handle clock-aligned ticks: fetch Lido and backfill clean data */
@@ -281,16 +341,14 @@ export class Executor extends EventEmitter {
       const nowMs = Date.now();
       const timestamp = Math.floor(nowMs / 1000 / 60) * 60;
   
-      // update raw data --> update clean data --> produce signal
+      // Only update Lido on each time interval
       if (this.requireLido) {
         await this.ready;
         await this.updateLidoDataOnTimestamp(timestamp);
       }
-      this.updateCleanOnTimestamp(timestamp);
-      console.log(`[Executor] Updated data periodically @${timestamp}`);
-      // console.log(`[SWAP MEMORY] ${this.data.swaps.length} records on minute`);
-      // console.log(`[CLEAN MEMORY] ${this.cleanData.length} records on minute`);
-      this.signalFn(this.cleanData, this.requireLido, this.config);
+
+      // Queue clean data update and signal run via serialized, debounced queue
+      scheduleUpdateCleanRunSignal(timestamp, () => this.updateCleanRunSignal());
     } catch (err) {
       console.error('[Executor] handleMinuteTick failed @${timestamp}:', err);
       // non-breaking: continue
