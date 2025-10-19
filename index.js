@@ -45,7 +45,10 @@ function parseArgs() {
 
     // rate limit defaults
     rollingRateLimitPeriodSec: 1,
-    rollingRateLimitNumRequest: 15
+    rollingRateLimitNumRequest: 15,
+
+    // signal/clean interval (seconds)
+    binSize: 60
   };
 
   for (let i = 0; i < args.length; i++) {
@@ -97,6 +100,9 @@ function parseArgs() {
       case '--rolling-rate-limit-num-request':
         config.rollingRateLimitNumRequest = parseInt(args[++i]);
         break;
+      case '--bin-size':
+        config.binSize = parseInt(args[++i]);
+        break;
       case '--help':
         console.log(`
 Usage: node index.js [options]
@@ -116,6 +122,7 @@ Options:
   --approve-token             Approve per-swap (legacy behavior). Default: pre-approve at startup (false)
   --rolling-rate-limit-period <sec>    Rolling window in seconds for RPC/WS limiter (default: 1)
   --rolling-rate-limit-num-request <n> Max requests allowed in the window (default: 15)
+  --bin-size <sec>             Bin size in seconds (default: 60)
   --help                       Show this help message
 
 Examples:
