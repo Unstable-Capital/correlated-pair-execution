@@ -75,7 +75,7 @@ export class Executor extends EventEmitter {
     try {
       // Lido provider is only on mainnet and doesn't require signing
       const provider = new JsonRpcProvider(rpcUrl['mainnet']);
-      wrapProviderSend(provider);
+      wrapProviderSend(provider, { queueName: "default" });
       this.lido = new Contract(lidoAddress, lidoImplAbi, provider);
       const now = Math.floor(Date.now() / 1000); // round milliseconds to whole seconds
       await this.updateLidoData(now);

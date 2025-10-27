@@ -10,7 +10,7 @@ import { wrapProviderSend } from './rateLimiter.js';
 export async function subscribeSwaps(onSwap, poolAddress, chain) {
   // Create a WebSocket provider
   const provider = new WebSocketProvider(wsUrl[chain]);
-  wrapProviderSend(provider);
+  wrapProviderSend(provider, { queueName: "default" });
 
   // Contract tied to the provider
   const pool = new Contract(poolAddress, poolAbi, provider);

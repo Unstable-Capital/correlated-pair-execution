@@ -183,7 +183,7 @@ async function main() {
     process.exit(1);
   } 
   const provider = new JsonRpcProvider(rpcUrl[config.chain]);
-  wrapProviderSend(provider);
+  wrapProviderSend(provider, { queueName: "default" });
   const signer = new Wallet(SK, provider);
 
   // Initialize token contracts using helper function

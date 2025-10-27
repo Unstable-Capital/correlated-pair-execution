@@ -51,17 +51,22 @@ export function initRateLimiter({ periodMs = 1000, maxInPeriod = 15 } = {}) {
 }
 
 // ============ Tracing / Wrapping ============
-export function wrapProviderSend(provider) {
+export function wrapProviderSend(provider, { queueName } = {}) {
   const originalSend = provider.send.bind(provider);
 
-  // Resolve a shared queue name using provider URL when available
-  let inferred = 'default';
+  // Resolve a shared queue name using explicit option first, otherwise provider URL when available
+  const provided = (typeof queueName === 'string' && queueName.trim() !== '') ? queueName.trim() : null;
+  let inferred = provided || 'default';
   try {
-    const url = provider?.connection?.url || provider?._url || provider?.url;
-    if (url) inferred = queueNameFromUrl(url);
-    console.log("[RateLimiter] Resolved queue name from provider URL: ", inferred);
+    if (!provided) {
+      const url = provider?.connection?.url || provider?._url || provider?.url;
+      if (url) inferred = queueNameFromUrl(url);
+      console.log("[Rate Limiter] Resolved queue name from provider URL: ", inferred);
+    } else {
+      console.log("[Rate Limiter] Using provided queue name: ", inferred);
+    }
   } catch (err) {
-    console.log("[RateLimiter] Error resolving queue name from provider URL");
+    console.log("[Rate Limiter] Error resolving queue name from provider URL");
     throw err;
   }
   const q = getQueue(inferred);
@@ -100,6 +105,7 @@ export function wrapProviderSend(provider) {
         const task = q.pending.shift();
         const started = Date.now();
         q.timestamps.push(started);
+        // console.log("timestamps: ", q.timestamps);
 
         // Fire without awaiting to allow parallelism within available slots
         task.send(task.method, task.params)
@@ -122,6 +128,7 @@ export function wrapProviderSend(provider) {
       }
 
       // Still have pending but no slots; compute delay until the oldest timestamp frees
+      // console.log("No avail slots, timestamps: ", q.timestamps);
       const oldest = q.timestamps[0];
       const delay = oldest ? Math.max(0, oldest + config.periodMs - Date.now()) : 0;
       if (q.timer) clearTimeout(q.timer);
@@ -133,7 +140,7 @@ export function wrapProviderSend(provider) {
       }, delay);
     } catch (error) {
       q.draining = false; // reset the mutex
-      console.error('[RateLimiter] Error in provider drain loop');
+      console.error('[Rate Limiter] Error in provider drain loop');
       throw error; // Just rate limiter loop errors. No `originalSend` error thrown here.
     }
   }
