@@ -1,7 +1,7 @@
 import { wsUrl, poolAbi } from "../config/websocketConfig.js";
 import { WebSocketProvider, Contract } from "ethers";
 import { retry } from './retry.js';
-import { scheduleRpc } from './rateLimiter.js';
+import { wrapProviderSend } from './rateLimiter.js';
 
 /**
  * Subscribes to Uniswap Swap events via WebSocket.
@@ -10,6 +10,7 @@ import { scheduleRpc } from './rateLimiter.js';
 export async function subscribeSwaps(onSwap, poolAddress, chain) {
   // Create a WebSocket provider
   const provider = new WebSocketProvider(wsUrl[chain]);
+  wrapProviderSend(provider);
 
   // Contract tied to the provider
   const pool = new Contract(poolAddress, poolAbi, provider);
@@ -43,7 +44,7 @@ export async function subscribeSwaps(onSwap, poolAddress, chain) {
       event          // Event object
     ) => {
       // Fetch block for timestamp (and fallback blockNumber) with retry + WS rate limiting
-      const block = await retry(() => scheduleRpc(() => event.getBlock()), {
+      const block = await retry(() => event.getBlock(), {
         retries: 3,
         delayMs: 500,
         factor: 2,

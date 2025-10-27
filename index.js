@@ -17,8 +17,9 @@ import { initializeTokenContracts } from "./config/tokenConfig.js";
 import { approvalAddress as kyberApprovalAddress } from "./aggregator/adapters/kyberswap.js";
 import { calculateTargetLtv } from "./leverage/utils.js";
 import { JsonRpcProvider, Wallet, Contract, MaxUint256 } from 'ethers';
+import { wrapProviderSend } from './services/rateLimiter.js';
 import { retry } from './services/retry.js';
-import { initRateLimiter, scheduleRpc } from './services/rateLimiter.js';
+import { initRateLimiter } from './services/rateLimiter.js';
 import { checkPosition } from "./services/utils.js";
 
 // where we persist our history
@@ -182,6 +183,7 @@ async function main() {
     process.exit(1);
   } 
   const provider = new JsonRpcProvider(rpcUrl[config.chain]);
+  wrapProviderSend(provider);
   const signer = new Wallet(SK, provider);
 
   // Initialize token contracts using helper function
@@ -302,13 +304,13 @@ async function main() {
       for (const spender of spenders) {
         console.log(`[Main] Approving ${config.tokenContracts.token1Symbol} for ${spender}`);
         // Check if approved amount is more than half of MAX and if yes, skip approval
-        const token1Allowance = await scheduleRpc(() => token1.allowance(signer.address, spender));
+        const token1Allowance = await token1.allowance(signer.address, spender);
         if (token1Allowance > HALF_MAX) {
           console.log(`[Main] ${config.tokenContracts.token1Symbol} already approved for ${spender} in amount ${token1Allowance}, skipping...`);
         } else {
           await retry(async () => {
-            const tx = await scheduleRpc(() => token1.approve(spender, MaxUint256));
-            await scheduleRpc(() => tx.wait());
+            const tx = await token1.approve(spender, MaxUint256);
+            await tx.wait();
           }, {
             retries: 3, // Retry 3 times max or throw error
             delayMs: 500, // First delay between retry is 500ms
@@ -321,13 +323,13 @@ async function main() {
 
         console.log(`[Main] Approving ${config.tokenContracts.token2Symbol} for ${spender}`);
         // Check if approved amount is more than half of MAX and if yes, skip approval
-        const token2Allowance = await scheduleRpc(() => token2.allowance(signer.address, spender));
+        const token2Allowance = await token2.allowance(signer.address, spender);
         if (token2Allowance > HALF_MAX) {
           console.log(`[Main] ${config.tokenContracts.token2Symbol} already approved for ${spender} in amount ${token2Allowance}, skipping...`);
         } else {
           await retry(async () => {
-            const tx = await scheduleRpc(() => token2.approve(spender, MaxUint256));
-            await scheduleRpc(() => tx.wait());
+            const tx = await token2.approve(spender, MaxUint256);
+            await tx.wait();
           }, {
             retries: 3,
             delayMs: 500,

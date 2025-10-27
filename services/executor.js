@@ -4,7 +4,7 @@ import os from 'os';
 import EventEmitter from 'events';
 import { JsonRpcProvider, Contract } from 'ethers';
 import { rpcUrl, lidoAddress, lidoImplAbi } from '../config/rpcConfig.js';
-import { scheduleRpc } from '../services/rateLimiter.js';
+import { wrapProviderSend } from '../services/rateLimiter.js';
 import { scheduleUpdateCleanRunSignal } from '../services/serialQueue.js';
 
 const LIDO_FILE = process.env.LIDO_FILE || path.join(process.cwd(), 'lidoHistory.ndjson');
@@ -75,6 +75,7 @@ export class Executor extends EventEmitter {
     try {
       // Lido provider is only on mainnet and doesn't require signing
       const provider = new JsonRpcProvider(rpcUrl['mainnet']);
+      wrapProviderSend(provider);
       this.lido = new Contract(lidoAddress, lidoImplAbi, provider);
       const now = Math.floor(Date.now() / 1000); // round milliseconds to whole seconds
       await this.updateLidoData(now);
@@ -111,8 +112,8 @@ export class Executor extends EventEmitter {
     
     try {
       const [pooled, shares] = await Promise.all([
-        scheduleRpc(() => this.lido.getTotalPooledEther()),
-        scheduleRpc(() => this.lido.getTotalShares())
+        this.lido.getTotalPooledEther(),
+        this.lido.getTotalShares()
       ]);
       const totalPooledEther = Number(pooled.toString());
       const totalShares = Number(shares.toString());
