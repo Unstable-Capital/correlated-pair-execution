@@ -2,6 +2,49 @@
 // Fire-and-forget and run drained tasks in parallel via microtask (no awaiting)
 let config = { periodMs: 1000, maxInPeriod: 15 };
 
+// Named queues registry so multiple providers can share the same rate limit (e.g., same API key)
+const queues = new Map(); // name -> { pending, timestamps, draining, timer, limit }
+
+function getQueue(name) {
+  const key = String(name || 'default');
+  let q = queues.get(key);
+  if (!q) {
+    q = { name: key, pending: [], timestamps: [], draining: false, timer: null, limit: undefined };
+    queues.set(key, q);
+  }
+  return q;
+}
+
+export function queueNameFromUrl(urlLike) {
+  try {
+    const u = new URL(String(urlLike));
+    const path = u.pathname || '';
+    // Alchemy: /v2/<key>
+    const v2Idx = path.indexOf('/v2/');
+    if (v2Idx !== -1) {
+      const key = path.slice(v2Idx + 4).split('/')[0];
+      if (key) return `v2:${key}`;
+    }
+    // Infura: /v3/<key>
+    const v3Idx = path.indexOf('/v3/');
+    if (v3Idx !== -1) {
+      const key = path.slice(v3Idx + 4).split('/')[0];
+      if (key) return `v3:${key}`;
+    }
+    // Generic: api key in query param
+    const apiKeyParam = u.searchParams.get('apikey') || u.searchParams.get('api_key') || u.searchParams.get('key');
+    if (apiKeyParam) return `q:${apiKeyParam}`;
+    return 'default';
+  } catch (_) {
+    return 'default';
+  }
+}
+
+export function setQueueLimit(name, limit) {
+  const q = getQueue(name);
+  q.limit = Math.max(1, Number(limit) || config.maxInPeriod);
+}
+
 // ============ Configuration ============
 export function initRateLimiter({ periodMs = 1000, maxInPeriod = 15 } = {}) {
   config = { periodMs: Math.max(1, Number(periodMs) || 1000), maxInPeriod: Math.max(1, Number(maxInPeriod) || 15) };
@@ -11,33 +54,38 @@ export function initRateLimiter({ periodMs = 1000, maxInPeriod = 15 } = {}) {
 export function wrapProviderSend(provider) {
   const originalSend = provider.send.bind(provider);
 
-  // Per-provider state kept inside the wrapper
-  const state = {
-    pending: [], // { method, params, resolve, reject }
-    timestamps: [], // when requests were dispatched
-    draining: false, // mutex so we don't drain pending tasks multiple times concurrently
-    timer: null // used to delay `scheduleDrain` loop when we have pending tasks but no available slots to fire tasks
-  };
+  // Resolve a shared queue name using provider URL when available
+  let inferred = 'default';
+  try {
+    const url = provider?.connection?.url || provider?._url || provider?.url;
+    if (url) inferred = queueNameFromUrl(url);
+    console.log("[RateLimiter] Resolved queue name from provider URL: ", inferred);
+  } catch (err) {
+    console.log("[RateLimiter] Error resolving queue name from provider URL");
+    throw err;
+  }
+  const q = getQueue(inferred);
 
   function pruneOld(now) {
     const cutoff = now - config.periodMs;
     // Remove timestamps older than cutoff; timestamps are appended in time order
-    while (state.timestamps.length && state.timestamps[0] <= cutoff) state.timestamps.shift();
+    while (q.timestamps.length && q.timestamps[0] <= cutoff) q.timestamps.shift();
     // Never keep more than maxInPeriod entries, because we never check beyond that many timestamps to calculate the delay
-    if (state.timestamps.length > config.maxInPeriod) {
-      state.timestamps.splice(0, state.timestamps.length - config.maxInPeriod);
+    if (q.timestamps.length > config.maxInPeriod) {
+      q.timestamps.splice(0, q.timestamps.length - config.maxInPeriod);
     }
   }
 
   function availableSlots(now) {
     pruneOld(now);
-    return Math.max(0, config.maxInPeriod - state.timestamps.length);
+    const perLimit = Number.isFinite(q.limit) ? q.limit : config.maxInPeriod;
+    return Math.max(0, perLimit - q.timestamps.length);
   }
 
   // Schedule the drain loop to run in a microtask
   function scheduleDrain() {
-    if (state.draining) return; // if already draining, don't schedule another drain
-    state.draining = true;
+    if (q.draining) return; // if already draining, don't schedule another drain
+    q.draining = true;
     // All available tasks scheduled in `drain` are fired in parallel
     Promise.resolve().then(drain);
   }
@@ -48,13 +96,13 @@ export function wrapProviderSend(provider) {
       let slots = availableSlots(now);
 
       // Dispatch as many as we can right now
-      while (slots > 0 && state.pending.length > 0) {
-        const task = state.pending.shift();
+      while (slots > 0 && q.pending.length > 0) {
+        const task = q.pending.shift();
         const started = Date.now();
-        state.timestamps.push(started);
+        q.timestamps.push(started);
 
         // Fire without awaiting to allow parallelism within available slots
-        originalSend(task.method, task.params)
+        task.send(task.method, task.params)
           .then(result => {
             console.log('[RPC]', { method: task.method, ms: Date.now() - started });
             task.resolve(result);
@@ -67,32 +115,32 @@ export function wrapProviderSend(provider) {
       }
 
       // If no pending tasks, we can stop draining
-      if (state.pending.length === 0) {
-        state.draining = false;
-        if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+      if (q.pending.length === 0) {
+        q.draining = false;
+        if (q.timer) { clearTimeout(q.timer); q.timer = null; }
         return;
       }
 
       // Still have pending but no slots; compute delay until the oldest timestamp frees
-      const oldest = state.timestamps[0];
+      const oldest = q.timestamps[0];
       const delay = oldest ? Math.max(0, oldest + config.periodMs - Date.now()) : 0;
-      if (state.timer) clearTimeout(state.timer);
+      if (q.timer) clearTimeout(q.timer);
       // Schedule the callback to run again after `delay`
-      state.timer = setTimeout(() => {
-        state.timer = null;
-        state.draining = false;
+      q.timer = setTimeout(() => {
+        q.timer = null;
+        q.draining = false;
         scheduleDrain();
       }, delay);
     } catch (error) {
-      state.draining = false; // reset the mutex
+      q.draining = false; // reset the mutex
       console.error('[RateLimiter] Error in provider drain loop');
       throw error; // Just rate limiter loop errors. No `originalSend` error thrown here.
     }
   }
 
   provider.send = (method, params) => new Promise((resolve, reject) => {
-    // Push the task to the pending queue, not necessarily running immediately
-    state.pending.push({ method, params, resolve, reject });
+    // Push the task to the shared queue, not necessarily running immediately
+    q.pending.push({ method, params, resolve, reject, send: originalSend });
     scheduleDrain();
   });
 
