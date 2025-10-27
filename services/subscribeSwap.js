@@ -45,9 +45,6 @@ export async function subscribeSwaps(onSwap, poolAddress, chain) {
     ) => {
       // Fetch block for timestamp (and fallback blockNumber) with retry + WS rate limiting
       const block = await retry(() => event.getBlock(), {
-        retries: 3,
-        delayMs: 500,
-        factor: 2,
         onRetry: (err, attempt) => console.error(`[SubscribeSwap] getBlock retry ${attempt} for tx=${event.transactionHash ?? 'unknown'}:`, err)
       }).catch(err => {
         console.error('[SubscribeSwap] Failed to get block after retries; skipping event:', err);

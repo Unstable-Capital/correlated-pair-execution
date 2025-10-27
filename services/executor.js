@@ -111,10 +111,12 @@ export class Executor extends EventEmitter {
     if (!this.requireLido) return;
     
     try {
-      const [pooled, shares] = await Promise.all([
-        this.lido.getTotalPooledEther(),
-        this.lido.getTotalShares()
-      ]);
+      const pooled = await retry(() => this.lido.getTotalPooledEther(), {
+        onRetry: (err, attempt) => console.error(`[Executor] getTotalPooledEther retry ${attempt}:`, err?.message || err)
+      });
+      const shares = await retry(() => this.lido.getTotalShares(), {
+        onRetry: (err, attempt) => console.error(`[Executor] getTotalShares retry ${attempt}:`, err?.message || err)
+      });
       const totalPooledEther = Number(pooled.toString());
       const totalShares = Number(shares.toString());
       const lidoPrice = totalShares ? totalPooledEther / totalShares : 0;

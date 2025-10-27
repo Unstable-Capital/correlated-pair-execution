@@ -304,7 +304,9 @@ async function main() {
       for (const spender of spenders) {
         console.log(`[Main] Approving ${config.tokenContracts.token1Symbol} for ${spender}`);
         // Check if approved amount is more than half of MAX and if yes, skip approval
-        const token1Allowance = await token1.allowance(signer.address, spender);
+        const token1Allowance = await retry(() => token1.allowance(signer.address, spender), {
+          onRetry: (err, attempt) => console.error(`[Main] token1.allowance retry ${attempt}:`, err?.message || err)
+        });
         if (token1Allowance > HALF_MAX) {
           console.log(`[Main] ${config.tokenContracts.token1Symbol} already approved for ${spender} in amount ${token1Allowance}, skipping...`);
         } else {
@@ -312,10 +314,7 @@ async function main() {
             const tx = await token1.approve(spender, MaxUint256);
             await tx.wait();
           }, {
-            retries: 3, // Retry 3 times max or throw error
-            delayMs: 500, // First delay between retry is 500ms
-            factor: 2, // Delay after the first is 2 times the previous
-            onRetry: (err, attempt) => { // Log error after each retry failed
+            onRetry: (err, attempt) => {
               console.error(`[Main] Attempt ${attempt} failed approving ${config.tokenContracts.token1Symbol} for ${spender}:`, err);
             }
           });
@@ -323,7 +322,9 @@ async function main() {
 
         console.log(`[Main] Approving ${config.tokenContracts.token2Symbol} for ${spender}`);
         // Check if approved amount is more than half of MAX and if yes, skip approval
-        const token2Allowance = await token2.allowance(signer.address, spender);
+        const token2Allowance = await retry(() => token2.allowance(signer.address, spender), {
+          onRetry: (err, attempt) => console.error(`[Main] token2.allowance retry ${attempt}:`, err?.message || err)
+        });
         if (token2Allowance > HALF_MAX) {
           console.log(`[Main] ${config.tokenContracts.token2Symbol} already approved for ${spender} in amount ${token2Allowance}, skipping...`);
         } else {
@@ -331,9 +332,6 @@ async function main() {
             const tx = await token2.approve(spender, MaxUint256);
             await tx.wait();
           }, {
-            retries: 3,
-            delayMs: 500,
-            factor: 2,
             onRetry: (err, attempt) => {
               console.error(`[Main] Attempt ${attempt} failed approving ${config.tokenContracts.token2Symbol} for ${spender}:`, err);
             }

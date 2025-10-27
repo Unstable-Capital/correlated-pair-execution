@@ -67,7 +67,8 @@ export async function fetchHistorical(filePath, poolAddress, timeWindowDays, cha
         // Retry fetch on transient/network errors. If retries exhausted, propagate by breaking out.
         const batch = await retry(
           () => fetchSwaps(mySkip, first, timestampGte, poolAddress, chain),
-          { retries: 3, delayMs: 500, factor: 2,
+          { 
+            retries: 3, delayMs: 500, factor: 2,
             onRetry: (err, attempt) => console.error(`[FetchHistorical] Worker ${workerId} retry ${attempt} at skip=${mySkip}:`, err)
           }
         ); // `retry` throws error if # of attempts exceeded

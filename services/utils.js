@@ -39,10 +39,8 @@ export async function checkPosition(tokenContracts, userAddress, aaveContracts) 
 
     // 1) Wallet balances
     try {
-      const [balance1, balance2] = await Promise.all([
-        tokenContracts.token1.balanceOf(userAddress),
-        tokenContracts.token2.balanceOf(userAddress)
-      ]);
+      const balance1 = await tokenContracts.token1.balanceOf(userAddress);
+      const balance2 = await tokenContracts.token2.balanceOf(userAddress);
       result.token1Balance = ethers.formatUnits(balance1, result.token1Decimals);
       result.token2Balance = ethers.formatUnits(balance2, result.token2Decimals);
     } catch (err) {
@@ -54,12 +52,10 @@ export async function checkPosition(tokenContracts, userAddress, aaveContracts) 
 
     // 2) Aave data
     try {
-      const [token1ReserveData, token2ReserveData, token1Price, token2Price] = await Promise.all([
-        aaveContracts.contracts.dataProvider.getUserReserveData(result.token1Address, userAddress),
-        aaveContracts.contracts.dataProvider.getUserReserveData(result.token2Address, userAddress),
-        aaveContracts.contracts.oracle.getAssetPrice(result.token1Address),
-        aaveContracts.contracts.oracle.getAssetPrice(result.token2Address)
-      ]);
+      const token1ReserveData = await aaveContracts.contracts.dataProvider.getUserReserveData(result.token1Address, userAddress);
+      const token2ReserveData = await aaveContracts.contracts.dataProvider.getUserReserveData(result.token2Address, userAddress);
+      const token1Price = await aaveContracts.contracts.oracle.getAssetPrice(result.token1Address);
+      const token2Price = await aaveContracts.contracts.oracle.getAssetPrice(result.token2Address);
 
       result.token1ATokenBalance = ethers.formatUnits(token1ReserveData.currentATokenBalance, result.token1Decimals);
       result.token2ATokenBalance = ethers.formatUnits(token2ReserveData.currentATokenBalance, result.token2Decimals);

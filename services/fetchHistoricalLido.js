@@ -81,7 +81,8 @@ export async function fetchHistoricalLido(outFile, timeWindowDays) {
         // Retry fetch on transient/network errors. If retries exhausted, let it throw to propagate.
         const batch = await retry(
           () => fetchTransfers(mySkip, first, timestampGte),
-          { retries: 3, delayMs: 500, factor: 2,
+          { 
+            retries: 3, delayMs: 500, factor: 2,
             onRetry: (err, attempt) => console.error(`[FetchHistoricalLido] Worker ${id} retry ${attempt} at skip=${mySkip}:`, err)
           }
         ); // `retry` throws error if # of attempts exceeded

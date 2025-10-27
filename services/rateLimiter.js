@@ -1,4 +1,4 @@
-// Provider-level RPC rate limiter
+// Queue-level RPC rate limiter (multiple providers can use the same queue)
 // Fire-and-forget and run drained tasks in parallel via microtask (no awaiting)
 let config = { periodMs: 1000, maxInPeriod: 15 };
 

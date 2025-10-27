@@ -4,6 +4,7 @@ import { RPC, SK } from "../config/walletConfig.js";
 import { chainId } from "../config/chainIdConfig.js";
 import { aavePoolProxyImplAbi, erc20Abi, aaveAddressesProviderAbi, aavePoolDataProviderAbi, aavePriceOracleAbi } from "../config/rpcConfig.js";
 import { executeSwap } from "../aggregator/swapUtils.js";
+import { retry } from "../services/retry.js";
 
 /**
  * Initialize Aave contracts for a given pool proxy address
@@ -19,14 +20,18 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token1
     const aavePool = new ethers.Contract(poolProxyAddress, aavePoolProxyImplAbi, provider);
 
     // Get addresses provider from pool contract
-    const addressesProviderAddress = await aavePool.ADDRESSES_PROVIDER();
+    const addressesProviderAddress = await retry(() => aavePool.ADDRESSES_PROVIDER(), {
+      onRetry: (err, attempt) => console.error(`[Aave Init] ADDRESSES_PROVIDER retry ${attempt}:`, err?.message || err)
+    });
     const addressesProvider = new ethers.Contract(addressesProviderAddress, aaveAddressesProviderAbi, provider);
 
     // Get oracle and data provider addresses
-    const [oracleAddress, dataProviderAddress] = await Promise.all([
-      addressesProvider.getPriceOracle(),
-      addressesProvider.getPoolDataProvider()
-    ]);
+    const oracleAddress = await retry(() => addressesProvider.getPriceOracle(), {
+      onRetry: (err, attempt) => console.error(`[Aave Init] getPriceOracle retry ${attempt}:`, err?.message || err)
+    });
+    const dataProviderAddress = await retry(() => addressesProvider.getPoolDataProvider(), {
+      onRetry: (err, attempt) => console.error(`[Aave Init] getPoolDataProvider retry ${attempt}:`, err?.message || err)
+    });
 
     // Create oracle and data provider contracts
     const oracle = new ethers.Contract(oracleAddress, aavePriceOracleAbi, provider);
@@ -35,16 +40,16 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token1
     // Optionally fetch LTVs for provided token addresses
     let tokenLtvs = null;
     try {
-      const tasks = [];
-      if (token1Address) tasks.push(dataProvider.getReserveConfigurationData(token1Address));
-      if (token2Address) tasks.push(dataProvider.getReserveConfigurationData(token2Address));
-
-      const results = tasks.length > 0 ? await Promise.all(tasks) : [];
-
-      // Map results back to token1/token2 maintaining order of tasks pushed
-      let idx = 0;
-      const token1Res = token1Address ? results[idx++] : null;
-      const token2Res = token2Address ? results[idx++] : null;
+      const token1Res = token1Address
+        ? await retry(() => dataProvider.getReserveConfigurationData(token1Address), {
+            onRetry: (err, attempt) => console.error(`[Aave Init] getReserveConfigurationData(token1) retry ${attempt}:`, err?.message || err)
+          })
+        : null;
+      const token2Res = token2Address
+        ? await retry(() => dataProvider.getReserveConfigurationData(token2Address), {
+            onRetry: (err, attempt) => console.error(`[Aave Init] getReserveConfigurationData(token2) retry ${attempt}:`, err?.message || err)
+          })
+        : null;
 
       tokenLtvs = {
         token1: token1Res ? {

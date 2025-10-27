@@ -1,5 +1,6 @@
 import { ethers } from 'ethers';
 import { erc20Abi } from './rpcConfig.js';
+import { retry } from '../services/retry.js';
 
 /**
  * Initialize token contracts for given token addresses
@@ -14,13 +15,22 @@ export async function initializeTokenContracts(token1Address, token2Address, pro
     const token1Contract = new ethers.Contract(token1Address, erc20Abi, provider);
     const token2Contract = new ethers.Contract(token2Address, erc20Abi, provider);
     
-    // Get token metadata in parallel with rate limiting
-    const [token1Decimals, token2Decimals, token1Symbol, token2Symbol] = await Promise.all([
-      token1Contract.decimals(),
-      token2Contract.decimals(),
-      token1Contract.symbol(),
-      token2Contract.symbol()
-    ]);
+    // Fetch token metadata with retry per call, sequentially to avoid burst
+    const token1Decimals = await retry(() => token1Contract.decimals(), {
+      onRetry: (err, attempt) => console.error(`[Token Init] token1.decimals retry ${attempt}:`, err?.message || err)
+    });
+
+    const token2Decimals = await retry(() => token2Contract.decimals(), {
+      onRetry: (err, attempt) => console.error(`[Token Init] token2.decimals retry ${attempt}:`, err?.message || err)
+    });
+
+    const token1Symbol = await retry(() => token1Contract.symbol(), {
+      onRetry: (err, attempt) => console.error(`[Token Init] token1.symbol retry ${attempt}:`, err?.message || err)
+    });
+
+    const token2Symbol = await retry(() => token2Contract.symbol(), {
+      onRetry: (err, attempt) => console.error(`[Token Init] token2.symbol retry ${attempt}:`, err?.message || err)
+    });
     
     return {
       token1: token1Contract,

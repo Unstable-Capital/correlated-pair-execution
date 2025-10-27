@@ -14,7 +14,7 @@ export async function sleep(ms) {
  * @param {function(Error, number): (void|Promise<void>)} [opts.onRetry] - Called after a failed attempt
  * @returns {Promise<*>}
  */
-export async function retry(fn, { retries = 3, delayMs = 0, factor = 1, onRetry } = {}) {
+export async function retry(fn, { retries = 3, delayMs = 200, factor = 2, onRetry } = {}) {
   if (typeof fn !== 'function') {
     throw new TypeError('retry: fn must be a function');
   }
