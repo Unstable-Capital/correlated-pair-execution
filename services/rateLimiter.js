@@ -61,15 +61,18 @@ export function wrapProviderSend(provider, { queueName } = {}) {
     if (!provided) {
       const url = provider?.connection?.url || provider?._url || provider?.url;
       if (url) inferred = queueNameFromUrl(url);
-      console.log("[Rate Limiter] Resolved queue name from provider URL: ", inferred);
+      console.log("[RateLimiter] Resolved queue name from provider URL: ", inferred);
     } else {
-      console.log("[Rate Limiter] Using provided queue name: ", inferred);
+      console.log("[RateLimiter] Using provided queue name: ", inferred);
     }
   } catch (err) {
-    console.log("[Rate Limiter] Error resolving queue name from provider URL");
+    console.log("[RateLimiter] Error resolving queue name from provider URL");
     throw err;
   }
   const q = getQueue(inferred);
+
+  // Provider-local state (persists via `provider.send` closure on this wrapped provider)
+  let chainIdHex; // memoized eth_chainId response for this provider only
 
   function pruneOld(now) {
     const cutoff = now - config.periodMs;
@@ -105,11 +108,14 @@ export function wrapProviderSend(provider, { queueName } = {}) {
         const task = q.pending.shift();
         const started = Date.now();
         q.timestamps.push(started);
-        // console.log("timestamps: ", q.timestamps);
 
         // Fire without awaiting to allow parallelism within available slots
         task.send(task.method, task.params)
           .then(result => {
+            // Cache first `eth_chainId` response for this provider
+            if (task.method === 'eth_chainId' && typeof result === 'string') {
+              chainIdHex = result;
+            }
             console.log('[RPC]', { method: task.method, ms: Date.now() - started });
             task.resolve(result);
           })
@@ -128,7 +134,6 @@ export function wrapProviderSend(provider, { queueName } = {}) {
       }
 
       // Still have pending but no slots; compute delay until the oldest timestamp frees
-      // console.log("No avail slots, timestamps: ", q.timestamps);
       const oldest = q.timestamps[0];
       const delay = oldest ? Math.max(0, oldest + config.periodMs - Date.now()) : 0;
       if (q.timer) clearTimeout(q.timer);
@@ -140,12 +145,17 @@ export function wrapProviderSend(provider, { queueName } = {}) {
       }, delay);
     } catch (error) {
       q.draining = false; // reset the mutex
-      console.error('[Rate Limiter] Error in provider drain loop');
+      console.error('[RateLimiter] Error in provider drain loop');
       throw error; // Just rate limiter loop errors. No `originalSend` error thrown here.
     }
   }
 
   provider.send = (method, params) => new Promise((resolve, reject) => {
+    // Short-circuit cached `eth_chainId` response (provider-local)
+    if (method === 'eth_chainId' && chainIdHex) {
+      resolve(chainIdHex);
+      return;
+    }
     // Push the task to the shared queue, not necessarily running immediately
     q.pending.push({ method, params, resolve, reject, send: originalSend });
     scheduleDrain();
