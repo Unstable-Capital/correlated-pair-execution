@@ -21,9 +21,12 @@ export class Executor extends EventEmitter {
     this.config = config;
     this.binSize = this.config.binSize; // initialized as a separate instance variable for easy reference
     this.binSizeMs = this.binSize * 1000;
+    this.binOffsetSec = Number(this.config.binOffsetSec || 0) % this.binSize;
     this.requireLido = this.config.requireLido;
+    this.queueName = String(this.config.queueName || 'runSignal');
+    this.log = typeof this.config.log === 'function' ? this.config.log : console.log.bind(console);
     
-    console.log(
+    this.log(
       `[Executor] Initializing with ${swaps.length} swaps and ${lido.length} Lido records. Lido required: ${this.requireLido}`
     );
 
@@ -51,16 +54,18 @@ export class Executor extends EventEmitter {
         await this.updateSwapData(swap);
 
         // Clean and execute signal via serialized, debounced queue
-        scheduleUpdateCleanRunSignal(swap.timestamp, () => this.updateCleanRunSignal());
+        scheduleUpdateCleanRunSignal(this.queueName, swap.timestamp, () => this.updateCleanRunSignal());
       } catch (error) {
-        console.error('[Executor] newSwap failed @${swap.timestamp}:', error);
+        this.log('[Executor] newSwap failed @${swap.timestamp}:', error);
         // Non breaking: continue
       }
     });
 
     const now = Date.now();
-    const delay = this.binSizeMs - (now % this.binSizeMs);
-    console.log(`[Executor] Scheduling binTick in ${delay}ms`);
+    const offsetMs = (this.binOffsetSec * 1000) % this.binSizeMs;
+    const alignedNow = (now + offsetMs) % this.binSizeMs;
+    const delay = this.binSizeMs - alignedNow;
+    this.log(`[Executor] Scheduling binTick in ${delay}ms (offset=${this.binOffsetSec}s)`);
     // trigger every bin after a delay to produce aligned bin
     setTimeout(() => {
       this.handleBinTick();
@@ -78,9 +83,9 @@ export class Executor extends EventEmitter {
       wrapProviderSend(provider, { queueName: "default" });
       this.lido = new Contract(lidoAddress, lidoImplAbi, provider);
       const now = Math.floor(Date.now() / 1000); // round milliseconds to whole seconds
-      await this.updateLidoData(now);
+      await this.updateLidoDataOnTimestamp(now);
     } catch (err) {
-      console.error('[Executor] initLido encountered an error');
+      this.log('[Executor] initLido encountered an error');
       throw err;
     }
   }
@@ -100,7 +105,7 @@ export class Executor extends EventEmitter {
     // append the new swap to the file (file is not truncated to 7 days of data but keeps growing)
     await fs.promises.appendFile(this.config.swapFilePath, JSON.stringify(swap) + os.EOL, { encoding: 'utf8' });
 
-    console.log(`[Executor] Updated swap data on newSwap @${swap.timestamp}, n=${this.data.swaps.length}`);
+    this.log(`[Executor] Updated swap data on newSwap @${swap.timestamp}, n=${this.data.swaps.length}`);
     
     // Debug only: log the last 6 swap records, one in each line
     // this.data.swaps.slice(-6).forEach(s => console.log(`[Executor] Last 6 swap records:`, s));
@@ -138,7 +143,7 @@ export class Executor extends EventEmitter {
       // Debug only: log the last 6 Lido records, one in each line
       // this.data.lido.slice(-6).forEach(l => console.log(`[Executor] Last 6 Lido records:`, l));
     } catch (err) {
-      console.error('[Executor] updateLidoDataOnTimestamp failed');
+      this.log('[Executor] updateLidoDataOnTimestamp failed');
       throw err;
     }
   }
@@ -200,7 +205,7 @@ export class Executor extends EventEmitter {
       if (this.requireLido) lastLidoRec = rec;
     });
 
-    console.log(
+    this.log(
       `[Executor] Clean data built in memory: ${clean.length} entries from ` +
       `${swaps.length} swaps & ${this.requireLido ? lido.length : 0} Lido records`
     );
@@ -209,7 +214,7 @@ export class Executor extends EventEmitter {
     clean.forEach(entry =>
       fs.appendFileSync(this.config.cleanFilePath, JSON.stringify(entry) + os.EOL, 'utf8')
     );
-    console.log(`[Executor] Wrote clean data to ${this.config.cleanFilePath}.`);
+    this.log(`[Executor] Wrote clean data to ${this.config.cleanFilePath}.`);
     
     return clean;
   }
@@ -332,7 +337,7 @@ export class Executor extends EventEmitter {
       await fs.promises.appendFile(this.config.cleanFilePath, linesToAppend.join(''), { encoding: 'utf8' });
     }
 
-    console.log(`[Executor] Updated clean data with last bin start @${nowBin}, n=${this.cleanData.length}`);
+    this.log(`[Executor] Updated clean data with last bin start @${nowBin}, n=${this.cleanData.length}`);
 
     // Debug only: log the last 6 clean records, one in each line
     // this.cleanData.slice(-6).forEach(c => console.log(`[Executor] Last 6 clean records:`, c));
@@ -354,7 +359,7 @@ export class Executor extends EventEmitter {
       // Queue clean data update and signal run via serialized, debounced queue
       scheduleUpdateCleanRunSignal(timestamp, () => this.updateCleanRunSignal());
     } catch (err) {
-      console.error('[Executor] handleBinTick failed @${timestamp}:', err);
+      this.log('[Executor] handleBinTick failed @${timestamp}:', err);
       // non-breaking: continue
     }
   }

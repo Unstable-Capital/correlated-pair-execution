@@ -1,6 +1,5 @@
 import { ethers } from "ethers";
 import { address } from "../config/addressConfig.js";
-import { RPC, SK } from "../config/walletConfig.js";
 import { chainId } from "../config/chainIdConfig.js";
 import { aavePoolProxyImplAbi, erc20Abi, aaveAddressesProviderAbi, aavePoolDataProviderAbi, aavePriceOracleAbi } from "../config/rpcConfig.js";
 import { executeSwap } from "../aggregator/swapUtils.js";
@@ -183,6 +182,7 @@ export async function aaveWithdraw({
   
   console.log(`[Aave Withdraw] Withdrawing to: ${withdrawTo}`);
 
+  let lastHash = '';
   try {
     // Withdraw tokens from Aave (no approval needed for withdrawals)
     console.log('[Aave Withdraw] Withdrawing tokens from Aave...');
@@ -192,6 +192,7 @@ export async function aaveWithdraw({
     // Wait for withdrawal confirmation
     const withdrawReceipt = await withdrawTx.wait();
     console.log('[Aave Withdraw] Withdrawal confirmed in block:', withdrawReceipt.blockNumber);
+    lastHash = withdrawReceipt.hash;
 
     console.log('[Aave Withdraw] Aave withdrawal completed successfully!');
     return withdrawReceipt.hash;
@@ -234,6 +235,7 @@ export async function aaveBorrow({
   console.log(`[Aave Borrow] Interest rate mode: ${interestRateMode === 1 ? 'Stable' : 'Variable'}`);
   console.log(`[Aave Borrow] Borrowing on behalf of: ${borrowOnBehalfOf}`);
 
+  let lastHash = '';
   try {
     // Borrow tokens from Aave (no approval needed for borrowing)
     console.log('[Aave Borrow] Borrowing tokens from Aave...');
@@ -243,6 +245,7 @@ export async function aaveBorrow({
     // Wait for borrow confirmation
     const borrowReceipt = await borrowTx.wait();
     console.log('[Aave Borrow] Borrow confirmed in block:', borrowReceipt.blockNumber);
+    lastHash = borrowReceipt.hash;
 
     console.log('[Aave Borrow] Aave borrow completed successfully!');
     return borrowReceipt.hash;
@@ -293,6 +296,7 @@ export async function aaveRepay({
   console.log(`[Aave Repay] Interest rate mode: ${interestRateMode === 1 ? 'Stable' : 'Variable'}`);
   console.log(`[Aave Repay] Repaying on behalf of: ${repayOnBehalfOf}`);
 
+  let lastHash = '';
   try {
     // Repay tokens to Aave (approval needed for the token being repaid)
     console.log('[Aave Repay] Repaying tokens to Aave...');
@@ -316,6 +320,7 @@ export async function aaveRepay({
     // Wait for repay confirmation
     const repayReceipt = await repayTx.wait();
     console.log('[Aave Repay] Repay confirmed in block:', repayReceipt.blockNumber);
+    lastHash = repayReceipt.hash;
 
     console.log('[Aave Repay] Aave repayment completed successfully!');
     return repayReceipt.hash;
@@ -346,6 +351,7 @@ export async function leverage({
   userAddress,
   signingTokenContracts,
   signingAavePool,
+  signingWallet,
   tradingLtv,
   chain,
   aggregator = 'kyberswap',
@@ -403,6 +409,7 @@ export async function leverage({
           targetTokenAddress,
           borrowWalletBalance.toString(),
           userAddress,
+          signingWallet,
           aggregator,
           slippage,
           false,
@@ -455,7 +462,7 @@ export async function leverage({
       const borrowWalletBalanceHuman = ethers.formatUnits(borrowWalletBalance, borrowDecimals);
       console.log(`[Leverage] Swapping entire wallet balance: ${borrowWalletBalanceHuman} ${borrowSymbol} for ${targetSymbol}...`);
       
-      await executeSwap(chain, borrowTokenAddress, targetTokenAddress, borrowWalletBalance.toString(), userAddress, aggregator, slippage, false, approveToken);
+      await executeSwap(chain, borrowTokenAddress, targetTokenAddress, borrowWalletBalance.toString(), userAddress, signingWallet, aggregator, slippage, false, approveToken);
     } else {
       console.log(`[Leverage] No ${borrowSymbol} in wallet to swap`);
     }
@@ -510,6 +517,7 @@ export async function deleverage({
   userAddress,
   signingTokenContracts,
   signingAavePool,
+  signingWallet,
   tradingLtv,
   otherTradingLtv,
   chain, 
@@ -607,6 +615,7 @@ export async function deleverage({
           debtTokenAddress,
           collateralWalletBalance.toString(),
           userAddress,
+          signingWallet,
           aggregator,
           slippage,
           false,
@@ -693,7 +702,7 @@ export async function deleverage({
       const collateralWalletBalanceHuman = ethers.formatUnits(collateralWalletBalance, collateralDecimals);
       console.log(`[Deleverage] Swapping entire wallet balance: ${collateralWalletBalanceHuman} ${collateralSymbol} for ${debtSymbol}...`);
       
-      await executeSwap(chain, collateralTokenAddress, debtTokenAddress, collateralWalletBalance.toString(), userAddress, aggregator, slippage, false, approveToken);
+      await executeSwap(chain, collateralTokenAddress, debtTokenAddress, collateralWalletBalance.toString(), userAddress, signingWallet, aggregator, slippage, false, approveToken);
     } else {
       console.log(`[Deleverage] No ${collateralSymbol} in wallet to swap`);
     }

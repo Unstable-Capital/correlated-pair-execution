@@ -61,12 +61,12 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 	const tokenFrom = from === zeroAddress ? nativeToken : from;
 	const tokenTo = to === zeroAddress ? nativeToken : to;
 
-	console.log("tokenFrom:", tokenFrom);
-	console.log("tokenTo:", tokenTo);
-	console.log("amount:", amount);
-	console.log("chain:", chain);
-	console.log("clientId:", clientId);
-	console.log("chainToId[chain]:", chainToId[chain]);
+	// console.log("tokenFrom:", tokenFrom);
+	// console.log("tokenTo:", tokenTo);
+	// console.log("amount:", amount);
+	// console.log("chain:", chain);
+	// console.log("clientId:", clientId);
+	// console.log("chainToId[chain]:", chainToId[chain]);
 
 	const quote = await fetch(
 		`https://aggregator-api.kyberswap.com/${
@@ -116,7 +116,7 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 	};
 }
 
-export async function swap({ tokens, fromAmount, fromAddress, from, rawQuote, eip5792, chain}) {
+export async function swap({ signingWallet, tokens, fromAmount, fromAddress, from, rawQuote, eip5792, chain}) {
 	const txs = getTxs({
 		fromAddress: fromAddress,
 		routerAddress: rawQuote.routerAddress,
@@ -130,7 +130,7 @@ export async function swap({ tokens, fromAmount, fromAddress, from, rawQuote, ei
 
 	// console.log("transactions: ", txs);
 
-	const tx = await sendTx(txs, chain);
+	const tx = await sendTx(txs, signingWallet);
 
 	return tx;
 }

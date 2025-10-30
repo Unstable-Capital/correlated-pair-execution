@@ -12,7 +12,7 @@ export async function getQuote({ protocol, chain, from, to, amount, extra }) {
 // kyberswap: export async function swap({ tokens, fromAmount, fromAddress, from, rawQuote, eip5792 , chain})
 // odos: export async function swap({ tokens, fromAmount, rawQuote, eip5792, chain })
 // paraswap: export async function swap({ tokens, fromAmount, rawQuote, eip5792 })
-export async function swap({ protocol, chain, from, to, amount, extra = {}, rawQuote }) {
+export async function swap({ protocol, chain, signingWallet, from, to, amount, extra = {}, rawQuote }) {
   const adapter = adapters.find(a => a.name.toLowerCase() === protocol.toLowerCase());
   if (!adapter) throw new Error(`Unknown protocol: ${protocol}`);
 
@@ -24,6 +24,7 @@ export async function swap({ protocol, chain, from, to, amount, extra = {}, rawQ
 
   // build swap arguments including optional userAddress and EIP-5792 data
   const swapArgs = {
+    signingWallet,
     tokens,
     fromAmount: amount,
     rawQuote,

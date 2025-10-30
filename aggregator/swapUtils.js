@@ -13,7 +13,7 @@ import { getQuote, swap } from './aggregatorFunctions.js';
  * @param {boolean} approveToken - Whether to approve token before swap (default: false)
  * @returns {Promise<Object>} - Swap transaction data
  */
-export async function executeSwap(chain, fromToken, toToken, amount, userAddress, protocol = 'kyberswap', slippage = '0.3', removeApproval = false, approveToken = false) {
+export async function executeSwap(chain, fromToken, toToken, amount, userAddress, signingWallet, protocol = 'kyberswap', slippage = '0.3', removeApproval = false, approveToken = false) {
   try {
     console.log(`[Swap] Executing swap: ${amount} wei from ${fromToken} to ${toToken} on ${chain} via ${protocol}`);
     if (removeApproval) console.log(`[Swap] Will remove existing token approval`);
@@ -45,6 +45,7 @@ export async function executeSwap(chain, fromToken, toToken, amount, userAddress
     const swapTx = await swap({
       protocol: protocol,
       chain: chain,
+      signingWallet: signingWallet,
       from: fromToken,
       to: toToken,
       amount: amount,

@@ -1,7 +1,6 @@
 import jStat from 'jstat';
 import { ethers } from 'ethers';
 import fs from 'fs';
-import { PK } from '../config/walletConfig.js';
 import { leverage, deleverage } from '../leverage/aave.js';
 import { checkPosition } from './utils.js';
 
@@ -267,11 +266,11 @@ function determineAction(newPosition, newSignal) {
   // token1BuySignal actions
   if (newSignal === Signal.TOKEN1_BUY) {
     if (newPosition === Position.TOKEN1 || newPosition === Position.NEUTRAL) {
-      console.log('[Action] TOKEN1_LEVERAGE: signal=${newSignal}, position=${newPosition}');
+      console.log(`[Action] TOKEN1_LEVERAGE: signal=${newSignal}, position=${newPosition}`);
       return Action.TOKEN1_LEVERAGE;
     } 
     if (newPosition === Position.TOKEN2 || newPosition === Position.TOKEN2_FULLY_LEVERAGED) {
-      console.log('[Action] TOKEN2_DELEVERAGE: signal=${newSignal}, position=${newPosition}');
+      console.log(`[Action] TOKEN2_DELEVERAGE: signal=${newSignal}, position=${newPosition}`);
       return Action.TOKEN2_DELEVERAGE;
     }
   }
@@ -279,7 +278,7 @@ function determineAction(newPosition, newSignal) {
   // token1MeanRevertSignal actions
   if (newSignal === Signal.TOKEN1_MEAN_REVERT) {
     if (newPosition === Position.TOKEN1_FULLY_LEVERAGED || newPosition === Position.TOKEN1) {
-      console.log('[Action] TOKEN1_DELEVERAGE: signal=${newSignal}, position=${newPosition}');
+      console.log(`[Action] TOKEN1_DELEVERAGE: signal=${newSignal}, position=${newPosition}`);
       return Action.TOKEN1_DELEVERAGE;
     }
   }
@@ -287,11 +286,11 @@ function determineAction(newPosition, newSignal) {
   // token2BuySignal actions
   if (newSignal === Signal.TOKEN2_BUY) {
     if (newPosition === Position.TOKEN2 || newPosition === Position.NEUTRAL) {
-      console.log('[Action] TOKEN2_LEVERAGE: signal=${newSignal}, position=${newPosition}');
+      console.log(`[Action] TOKEN2_LEVERAGE: signal=${newSignal}, position=${newPosition}`);
       return Action.TOKEN2_LEVERAGE;
     } 
     if (newPosition === Position.TOKEN1 || newPosition === Position.TOKEN1_FULLY_LEVERAGED) {
-      console.log('[Action] TOKEN1_DELEVERAGE: signal=${newSignal}, position=${newPosition}');
+      console.log(`[Action] TOKEN1_DELEVERAGE: signal=${newSignal}, position=${newPosition}`);
       return Action.TOKEN1_DELEVERAGE;
     }
   }
@@ -299,7 +298,7 @@ function determineAction(newPosition, newSignal) {
   // token2MeanRevertSignal actions
   if (newSignal === Signal.TOKEN2_MEAN_REVERT) {
     if (newPosition === Position.TOKEN2_FULLY_LEVERAGED || newPosition === Position.TOKEN2) {
-      console.log('[Action] TOKEN2_DELEVERAGE: signal=${newSignal}, position=${newPosition}');
+      console.log(`[Action] TOKEN2_DELEVERAGE: signal=${newSignal}, position=${newPosition}`);
       return Action.TOKEN2_DELEVERAGE;
     }
   }
@@ -385,14 +384,14 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
   }
 
   // These contracts are all signing
-  const { tokenContracts, aaveContracts, token1TargetLTV, token2TargetLTV, token1TradingLTV, token2TradingLTV } = config;
+  const { tokenContracts, aaveContracts, token1TargetLTV, token2TargetLTV, token1TradingLTV, token2TradingLTV, signer } = config;
   
   try {
     // If `config.positionData` is not cached (usually because prior actions threw errors and explicitly set `config.positionData = null`)
     // we check and cache position data again
     // If prior actions are successful, `config.positionData` is cached and this is skipped
     if (!config.positionData) {
-      config.positionData = await checkPosition(tokenContracts, PK, aaveContracts);
+      config.positionData = await checkPosition(tokenContracts, signer.address, aaveContracts);
     }
     position = determinePosition(config.positionData, token1TargetLTV, token2TargetLTV);
     const signal = determineSignal(thresholdHigh, thresholdLow, mu, currentValue);
@@ -408,9 +407,10 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         await leverage({
           targetToken: 'token1',
           positionData: config.positionData,
-          userAddress: PK,
+          userAddress: signer.address,
           signingTokenContracts: tokenContracts,
           signingAavePool: aaveContracts.contracts.pool,
+          signingWallet: signer,
           tradingLtv: token1TradingLTV,
           chain: config.chain,
           aggregator: 'kyberswap',
@@ -419,7 +419,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         });
         
         // Check and cache updated position if leverage successful
-        config.positionData = await checkPosition(tokenContracts, PK, aaveContracts);
+        config.positionData = await checkPosition(tokenContracts, signer.address, aaveContracts);
         position = determinePosition(config.positionData, token1TargetLTV, token2TargetLTV);
         
         console.log(`[Mean Revert] Position after token1 leverage: ${position}`);
@@ -436,9 +436,10 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         await leverage({
           targetToken: 'token2',
           positionData: config.positionData,
-          userAddress: PK,
+          userAddress: signer.address,
           signingTokenContracts: tokenContracts,
           signingAavePool: aaveContracts.contracts.pool,
+          signingWallet: signer,
           tradingLtv: token2TradingLTV,
           chain: config.chain,
           aggregator: 'kyberswap',
@@ -447,7 +448,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         });
         
         // Check and cache updated position if leverage successful
-        config.positionData = await checkPosition(tokenContracts, PK, aaveContracts);
+        config.positionData = await checkPosition(tokenContracts, signer.address, aaveContracts);
         position = determinePosition(config.positionData, token1TargetLTV, token2TargetLTV);
         
         console.log(`[Mean Revert] Position after token2 leverage: ${position}`);
@@ -464,9 +465,10 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         await deleverage({
           collateralToken: 'token1',
           positionData: config.positionData,
-          userAddress: PK,
+          userAddress: signer.address,
           signingTokenContracts: tokenContracts,
           signingAavePool: aaveContracts.contracts.pool,
+          signingWallet: signer,
           tradingLtv: token1TradingLTV,
           otherTradingLtv: token2TradingLTV,
           chain: config.chain,
@@ -476,7 +478,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         });
         
         // Check and cache updated position if deleverage successful
-        config.positionData = await checkPosition(tokenContracts, PK, aaveContracts);
+        config.positionData = await checkPosition(tokenContracts, signer.address, aaveContracts);
         position = determinePosition(config.positionData, token1TargetLTV, token2TargetLTV);
         
         console.log(`[Mean Revert] Position after token1 deleverage: ${position}`);
@@ -493,9 +495,10 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         await deleverage({
           collateralToken: 'token2',
           positionData: config.positionData,
-          userAddress: PK,
+          userAddress: signer.address,
           signingTokenContracts: tokenContracts,
           signingAavePool: aaveContracts.contracts.pool,
+          signingWallet: signer,
           tradingLtv: token2TradingLTV,
           otherTradingLtv: token1TradingLTV,
           chain: config.chain,
@@ -505,7 +508,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         });
         
         // Check and cache updated position if deleverage successful
-        config.positionData = await checkPosition(tokenContracts, PK, aaveContracts);
+        config.positionData = await checkPosition(tokenContracts, signer.address, aaveContracts);
         position = determinePosition(config.positionData, token1TargetLTV, token2TargetLTV);
         
         console.log(`[Mean Revert] Position after token2 deleverage: ${position}`);

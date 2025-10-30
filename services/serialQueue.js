@@ -40,8 +40,22 @@ export function scheduleSerialDebounced(name, timestampSec, fn) {
 }
 
 // Convenience wrapper for the updateCleanRunSignal queue
-export function scheduleUpdateCleanRunSignal(timestampSec, fn) {
-  return scheduleSerialDebounced('runSignal', timestampSec, fn);
+// Convenience wrapper for the updateCleanRunSignal queue
+// Backwards compatible signature: (timestampSec, fn)
+// New signature supports per-executor queue name: (name, timestampSec, fn)
+export function scheduleUpdateCleanRunSignal(nameOrTs, tsOrFn, maybeFn) {
+  let name = 'runSignal';
+  let timestampSec;
+  let fn;
+  if (typeof nameOrTs === 'string' && typeof tsOrFn === 'number' && typeof maybeFn === 'function') {
+    name = nameOrTs;
+    timestampSec = tsOrFn;
+    fn = maybeFn;
+  } else {
+    timestampSec = nameOrTs;
+    fn = tsOrFn;
+  }
+  return scheduleSerialDebounced(name, timestampSec, fn);
 }
 
 

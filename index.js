@@ -21,6 +21,56 @@ import { wrapProviderSend } from './services/rateLimiter.js';
 import { retry } from './services/retry.js';
 import { initRateLimiter } from './services/rateLimiter.js';
 import { checkPosition } from "./services/utils.js";
+import { installConsoleIntercept, runWithLoggerContext, createFileStream } from './services/logger.js';
+
+// Helpers for multi-pair orchestration
+function toArray(x) {
+  return Array.isArray(x) ? x : (x == null ? [] : [x]);
+}
+
+function repeatToLength(value, length) {
+  const arr = Array.isArray(value) ? value : [value];
+  if (arr.length === 0) return Array.from({ length }, () => undefined);
+  if (arr.length === length) return arr;
+  // Repeat last value to match length
+  const out = [];
+  for (let i = 0; i < length; i++) out.push(arr[Math.min(i, arr.length - 1)]);
+  return out;
+}
+
+function parseWalletsFromEnv(requiredCount) {
+  const raw = process.env.WALLETS_JSON || '[]';
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (e) {
+    console.error('[Main] Invalid WALLETS_JSON: must be valid JSON');
+    process.exit(1);
+  }
+  if (!Array.isArray(parsed)) {
+    console.error('[Main] WALLETS_JSON must be an array');
+    process.exit(1);
+  }
+  const wallets = parsed.map(w => {
+    const skRaw = w?.sk || w?.privateKey || '';
+    if (!skRaw) {
+      console.error('[Main] Wallet entry missing sk');
+      process.exit(1);
+    }
+    const sk = skRaw.startsWith('0x') ? skRaw : `0x${skRaw}`;
+    const addr = new Wallet(sk).address;
+    if (w.pk && String(w.pk).toLowerCase() !== addr.toLowerCase()) {
+      console.error(`Configured pk ${w.pk} does not match derived address ${addr}`);
+      process.exit(1);
+    }
+    return { sk, pk: addr };
+  });
+  if (requiredCount != null && wallets.length < requiredCount) {
+    console.error(`[Main] Not enough wallets: need ${requiredCount}, have ${wallets.length}`);
+    process.exit(1);
+  }
+  return wallets;
+}
 
 // where we persist our history
 const LIDO_FILE = process.env.LIDO_FILE || path.join(__dirname, "lidoHistory.ndjson");
@@ -29,14 +79,15 @@ const LIDO_FILE = process.env.LIDO_FILE || path.join(__dirname, "lidoHistory.ndj
 function parseArgs() {
   const args = process.argv.slice(2);
   const config = {
-    chain: 'mainnet',
+    chain: null,
+    // arrays for multi-pair; single values are promoted to 1-length arrays
     token1: null,
     token2: null,
     requireLido: false,
     poolAddress: null,
     timeWindowDays: 7,
-    highPercentile: 95,
-    lowPercentile: 5,
+    highPercentile: null,
+    lowPercentile: null,
     approveToken: false,
 
     safetyMarginPercent: 2.0,
@@ -49,34 +100,39 @@ function parseArgs() {
     rollingRateLimitNumRequest: 15,
 
     // signal/clean interval (seconds)
-    binSize: 60
+    binSize: null,
+    // per-pair log file paths (optional)
+    logFile: null,
+    // per-pair wallet index (optional). Defaults to 0..N-1 when omitted
+    walletIndex: null
   };
 
   for (let i = 0; i < args.length; i++) {
     switch (args[i]) {
       case '--chain':
-        config.chain = args[++i];
+        (config.chain || (config.chain = [])).push(args[++i]);
         break;
       case '--token1':
-        config.token1 = args[++i];
+        (config.token1 || (config.token1 = [])).push(args[++i]);
         break;
       case '--token2':
-        config.token2 = args[++i];
+        (config.token2 || (config.token2 = [])).push(args[++i]);
         break;
       case '--require-lido':
-        config.requireLido = true;
+        // boolean flag; repeat per pair to enable. Does not consume a value.
+        (config.requireLido || (config.requireLido = [])).push(true);
         break;
       case '--pool-address':
-        config.poolAddress = args[++i];
+        (config.poolAddress || (config.poolAddress = [])).push(args[++i]);
         break;
       case '--time-window':
         config.timeWindowDays = parseInt(args[++i]);
         break;
       case '--high-percentile':
-        config.highPercentile = parseInt(args[++i]);
+        (config.highPercentile || (config.highPercentile = [])).push(parseInt(args[++i]));
         break;
       case '--low-percentile':
-        config.lowPercentile = parseInt(args[++i]);
+        (config.lowPercentile || (config.lowPercentile = [])).push(parseInt(args[++i]));
         break;
       case '--safety-margin':
         // percent value, e.g., 2 for 2%.
@@ -102,7 +158,13 @@ function parseArgs() {
         config.rollingRateLimitNumRequest = parseInt(args[++i]);
         break;
       case '--bin-size':
-        config.binSize = parseInt(args[++i]);
+        (config.binSize || (config.binSize = [])).push(parseInt(args[++i]));
+        break;
+      case '--log-file':
+        (config.logFile || (config.logFile = [])).push(args[++i]);
+        break;
+      case '--wallet-index':
+        (config.walletIndex || (config.walletIndex = [])).push(parseInt(args[++i]));
         break;
       case '--help':
         console.log(`
@@ -124,6 +186,7 @@ Options:
   --rolling-rate-limit-period <sec>    Rolling window in seconds for RPC/WS limiter (default: 1)
   --rolling-rate-limit-num-request <n> Max requests allowed in the window (default: 15)
   --bin-size <sec>             Bin size in seconds (default: 60)
+  --wallet-index <int>         Wallet index from WALLETS_JSON to use (repeat per pair)
   --help                       Show this help message
 
 Examples:
@@ -132,6 +195,10 @@ Examples:
 
   # Generic pair without Lido
   node index.js --chain mainnet --token1 0xA0b86a33E6441b8c4C8D7d3C3Bc0C8c8c8c8c8c8 --token2 0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984 --pool-address 0x0987654321098765432109876543210987654321
+
+  # Two pairs, same wallet but different chains
+  node index.js --chain arbitrum --wallet-index 0 --token1 0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9 --token2 0xaf88d065e77c8cC2239327C5EDb3A432268e5831 --pool-address 0xbE3aD6a5669Dc0B8b12FeBC03608860C31E2eef6 --high-percentile 60 --low-percentile 40 --bin-size 120 
+                --chain base     --wallet-index 0 --token1 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --token2 0x4200000000000000000000000000000000000006 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --high-percentile 60 --low-percentile 40 --bin-size 120
         `);
         process.exit(0);
         break;
@@ -139,8 +206,8 @@ Examples:
   }
 
   // Validate required arguments
-  if (!config.token1 || !config.token2 || !config.poolAddress) {
-    console.error('Error: --token1, --token2, and --pool-address are required');
+  if (!config.chain || !config.token1 || !config.token2 || !config.poolAddress) {
+    console.error('Error: --chain, --token1, --token2, and --pool-address are required');
     process.exit(1);
   }
 
@@ -156,267 +223,258 @@ async function main() {
     maxInPeriod: Math.max(1, Number(config.rollingRateLimitNumRequest || 15))
   });
 
-  console.log(`[Main] Starting with configuration:`, config);
+  // Install pair-aware console logger
+  installConsoleIntercept();
 
-  // Resolve URLs and addresses for the chosen chain
-  if (!rpcUrl[config.chain]) {
-    console.error(`[Main] Missing RPC URL for chain ${config.chain}`);
+  // Parse multi-pair arguments
+  const chainArr = toArray(config.chain);
+  const token1Arr = toArray(config.token1);
+  const token2Arr = toArray(config.token2);
+  const poolArr   = toArray(config.poolAddress);
+  const pairCount = Math.max(chainArr.length, token1Arr.length, token2Arr.length, poolArr.length);
+  if (!(pairCount > 0)) {
+    console.error('Error: at least one set of --chain, --token1, --token2, --pool-address is required');
     process.exit(1);
   }
-  if (!wsUrl[config.chain]) {
-    console.error(`[Main] Missing WebSocket URL for chain ${config.chain}`);
-    process.exit(1);
-  }
-  if (!uniswapSubgraphUrl[config.chain]) {
-    console.error(`[Main] Missing Uniswap Subgraph URL for chain ${config.chain}`);
-    process.exit(1);
-  }
-  if (!address[config.chain]?.aave?.poolProxy) {
-    console.error(`[Main] Missing Aave pool proxy address for chain ${config.chain}`);
+  if (chainArr.length !== pairCount || token1Arr.length !== pairCount || token2Arr.length !== pairCount || poolArr.length !== pairCount) {
+    console.error('Error: --chain, --token1, --token2, and --pool-address must have the same number of entries');
     process.exit(1);
   }
 
-  // Create provider and signer
-  const SK = process.env.TEST_USER_SK; // reuse wallet secret if available
-  if (!SK) {
-    console.error('[Main] SK not set');
-    process.exit(1);
-  } 
-  const provider = new JsonRpcProvider(rpcUrl[config.chain]);
-  wrapProviderSend(provider, { queueName: "default" });
-  const signer = new Wallet(SK, provider);
+  // Expand per-pair options, repeating last provided value when shorter
+  const highPctArr = repeatToLength(config.highPercentile ?? 95, pairCount).map(Number);
+  const lowPctArr  = repeatToLength(config.lowPercentile  ?? 5,  pairCount).map(Number);
+  const binSizeArr = repeatToLength(config.binSize ?? 60, pairCount).map(Number);
+  const requireLidoArr = repeatToLength(config.requireLido ?? false, pairCount).map(Boolean);
+  const logFileArr = repeatToLength(config.logFile ?? null, pairCount);
 
-  // Initialize token contracts using helper function
-  try {
-    console.log(`[Main] Initializing token contracts...`);
-    // Initialize with signing provider
-    config.tokenContracts = await initializeTokenContracts(config.token1, config.token2, signer);
-    
-    console.log(`[Main] Token contracts initialized successfully`);
-    console.log(`[Main] - ${config.tokenContracts.token1Symbol}(${config.tokenContracts.token1Decimals} decimals): ${config.tokenContracts.addresses.token1}`);
-    console.log(`[Main] - ${config.tokenContracts.token2Symbol}(${config.tokenContracts.token2Decimals} decimals): ${config.tokenContracts.addresses.token2}`);
-  } catch (error) {
-    console.error(`[Main] Failed to initialize token contracts:`, error);
-    process.exit(1);
-  }
-
-  // Initialize Aave contracts (only for supported chains)
-  try {
-    console.log(`[Main] Initializing Aave contracts for ${config.chain}...`);
-    
-    const poolProxyAddress = address[config.chain].aave.poolProxy;
-    const aaveContracts = await initializeAaveContracts(
-      poolProxyAddress,
-      signer,
-      config.tokenContracts.addresses.token1,
-      config.tokenContracts.addresses.token2
-    );
-    
-    config.aaveContracts = aaveContracts;
-    
-    console.log(`[Main] Aave contracts initialized successfully`);
-    console.log(`[Main] - Pool: ${aaveContracts.addresses.poolProxy}`);
-    console.log(`[Main] - AddressesProvider: ${aaveContracts.addresses.addressesProvider}`);
-    console.log(`[Main] - Oracle: ${aaveContracts.addresses.oracle}`);
-    console.log(`[Main] - DataProvider: ${aaveContracts.addresses.dataProvider}`);
-
-    // Compute trading LTVs from Aave reserve configuration (basis points)
-    const safetyMarginBps = Math.max(0, Math.round((config.safetyMarginPercent ?? 2.0) * 100));
-    const roundingMarginBps = Math.max(0, Math.round((config.roundingMarginPercent ?? 0.1) * 100));
-
-    if (aaveContracts.tokenLtvs) {
-      const t1 = aaveContracts.tokenLtvs.token1;
-      const t2 = aaveContracts.tokenLtvs.token2;
-
-      if (t1) {
-        const token1LtvBps = Number(t1.borrowLtv);
-        const token1LiqBps = Number(t1.liquidationLtv);
-        const token1TradingBps = Math.max(0, Math.min(token1LiqBps - safetyMarginBps, token1LtvBps - roundingMarginBps));
-        config.token1TradingLTV = token1TradingBps / 10000;
-        console.log(`[Main] Token1 Aave LTVs (bps): collateral=${token1LtvBps}, liquidation=${token1LiqBps}`);
-        console.log(`[Main] Token1 trading LTV computed (bps): ${token1TradingBps} -> ${(config.token1TradingLTV * 100).toFixed(2)}%`);
-      } else {
-        config.token1TradingLTV = 0.7;
-        console.warn('[Main] Token1 Aave LTVs missing; defaulting trading LTV to 0.7');
-      }
-
-      if (t2) {
-        const token2LtvBps = Number(t2.borrowLtv);
-        const token2LiqBps = Number(t2.liquidationLtv);
-        const token2TradingBps = Math.max(0, Math.min(token2LiqBps - safetyMarginBps, token2LtvBps - roundingMarginBps));
-        config.token2TradingLTV = token2TradingBps / 10000;
-        console.log(`[Main] Token2 Aave LTVs (bps): collateral=${token2LtvBps}, liquidation=${token2LiqBps}`);
-        console.log(`[Main] Token2 trading LTV computed (bps): ${token2TradingBps} -> ${(config.token2TradingLTV * 100).toFixed(2)}%`);
-      } else {
-        config.token2TradingLTV = 0.7;
-        console.warn('[Main] Token2 Aave LTVs missing; defaulting trading LTV to 0.7');
-      }
-    } else {
-      // Fallback in case tokenLtvs not present
-      config.token1TradingLTV = config.token1TradingLTV ?? 0.7;
-      config.token2TradingLTV = config.token2TradingLTV ?? 0.7;
-      console.warn('[Main] Aave token LTVs not available; using default trading LTVs');
+  // Resolve URLs and addresses for all chains
+  for (let i = 0; i < pairCount; i++) {
+    const chain = chainArr[i];
+    if (!rpcUrl[chain]) {
+      console.error(`[Main] Missing RPC URL for chain ${chain}`);
+      process.exit(1);
     }
-    
-  } catch (error) {
-    console.error(`[Main] Failed to initialize Aave contracts:`, error);
-    process.exit(1);
-  }
-
-  // Check and cache account position data (token balances and Aave balances)
-  try {
-    config.positionData = await checkPosition(config.tokenContracts, signer.address, config.aaveContracts);
-  } catch (error) {
-    console.error(`[Main] Failed to check and cache initial position data:`, error);
-    process.exit(1);
-  }
-
-  // Derive target LTVs from trading LTVs and targetNumTrades
-  try {
-    config.token1TargetLTV = calculateTargetLtv(config.token1TradingLTV, config.targetNumTrades);
-    config.token2TargetLTV = calculateTargetLtv(config.token2TradingLTV, config.targetNumTrades);
-    console.log(`[Main] token1TargetLTV derived: ${(config.token1TargetLTV * 100).toFixed(2)}% (trading=${(config.token1TradingLTV * 100).toFixed(2)}%, trades=${config.targetNumTrades})`);
-    console.log(`[Main] token2TargetLTV derived: ${(config.token2TargetLTV * 100).toFixed(2)}% (trading=${(config.token2TradingLTV * 100).toFixed(2)}%, trades=${config.targetNumTrades})`);
-  } catch (e) {
-    console.error('[Main] Failed to derive target LTVs:', e);
-    process.exit(1);
-  }
-
-  // Pre-approve unlimited allowances if approveToken is false (gas-saving mode)
-  // Approve for: 1) Aave Pool Proxy (deposits/repay), 2) Aggregator router (swaps)
-  if (!config.approveToken) {
-    try {
-      const token1 = new Contract(config.tokenContracts.addresses.token1, erc20Abi, signer);
-      const token2 = new Contract(config.tokenContracts.addresses.token2, erc20Abi, signer);
-
-      const aaveSpender = address[config.chain]?.aave?.poolProxy;
-
-      // Get aggregator router address via kyberswap adapter (current default)
-      // TODO: make this configurable when we support multiple aggregators
-      const aggregatorSpender = kyberApprovalAddress();
-
-      const spenders = [aaveSpender, aggregatorSpender].filter(Boolean);
-
-      console.log(`[Main] Pre-approving unlimited allowances for spenders if allowance is under HALF_MAX:`, spenders);
-
-      const HALF_MAX = MaxUint256 / 2n;
-
-      for (const spender of spenders) {
-        console.log(`[Main] Approving ${config.tokenContracts.token1Symbol} for ${spender}`);
-        // Check if approved amount is more than half of MAX and if yes, skip approval
-        const token1Allowance = await retry(() => token1.allowance(signer.address, spender), {
-          onRetry: (err, attempt) => console.error(`[Main] token1.allowance retry ${attempt}:`, err?.message || err)
-        });
-        if (token1Allowance > HALF_MAX) {
-          console.log(`[Main] ${config.tokenContracts.token1Symbol} already approved for ${spender} in amount ${token1Allowance}, skipping...`);
-        } else {
-          await retry(async () => {
-            const tx = await token1.approve(spender, MaxUint256);
-            await tx.wait();
-          }, {
-            onRetry: (err, attempt) => {
-              console.error(`[Main] Attempt ${attempt} failed approving ${config.tokenContracts.token1Symbol} for ${spender}:`, err);
-            }
-          });
-        }
-
-        console.log(`[Main] Approving ${config.tokenContracts.token2Symbol} for ${spender}`);
-        // Check if approved amount is more than half of MAX and if yes, skip approval
-        const token2Allowance = await retry(() => token2.allowance(signer.address, spender), {
-          onRetry: (err, attempt) => console.error(`[Main] token2.allowance retry ${attempt}:`, err?.message || err)
-        });
-        if (token2Allowance > HALF_MAX) {
-          console.log(`[Main] ${config.tokenContracts.token2Symbol} already approved for ${spender} in amount ${token2Allowance}, skipping...`);
-        } else {
-          await retry(async () => {
-            const tx = await token2.approve(spender, MaxUint256);
-            await tx.wait();
-          }, {
-            onRetry: (err, attempt) => {
-              console.error(`[Main] Attempt ${attempt} failed approving ${config.tokenContracts.token2Symbol} for ${spender}:`, err);
-            }
-          });
-        }
-      }
-      console.log('[Main] Pre-approval completed');
-    } catch (err) {
-      // Exit if we failed retrying any of the pre-approvals 3 times.
-      console.error('[Main] Pre-approval failed:', err); 
+    if (!wsUrl[chain]) {
+      console.error(`[Main] Missing WebSocket URL for chain ${chain}`);
+      process.exit(1);
+    }
+    if (!uniswapSubgraphUrl[chain]) {
+      console.error(`[Main] Missing Uniswap Subgraph URL for chain ${chain}`);
+      process.exit(1);
+    }
+    if (!address[chain]?.aave?.poolProxy) {
+      console.error(`[Main] Missing Aave pool proxy address for chain ${chain}`);
       process.exit(1);
     }
   }
 
-  // Initialize file names
-  config.swapFilePath = `univ3${config.chain}_${config.tokenContracts.token1Symbol}_${config.tokenContracts.token2Symbol}.ndjson`;
-  config.cleanFilePath = `${config.swapFilePath}_clean.ndjson`;
-  config.ratioFilePath = `${config.swapFilePath}_ratio.txt`;
+  // Provider array for all pairs (shared rate limiting RPC queue via wrap)
+  const providerArr = chainArr.map(chain => new JsonRpcProvider(rpcUrl[chain]));
+  providerArr.forEach(provider => wrapProviderSend(provider, { queueName: "default" }));
 
-  // Historical swap data from TheGraph.
-  // Disk: stored in swapFilePath
-  // Memory: same data returned as historicalSwaps
-  let historicalSwaps;
-  try {
-    historicalSwaps = await fetchHistorical(
-      config.swapFilePath,
-      config.poolAddress,
-      config.timeWindowDays,
-      config.chain,
-    );
-    console.log(`[Main] Loaded ${historicalSwaps.length} historical swaps.`);
-  } catch (err) {
-    console.error('[Main] Failed to fetch historical swaps:', err);
+  // Wallets and selection
+  const wallets = parseWalletsFromEnv();
+  const walletIndexArr = (config.walletIndex && config.walletIndex.length > 0)
+    ? repeatToLength(config.walletIndex.map(Number), pairCount)
+    : Array.from({ length: pairCount }, (_, i) => i);
+
+  // Validate wallet indices
+  if (walletIndexArr.some(idx => !Number.isInteger(idx) || idx < 0)) {
+    console.error('[Main] Invalid --wallet-index: must be non-negative integers');
     process.exit(1);
   }
-
-  let historicalLido = null;
-  
-  if (config.requireLido) {
-    // Historical Lido data
-    // Disk: stored in LIDO_FILE
-    // Memory: same data returned as rawLido
-    let rawLido;
-    try {
-      rawLido = await fetchHistoricalLido(LIDO_FILE, config.timeWindowDays);
-      console.log(`[Main] Loaded ${rawLido.length} historical Lido records.`);
-    } catch (err) {
-      console.error('[Main] Failed to fetch historical Lido:', err);
+  const maxWalletIndex = Math.max(...walletIndexArr);
+  if (Number.isFinite(maxWalletIndex) && (maxWalletIndex + 1 > wallets.length)) {
+    console.error(`[Main] Wallet index out of range: max index ${maxWalletIndex}, available wallets ${wallets.length}`);
+    process.exit(1);
+  }
+  // Ensure no duplicate (chain, index) combinations
+  const seenCombo = new Set();
+  for (let i = 0; i < pairCount; i++) {
+    const key = `${chainArr[i]}|${walletIndexArr[i]}`;
+    if (seenCombo.has(key)) {
+      console.error(`[Main] Duplicate (chain, walletIndex) not allowed: ${key}`);
       process.exit(1);
     }
-    
-    // Normalize and compute price
-    historicalLido = rawLido.map(rec => ({
-      timestamp:        Number(rec.blockTime),
-      totalPooledEther: Number(rec.totalPooledEther),
-      totalShares:      Number(rec.totalShares),
-      lidoPrice:        rec.totalShares ? Number(rec.totalPooledEther) / Number(rec.totalShares) : 0
-    }));
-  } else {
-    // Initialize empty Lido data for non-Lido mode
-    historicalLido = [];
-    console.log(`[Main] Running in non-Lido mode`);
+    seenCombo.add(key);
   }
 
-  // Clean historical swaps
-  // Same logic needs to be implemented in updateSwapData
-  historicalSwaps.forEach(s => {
-    s.timestamp = Number(s.timestamp);
-    // Calculate midPrice from sqrtPriceX96
-    const sqrtPrice = Number(s.sqrtPriceX96);
-    s.midPrice = 1 / (Math.pow(sqrtPrice / Math.pow(2, 96), 2));
-  });
-  
-  // Start executor with both datasets
-  const executor = new Executor(historicalSwaps, historicalLido, executeMeanRevertSignal, config);
-  try {
-    if (executor.ready) await executor.ready;
-  } catch (err) {
-    console.error('[Main] Failed to initialize executor:', err);
-    process.exit(1);
+  const walletArr = walletIndexArr.map((wIdx, i) => new Wallet(wallets[wIdx].sk, providerArr[i]));
+
+  async function runPair(i) {
+    const pairPrefix = `[Pair ${i}]`;
+
+    const cfg = {
+      chain: config.chain[i],
+      pk: walletArr[i].address,
+      signer: walletArr[i],
+      token1: token1Arr[i],
+      token2: token2Arr[i],
+      requireLido: Boolean(requireLidoArr[i]),
+      poolAddress: poolArr[i],
+      timeWindowDays: config.timeWindowDays,
+      highPercentile: highPctArr[i],
+      lowPercentile: lowPctArr[i],
+      approveToken: config.approveToken,
+      safetyMarginPercent: config.safetyMarginPercent,
+      roundingMarginPercent: config.roundingMarginPercent,
+      targetNumTrades: config.targetNumTrades,
+      rollingRateLimitPeriodSec: config.rollingRateLimitPeriodSec,
+      rollingRateLimitNumRequest: config.rollingRateLimitNumRequest,
+      binSize: binSizeArr[i],
+      binOffsetSec: Math.floor((Number(binSizeArr[i]) || 60) / pairCount * i) % (Number(binSizeArr[i]) || 60),
+      queueName: `runSignal-${i}`, // debouncing signal queue for each pair
+    };
+
+    // START RUN WITH LOGGER CONTEXT
+    await runWithLoggerContext({ prefix: pairPrefix, stream: createFileStream(logFileArr[i]) }, async () => {
+
+      console.log(`[Main] Initializing token contracts...`);
+      try {
+        cfg.tokenContracts = await initializeTokenContracts(cfg.token1, cfg.token2, cfg.signer);
+        console.log(`[Main] Token contracts initialized: ${cfg.tokenContracts.token1Symbol}/${cfg.tokenContracts.token2Symbol}`);
+      } catch (error) {
+        console.error('[Main] Failed to initialize token contracts:', error);
+        process.exit(1);
+      }
+
+      try {
+        console.log(`[Main] Initializing Aave contracts for ${cfg.chain}...`);
+        const poolProxyAddress = address[cfg.chain].aave.poolProxy;
+        const aaveContracts = await initializeAaveContracts(
+          poolProxyAddress,
+          cfg.signer,
+          cfg.tokenContracts.addresses.token1,
+          cfg.tokenContracts.addresses.token2
+        );
+        cfg.aaveContracts = aaveContracts;
+        console.log(`[Main] Aave contracts initialized`);
+
+        const safetyMarginBps = Math.max(0, Math.round((cfg.safetyMarginPercent ?? 2.0) * 100));
+        const roundingMarginBps = Math.max(0, Math.round((cfg.roundingMarginPercent ?? 0.1) * 100));
+        if (aaveContracts.tokenLtvs) {
+          const t1 = aaveContracts.tokenLtvs.token1;
+          const t2 = aaveContracts.tokenLtvs.token2;
+          if (t1) {
+            const token1TradingBps = Math.max(0, Math.min(Number(t1.liquidationLtv) - safetyMarginBps, Number(t1.borrowLtv) - roundingMarginBps));
+            cfg.token1TradingLTV = token1TradingBps / 10000;
+          } else cfg.token1TradingLTV = 0.7;
+          if (t2) {
+            const token2TradingBps = Math.max(0, Math.min(Number(t2.liquidationLtv) - safetyMarginBps, Number(t2.borrowLtv) - roundingMarginBps));
+            cfg.token2TradingLTV = token2TradingBps / 10000;
+          } else cfg.token2TradingLTV = 0.7;
+        } else {
+          cfg.token1TradingLTV = cfg.token1TradingLTV ?? 0.7;
+          cfg.token2TradingLTV = cfg.token2TradingLTV ?? 0.7;
+        }
+        console.log(`[Main] Trading LTVs derived: ${cfg.token1TradingLTV * 100}% / ${cfg.token2TradingLTV * 100}%`);
+      } catch (error) {
+        console.error('[Main] Failed to initialize Aave contracts:', error);
+        process.exit(1);
+      }
+
+      try {
+        cfg.positionData = await checkPosition(cfg.tokenContracts, cfg.signer.address, cfg.aaveContracts);
+      } catch (error) {
+        console.error('[Main] Failed to check initial position:', error);
+        process.exit(1);
+      }
+
+      try {
+        cfg.token1TargetLTV = calculateTargetLtv(cfg.token1TradingLTV, cfg.targetNumTrades);
+        cfg.token2TargetLTV = calculateTargetLtv(cfg.token2TradingLTV, cfg.targetNumTrades);
+        console.log(`[Main] Target LTVs derived: ${(cfg.token1TargetLTV * 100).toFixed(2)}% / ${(cfg.token2TargetLTV * 100).toFixed(2)}%`);
+      } catch (e) {
+        console.error('[Main] Failed to derive target LTVs:', e);
+        process.exit(1);
+      }
+
+      if (!cfg.approveToken) {
+        try {
+          const token1 = new Contract(cfg.tokenContracts.addresses.token1, erc20Abi, cfg.signer);
+          const token2 = new Contract(cfg.tokenContracts.addresses.token2, erc20Abi, cfg.signer);
+          const aaveSpender = address[cfg.chain]?.aave?.poolProxy;
+          const aggregatorSpender = kyberApprovalAddress();
+          const spenders = [aaveSpender, aggregatorSpender].filter(Boolean);
+          console.log(`[Main] Pre-approving if needed for: ${spenders.join(', ')}`);
+          const HALF_MAX = MaxUint256 / 2n;
+          for (const spender of spenders) {
+            const token1Allowance = await retry(() => token1.allowance(cfg.signer.address, spender), { onRetry: (err, attempt) => console.error(pairPrefix, `token1.allowance retry ${attempt}:`, err?.message || err) });
+            if (token1Allowance <= HALF_MAX) {
+              await retry(async () => { const tx = await token1.approve(spender, MaxUint256); await tx.wait(); }, { onRetry: (err, attempt) => console.error(pairPrefix, `approve token1 retry ${attempt}:`, err) });
+            }
+            const token2Allowance = await retry(() => token2.allowance(cfg.signer.address, spender), { onRetry: (err, attempt) => console.error(pairPrefix, `token2.allowance retry ${attempt}:`, err?.message || err) });
+            if (token2Allowance <= HALF_MAX) {
+              await retry(async () => { const tx = await token2.approve(spender, MaxUint256); await tx.wait(); }, { onRetry: (err, attempt) => console.error(pairPrefix, `approve token2 retry ${attempt}:`, err) });
+            }
+          }
+          console.log('[Main] Pre-approval completed');
+        } catch (err) {
+          console.error('[Main] Pre-approval failed:', err);
+          process.exit(1);
+        }
+      }
+
+      // File names per pair
+      cfg.swapFilePath = `univ3${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}.ndjson`;
+      cfg.cleanFilePath = `${cfg.swapFilePath}_clean.ndjson`;
+      cfg.ratioFilePath = `${cfg.swapFilePath}_ratio.txt`;
+
+      let historicalSwaps;
+      try {
+        historicalSwaps = await fetchHistorical(
+          cfg.swapFilePath,
+          cfg.poolAddress,
+          cfg.timeWindowDays,
+          cfg.chain,
+        );
+        console.log(`[Main] Loaded ${historicalSwaps.length} historical swaps.`);
+      } catch (err) {
+        console.error('[Main] Failed to fetch historical swaps:', err);
+        throw err;
+      }
+
+      let historicalLido = [];
+      if (cfg.requireLido) {
+        try {
+          const rawLido = await fetchHistoricalLido(LIDO_FILE, cfg.timeWindowDays);
+          historicalLido = rawLido.map(rec => ({
+            timestamp:        Number(rec.blockTime),
+            totalPooledEther: Number(rec.totalPooledEther),
+            totalShares:      Number(rec.totalShares),
+            lidoPrice:        rec.totalShares ? Number(rec.totalPooledEther) / Number(rec.totalShares) : 0
+          }));
+          console.log(`[Main] Loaded ${historicalLido.length} historical Lido records.`);
+        } catch (err) {
+          console.error('[Main] Failed to fetch historical Lido:', err);
+          throw err;
+        }
+      } else {
+        console.log(`[Main] Running in non-Lido mode`);
+      }
+
+      historicalSwaps.forEach(s => {
+        s.timestamp = Number(s.timestamp);
+        const sqrtPrice = Number(s.sqrtPriceX96);
+        s.midPrice = 1 / (Math.pow(sqrtPrice / Math.pow(2, 96), 2));
+      });
+
+      const executor = new Executor(historicalSwaps, historicalLido, executeMeanRevertSignal, cfg);
+      try { if (executor.ready) await executor.ready; } catch (err) { console.error('Failed to initialize executor:', err); throw err; }
+
+      subscribeSwaps(async swap => {
+        executor.emit("newSwap", swap);
+      }, cfg.poolAddress, cfg.chain);
+
+    // END RUN WITH LOGGER CONTEXT
+    });
+
   }
 
-  subscribeSwaps(async swap => {
-    executor.emit("newSwap", swap);
-  }, config.poolAddress, config.chain);
+  // Kick off all pairs
+  console.log(`[Main] Starting ${pairCount} pair(s) on chain ${config.chain}`);
+  await Promise.all(Array.from({ length: pairCount }, (_, i) => runPair(i)));
 }
 
 main().catch(console.error);

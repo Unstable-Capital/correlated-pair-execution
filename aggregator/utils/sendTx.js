@@ -1,18 +1,10 @@
 import { ethers } from 'ethers';
-import { SK } from '../../config/walletConfig.js';
-import { rpcUrl } from '../../config/rpcConfig.js';
 import { estimateGas, sendTransaction, sendCalls } from 'viem/actions';
-import { walletClient } from '../../config/walletConfig.js';
 
-export async function sendTx(calls, chain) {
+export async function sendTx(calls, signingWallet) {
   if (!Array.isArray(calls) || calls.length === 0) {
     throw new Error('No calls provided');
   }
-  // Set up provider and signer
-  const url = rpcUrl[chain];
-  if (!url) throw new Error(`Missing RPC URL for chain: ${chain}`);
-  const provider = new ethers.JsonRpcProvider(url);
-  const signer = new ethers.Wallet(SK, provider);
 
   let lastHash = '';
 	// console.log("calls: ", calls);
@@ -30,7 +22,7 @@ export async function sendTx(calls, chain) {
 
     // Estimate gas if not provided
     if (!call.gas) {
-      const estimated = await signer.estimateGas(txRequest);
+      const estimated = await signingWallet.estimateGas(txRequest);
       // add 40% buffer
 
 			// console.log("estimated", estimated);
@@ -39,7 +31,7 @@ export async function sendTx(calls, chain) {
     txRequest.gasLimit = call.gas;
 
     // Send and wait for confirmation
-    const txResponse = await signer.sendTransaction(txRequest);
+    const txResponse = await signingWallet.sendTransaction(txRequest);
     const receipt = await txResponse.wait();
     lastHash = receipt.hash;
   }
