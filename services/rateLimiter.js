@@ -116,7 +116,7 @@ export function wrapProviderSend(provider, { queueName } = {}) {
             if (task.method === 'eth_chainId' && typeof result === 'string') {
               chainIdHex = result;
             }
-            console.log('[RPC]', { method: task.method, ms: Date.now() - started });
+            // console.log('[RPC]', { method: task.method, ms: Date.now() - started });
             task.resolve(result);
           })
           .catch(err => {

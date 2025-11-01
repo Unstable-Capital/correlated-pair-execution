@@ -56,7 +56,10 @@ export function runWithLoggerContext({ prefix, stream }, fn) {
 export function createFileStream(filePath) {
   if (!filePath) return null;
   const dir = filePath.includes('/') ? filePath.slice(0, filePath.lastIndexOf('/')) : '.';
-  try { fs.mkdirSync(dir, { recursive: true }); } catch {}
+  try { fs.mkdirSync(dir, { recursive: true }); } catch {
+    console.error(`[Logger] Failed to create directory: ${dir}`);
+    process.exit(1);
+  }
   return fs.createWriteStream(filePath, { flags: 'a' });
 }
 

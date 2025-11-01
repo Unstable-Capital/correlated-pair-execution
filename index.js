@@ -38,6 +38,18 @@ function repeatToLength(value, length) {
   return out;
 }
 
+// Format program start timestamp for outermost folder: YYYYMMDD_HHMMSS
+function formatStartTimestamp(d = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  const yyyy = d.getFullYear();
+  const mm = pad(d.getMonth() + 1);
+  const dd = pad(d.getDate());
+  const hh = pad(d.getHours());
+  const mi = pad(d.getMinutes());
+  const ss = pad(d.getSeconds());
+  return `${yyyy}${mm}${dd}_${hh}${mi}${ss}`;
+}
+
 function parseWalletsFromEnv(requiredCount) {
   const raw = process.env.WALLETS_JSON || '[]';
   let parsed;
@@ -216,6 +228,12 @@ Examples:
 
 async function main() {
   const config = parseArgs();
+  // Establish outermost run directory using program start timestamp
+  const runRootDir = path.resolve(process.cwd(), formatStartTimestamp());
+  try { fs.mkdirSync(runRootDir, { recursive: true }); } catch {
+    console.error(`[Main] Failed to create run directory: ${runRootDir}`);
+    process.exit(1);
+  }
   
   // Initialize global rolling rate limiter for RPC/WS
   initRateLimiter({
@@ -327,18 +345,37 @@ async function main() {
       queueName: `runSignal-${i}`, // debouncing signal queue for each pair
     };
 
-    // START RUN WITH LOGGER CONTEXT
-    await runWithLoggerContext({ prefix: pairPrefix, stream: createFileStream(logFileArr[i]) }, async () => {
+    // Initialize token contracts to derive symbol-based paths
+    console.log(`[Pair ${i}] [Main] Initializing token contracts...`);
+    try {
+      cfg.tokenContracts = await initializeTokenContracts(cfg.token1, cfg.token2, cfg.signer);
+      console.log(`[Pair ${i}] [Main] Token contracts initialized: ${cfg.tokenContracts.token1Symbol}/${cfg.tokenContracts.token2Symbol}`);
+    } catch (error) {
+      console.error(`[Pair ${i}] [Main] Failed to initialize token contracts:`, error);
+      process.exit(1);
+    }
 
-      console.log(`[Main] Initializing token contracts...`);
-      try {
-        cfg.tokenContracts = await initializeTokenContracts(cfg.token1, cfg.token2, cfg.signer);
-        console.log(`[Main] Token contracts initialized: ${cfg.tokenContracts.token1Symbol}/${cfg.tokenContracts.token2Symbol}`);
-      } catch (error) {
-        console.error('[Main] Failed to initialize token contracts:', error);
-        process.exit(1);
-      }
+    // Create per-pair data directory under run root (timestamp/chain_token1_token2/data)
+    const pairFolder = `${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}`;
+    const dataDir = path.join(runRootDir, pairFolder, 'data');
+    try { fs.mkdirSync(dataDir, { recursive: true }); } catch {
+      console.error(`[Pair ${i}] [Main] Failed to create data directory: ${dataDir}`);
+      process.exit(1);
+    }
 
+    // Resolve optional log file path under run root (timestamp/chain_token1_token2/log/<basename>)
+    const maybeLogPath = logFileArr[i]
+      ? path.join(runRootDir, pairFolder, 'log', path.basename(logFileArr[i]))
+      : null;
+
+    // File names per pair within data directory
+    const baseSwapName = `${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}_swap.ndjson`;
+    cfg.swapFilePath = path.join(dataDir, baseSwapName);
+    cfg.cleanFilePath = path.join(dataDir, `${baseSwapName}_clean.ndjson`);
+    cfg.ratioFilePath = path.join(dataDir, `${baseSwapName}_ratio.txt`);
+
+    // Single logger context with stream if provided
+    await runWithLoggerContext({ prefix: pairPrefix, stream: createFileStream(maybeLogPath) }, async () => {
       try {
         console.log(`[Main] Initializing Aave contracts for ${cfg.chain}...`);
         const poolProxyAddress = address[cfg.chain].aave.poolProxy;
@@ -416,11 +453,6 @@ async function main() {
         }
       }
 
-      // File names per pair
-      cfg.swapFilePath = `univ3${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}.ndjson`;
-      cfg.cleanFilePath = `${cfg.swapFilePath}_clean.ndjson`;
-      cfg.ratioFilePath = `${cfg.swapFilePath}_ratio.txt`;
-
       let historicalSwaps;
       try {
         historicalSwaps = await fetchHistorical(
@@ -467,8 +499,7 @@ async function main() {
         executor.emit("newSwap", swap);
       }, cfg.poolAddress, cfg.chain);
 
-    // END RUN WITH LOGGER CONTEXT
-    });
+    }); // end single logger context
 
   }
 
