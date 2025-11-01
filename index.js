@@ -113,8 +113,8 @@ function parseArgs() {
 
     // signal/clean interval (seconds)
     binSize: null,
-    // per-pair log file paths (optional)
-    logFile: null,
+    // global log enable flag (applies to all pairs)
+    logFile: false,
     // per-pair wallet index (optional). Defaults to 0..N-1 when omitted
     walletIndex: null
   };
@@ -173,7 +173,8 @@ function parseArgs() {
         (config.binSize || (config.binSize = [])).push(parseInt(args[++i]));
         break;
       case '--log-file':
-        (config.logFile || (config.logFile = [])).push(args[++i]);
+        // boolean flag; enables logging for all pairs
+        config.logFile = true;
         break;
       case '--wallet-index':
         (config.walletIndex || (config.walletIndex = [])).push(parseInt(args[++i]));
@@ -199,6 +200,7 @@ Options:
   --rolling-rate-limit-num-request <n> Max requests allowed in the window (default: 15)
   --bin-size <sec>             Bin size in seconds (default: 60)
   --wallet-index <int>         Wallet index from WALLETS_JSON to use (repeat per pair)
+  --log-file                   Enable log files for all pairs
   --help                       Show this help message
 
 Examples:
@@ -264,7 +266,6 @@ async function main() {
   const lowPctArr  = repeatToLength(config.lowPercentile  ?? 5,  pairCount).map(Number);
   const binSizeArr = repeatToLength(config.binSize ?? 60, pairCount).map(Number);
   const requireLidoArr = repeatToLength(config.requireLido ?? false, pairCount).map(Boolean);
-  const logFileArr = repeatToLength(config.logFile ?? null, pairCount);
 
   // Resolve URLs and addresses for all chains
   for (let i = 0; i < pairCount; i++) {
@@ -364,9 +365,12 @@ async function main() {
     }
 
     // Resolve optional log file path under run root (timestamp/chain_token1_token2/log/<basename>)
-    const maybeLogPath = logFileArr[i]
-      ? path.join(runRootDir, pairFolder, 'log', path.basename(logFileArr[i]))
+    const maybeLogPath = config.logFile
+      ? path.join(runRootDir, pairFolder, 'log', `${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}_log.txt`)
       : null;
+    if (maybeLogPath) {
+      console.log(`[Pair ${i}] [Main] Logging to file: ${maybeLogPath}`);
+    }
 
     // File names per pair within data directory
     const baseSwapName = `${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}_swap.ndjson`;

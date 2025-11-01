@@ -32,11 +32,12 @@ function stringify(arg) {
 
 function write(level, ...args) {
   const ctx = als.getStore();
-  const line = `${ctx?.prefix ? ctx.prefix + ' ' : ''}${args.map(stringify).join(' ')}`;
+  const msg = args.map(stringify).join(' ');
   if (ctx?.stream && typeof ctx.stream.write === 'function') {
-    ctx.stream.write(`[${new Date().toISOString()}] ${line}\n`);
+    ctx.stream.write(`[${new Date().toISOString()}] ${msg}\n`); // omit ctx.prefix for files
   } else {
-    original[level](line);
+    const consoleLine = `${ctx?.prefix ? ctx.prefix + ' ' : ''}${msg}`; // include ctx.prefix for console
+    original[level](consoleLine);
   }
 }
 
