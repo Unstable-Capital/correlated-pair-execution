@@ -365,11 +365,26 @@ async function main() {
     }
 
     // Resolve optional log file path under run root (timestamp/chain_token1_token2/log/<basename>)
+    const logDir = path.join(runRootDir, pairFolder, 'log');
     const maybeLogPath = config.logFile
-      ? path.join(runRootDir, pairFolder, 'log', `${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}_log.txt`)
+      ? path.join(logDir, `${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}_log.txt`)
       : null;
     if (maybeLogPath) {
+      try { fs.mkdirSync(logDir, { recursive: true }); } catch {}
       console.log(`[Pair ${i}] [Main] Logging to file: ${maybeLogPath}`);
+    }
+
+    // Prepare RPC CSV streams if logging is enabled
+    let rpcStream = null;
+    let rpcErrStream = null;
+    if (config.logFile) {
+      try { fs.mkdirSync(logDir, { recursive: true }); } catch {}
+      const rpcPath = path.join(logDir, `${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}_rpc.csv`);
+      const rpcErrPath = path.join(logDir, `${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}_rpc_err.csv`);
+      if (!fs.existsSync(rpcPath)) fs.writeFileSync(rpcPath, 'method,ms\n', 'utf8'); // CSV header for logging successful RPC calls
+      if (!fs.existsSync(rpcErrPath)) fs.writeFileSync(rpcErrPath, 'method,ms,err\n', 'utf8'); // CSV header for logging RPC errors
+      rpcStream = fs.createWriteStream(rpcPath, { flags: 'a' });
+      rpcErrStream = fs.createWriteStream(rpcErrPath, { flags: 'a' });
     }
 
     // File names per pair within data directory
@@ -379,7 +394,7 @@ async function main() {
     cfg.ratioFilePath = path.join(dataDir, `${baseSwapName}_ratio.txt`);
 
     // Single logger context with stream if provided
-    await runWithLoggerContext({ prefix: pairPrefix, stream: createFileStream(maybeLogPath) }, async () => {
+    await runWithLoggerContext({ prefix: pairPrefix, stream: createFileStream(maybeLogPath), rpcStream, rpcErrStream }, async () => {
       try {
         console.log(`[Main] Initializing Aave contracts for ${cfg.chain}...`);
         const poolProxyAddress = address[cfg.chain].aave.poolProxy;

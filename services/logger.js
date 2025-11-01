@@ -50,8 +50,12 @@ export function installConsoleIntercept() {
   installed = true;
 }
 
-export function runWithLoggerContext({ prefix, stream }, fn) {
-  return als.run({ prefix, stream }, fn);
+export function runWithLoggerContext(ctx, fn) {
+  return als.run(ctx, fn);
+}
+
+export function getLoggerContext() {
+  return als.getStore();
 }
 
 export function createFileStream(filePath) {
