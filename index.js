@@ -23,21 +23,6 @@ import { initRateLimiter } from './services/rateLimiter.js';
 import { checkPosition } from "./services/utils.js";
 import { installConsoleIntercept, runWithLoggerContext, createFileStream } from './services/logger.js';
 
-// Helpers for multi-pair orchestration
-function toArray(x) {
-  return Array.isArray(x) ? x : (x == null ? [] : [x]);
-}
-
-function repeatToLength(value, length) {
-  const arr = Array.isArray(value) ? value : [value];
-  if (arr.length === 0) return Array.from({ length }, () => undefined);
-  if (arr.length === length) return arr;
-  // Repeat last value to match length
-  const out = [];
-  for (let i = 0; i < length; i++) out.push(arr[Math.min(i, arr.length - 1)]);
-  return out;
-}
-
 // Format program start timestamp for outermost folder: YYYYMMDD_HHMMSS
 function formatStartTimestamp(d = new Date()) {
   const pad = (n) => String(n).padStart(2, '0');
@@ -84,123 +69,211 @@ function parseWalletsFromEnv(requiredCount) {
   return wallets;
 }
 
+// ---- Required keys and CSV header mapping ----
+const REQUIRED_KEYS = [
+  'chain','token1','token2','poolAddress','timeWindowDays','highPercentile','lowPercentile','binSize','walletIndex',
+  'requireLido','safetyMarginPercent','roundingMarginPercent','targetNumTrades','approveToken','rollingRateLimitPeriodSec','rollingRateLimitNumRequest','logFile'
+];
+
+// ---- CSV utilities / parsers ----
+function parseBool(value, fieldName) {
+  const v = String(value).trim().toLowerCase();
+  if (v === 'true') return true;
+  if (v === 'false') return false;
+  console.error(`[Main] ${fieldName} must be either true or false (got: ${value})`);
+  process.exit(1);
+}
+
+function parseCsvLine(line) {
+  const out = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (i + 1 < line.length && line[i + 1] === '"') { cur += '"'; i++; } else { inQuotes = false; }
+      } else { cur += ch; }
+    } else {
+      if (ch === ',') { out.push(cur); cur = ''; }
+      else if (ch === '"') { inQuotes = true; }
+      else { cur += ch; }
+    }
+  }
+  out.push(cur);
+  return out.map(s => s.trim());
+}
+
+// Convert CSV file into the provided config arrays (parse only; validation is in parseValidateArgs)
+function csvToConfig(config, csvPath) {
+  const full = path.resolve(process.cwd(), csvPath || 'config.csv');
+  if (!fs.existsSync(full)) {
+    console.error(`[Main] --config-csv enabled but file not found: ${full}`);
+    process.exit(1);
+  }
+  const content = fs.readFileSync(full, 'utf8');
+  const lines = content.split(/\r?\n/).filter(l => l.trim() !== '');
+  if (lines.length === 0) { console.error('[Main] config.csv is empty'); process.exit(1); }
+  const header = parseCsvLine(lines[0]).map(h => h.trim());
+  const rows = lines.slice(1).map(parseCsvLine);
+  // Normalize row widths
+  const width = header.length;
+  for (const r of rows) { if (r.length !== width) { console.error('[Main] config.csv rows must match header width'); process.exit(1); } }
+
+  // Supported columns map to CLI names
+  const colIdx = Object.fromEntries(header.map((h, i) => [h, i]));
+  function col(name) {
+    const idx = (colIdx[name] ?? -1);
+    if (idx === -1) {
+      console.error(`[Main] config.csv missing required column: ${name}`);
+      process.exit(1);
+    }
+    return idx;
+  }
+
+  // push directly into provided config arrays (mirrors CLI route)
+  for (let rowIdx = 0; rowIdx < rows.length; rowIdx++) {
+    const r = rows[rowIdx];
+    config.chain.push(r[col('chain')]);
+    config.token1.push(r[col('token1')]);
+    config.token2.push(r[col('token2')]);
+    config.poolAddress.push(r[col('poolAddress')]);
+    config.timeWindowDays.push(Number(r[col('timeWindowDays')]));
+    config.highPercentile.push(Number(r[col('highPercentile')]));
+    config.lowPercentile.push(Number(r[col('lowPercentile')]));
+    config.binSize.push(Number(r[col('binSize')]));
+    config.walletIndex.push(Number(r[col('walletIndex')]));
+    try { config.requireLido.push(parseBool(r[col('requireLido')], 'requireLido')); } catch { console.error(`[Main] Invalid boolean at row ${rowIdx + 2} for require-lido`); process.exit(1); }
+    config.safetyMarginPercent.push(Number(r[col('safetyMarginPercent')]));
+    config.roundingMarginPercent.push(Number(r[col('roundingMarginPercent')]));
+    config.targetNumTrades.push(Number(r[col('targetNumTrades')]));
+    try { config.approveToken.push(parseBool(r[col('approveToken')], 'approveToken')); } catch { console.error(`[Main] Invalid boolean at row ${rowIdx + 2} for approve-token`); process.exit(1); }
+    config.rollingRateLimitPeriodSec.push(Number(r[col('rollingRateLimitPeriodSec')]));
+    config.rollingRateLimitNumRequest.push(Number(r[col('rollingRateLimitNumRequest')]));
+    try { config.logFile.push(parseBool(r[col('logFile')], 'logFile')); } catch { console.error(`[Main] Invalid boolean at row ${rowIdx + 2} for log-file`); process.exit(1); }
+  }
+}
+
+// Convert config arrays to CSV string
+function configToCsv(resolved) {
+  const header = REQUIRED_KEYS;
+  const lines = [header.join(',')];
+  const n = resolved.chain.length;
+  for (let i = 0; i < n; i++) {
+    const row = REQUIRED_KEYS.map(k => String(resolved[k][i]));
+    lines.push(row.join(','));
+  }
+  return lines.join(os.EOL) + os.EOL;
+}
+
 // where we persist our history
 const LIDO_FILE = process.env.LIDO_FILE || path.join(__dirname, "lidoHistory.ndjson");
 
 // CLI argument parsing
-function parseArgs() {
+function parseValidateArgs() {
   const args = process.argv.slice(2);
   const config = {
-    chain: null,
-    // arrays for multi-pair; single values are promoted to 1-length arrays
-    token1: null,
-    token2: null,
-    requireLido: false,
-    poolAddress: null,
-    timeWindowDays: 7,
-    highPercentile: null,
-    lowPercentile: null,
-    approveToken: false,
-
-    safetyMarginPercent: 2.0,
-    roundingMarginPercent: 0.1,
-    // number of leverage cycles used to derive target LTV
-    targetNumTrades: 3,
-
-    // rate limit defaults
-    rollingRateLimitPeriodSec: 1,
-    rollingRateLimitNumRequest: 15,
-
-    // signal/clean interval (seconds)
-    binSize: null,
-    // global log enable flag (applies to all pairs)
-    logFile: false,
-    // per-pair wallet index (optional). Defaults to 0..N-1 when omitted
-    walletIndex: null
+    chain: [], token1: [], token2: [], poolAddress: [],
+    timeWindowDays: [], highPercentile: [], lowPercentile: [], binSize: [], walletIndex: [],
+    requireLido: [], safetyMarginPercent: [], roundingMarginPercent: [], targetNumTrades: [],
+    approveToken: [], rollingRateLimitPeriodSec: [], rollingRateLimitNumRequest: [], logFile: [],
+    // read config from CSV file (global)
+    configCsv: false,
+    configCsvPath: 'config.csv',
+    // derived values
+    provider: [], wallet: [],
   };
 
   for (let i = 0; i < args.length; i++) {
     switch (args[i]) {
+      case '--config-csv':
+        config.configCsv = true;
+        // Optional custom path: --config-csv <path>
+        if (args[i + 1] && !args[i + 1].startsWith('--')) { config.configCsvPath = args[++i]; }
+        break;
       case '--chain':
-        (config.chain || (config.chain = [])).push(args[++i]);
+        config.chain.push(args[++i]);
         break;
       case '--token1':
-        (config.token1 || (config.token1 = [])).push(args[++i]);
+        config.token1.push(args[++i]);
         break;
       case '--token2':
-        (config.token2 || (config.token2 = [])).push(args[++i]);
+        config.token2.push(args[++i]);
         break;
       case '--require-lido':
-        // boolean flag; repeat per pair to enable. Does not consume a value.
-        (config.requireLido || (config.requireLido = [])).push(true);
+        {
+          const v = args[++i];
+          config.requireLido.push(parseBool(v, '--require-lido'));
+        }
         break;
       case '--pool-address':
-        (config.poolAddress || (config.poolAddress = [])).push(args[++i]);
+    config.poolAddress.push(args[++i]);
         break;
-      case '--time-window':
-        config.timeWindowDays = parseInt(args[++i]);
+      case '--time-window-days':
+        config.timeWindowDays.push(Number(args[++i]));
         break;
       case '--high-percentile':
-        (config.highPercentile || (config.highPercentile = [])).push(parseInt(args[++i]));
+        config.highPercentile.push(Number(args[++i]));
         break;
       case '--low-percentile':
-        (config.lowPercentile || (config.lowPercentile = [])).push(parseInt(args[++i]));
+        config.lowPercentile.push(Number(args[++i]));
         break;
-      case '--safety-margin':
-        // percent value, e.g., 2 for 2%.
-        // Note that tradingLTV = min(liquidationLTV - safetyMargin, borrowLTV - roundingMargin), basically ensuring safety while borrowing the closest to the maximum allowed LTV (after a rounding margin)
-        config.safetyMarginPercent = parseFloat(args[++i]);
+      case '--safety-margin-percent':
+        config.safetyMarginPercent.push(Number(args[++i]));
         break;
-      case '--rounding-margin':
-        // percent value, e.g., 0.1 for 0.1%
-        config.roundingMarginPercent = parseFloat(args[++i]);
+      case '--rounding-margin-percent':
+        config.roundingMarginPercent.push(Number(args[++i]));
         break;
       case '--target-num-trades':
-        config.targetNumTrades = parseInt(args[++i]);
+        config.targetNumTrades.push(Number(args[++i]));
         break;
       case '--approve-token':
-        // presence of flag enables one-shot approve behavior during swaps (legacy). Default false keeps pre-approval mode.
-        config.approveToken = true;
+        {
+          const v = args[++i];
+          config.approveToken.push(parseBool(v, '--approve-token'));
+        }
         break;
-      case '--rolling-rate-limit-period':
-        // seconds (float accepted)
-        config.rollingRateLimitPeriodSec = parseFloat(args[++i]);
+      case '--rolling-rate-limit-period-sec':
+        config.rollingRateLimitPeriodSec.push(Number(args[++i]));
         break;
       case '--rolling-rate-limit-num-request':
-        config.rollingRateLimitNumRequest = parseInt(args[++i]);
+        config.rollingRateLimitNumRequest.push(Number(args[++i]));
         break;
       case '--bin-size':
-        (config.binSize || (config.binSize = [])).push(parseInt(args[++i]));
+        config.binSize.push(Number(args[++i]));
         break;
       case '--log-file':
-        // boolean flag; enables logging for all pairs
-        config.logFile = true;
+        {
+          const v = args[++i];
+          config.logFile.push(parseBool(v, '--log-file'));
+        }
         break;
       case '--wallet-index':
-        (config.walletIndex || (config.walletIndex = [])).push(parseInt(args[++i]));
+        config.walletIndex.push(Number(args[++i]));
         break;
       case '--help':
         console.log(`
 Usage: node index.js [options]
 
 Options:
-  --chain <chain>              Chain to use (default: mainnet)
-  --token1 <address>           First token address (required)
-  --token2 <address>           Second token address (required)
-  --pool-address <address>     Uniswap pool address (required)
-  --require-lido               Require Lido functionality (default: false)
-  --time-window <days>         Time window for signal calculation (default: 7)
-  --high-percentile <number>   High percentile threshold (default: 95)
-  --low-percentile <number>    Lower percentile threshold (default: 5)
-  --safety-margin <percent>    Safety buffer subtracted from liquidation LTV (default: 2.0)
-  --rounding-margin <percent>  Rounding buffer subtracted from collateral LTV (default: 0.1)
-  --target-num-trades <int>    Number of leverage cycles to derive target LTV (default: 3)
-  --approve-token             Approve per-swap (legacy behavior). Default: pre-approve at startup (false)
-  --rolling-rate-limit-period <sec>    Rolling window in seconds for RPC/WS limiter (default: 1)
-  --rolling-rate-limit-num-request <n> Max requests allowed in the window (default: 15)
-  --bin-size <sec>             Bin size in seconds (default: 60)
-  --wallet-index <int>         Wallet index from WALLETS_JSON to use (repeat per pair)
-  --log-file                   Enable log files for all pairs
+  --chain <chain>                               Chain to use (repeat per pair)
+  --token1 <address>                            First token address (repeat per pair)
+  --token2 <address>                            Second token address (repeat per pair)
+  --pool-address <address>                      Uniswap pool address (repeat per pair)
+  --time-window <days>                          Time window for signal calculation (repeat per pair)
+  --high-percentile <number>                    High percentile threshold (repeat per pair)
+  --low-percentile <number>                     Lower percentile threshold (repeat per pair)
+  --safety-margin <percent>                     Safety buffer below liquidation LTV (repeat per pair)
+  --rounding-margin <percent>                   Rounding buffer below collateral LTV (repeat per pair)
+  --target-num-trades <int>                     Leverage cycles to derive target LTV (repeat per pair)
+  --approve-token <true|false>                  Approve per-swap (repeat per pair)
+  --require-lido <true|false>                   Require Lido functionality (repeat per pair)
+  --rolling-rate-limit-period <sec>             RPC limiter window (repeat per pair; must all match)
+  --rolling-rate-limit-num-request <n>          RPC limiter max requests (repeat per pair; must all match)
+  --bin-size <sec>                              Bin size in seconds (repeat per pair)
+  --wallet-index <int>                          Wallet index from WALLETS_JSON (repeat per pair)
+  --log-file <true|false>                       Enable per-pair log file (repeat per pair)
+  --config-csv [path]          Read pairs from CSV (default: ./config.csv); no other args allowed
   --help                       Show this help message
 
 Examples:
@@ -215,61 +288,59 @@ Examples:
                 --chain base     --wallet-index 0 --token1 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --token2 0x4200000000000000000000000000000000000006 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --high-percentile 60 --low-percentile 40 --bin-size 120
         `);
         process.exit(0);
-        break;
     }
   }
 
   // Validate required arguments
-  if (!config.chain || !config.token1 || !config.token2 || !config.poolAddress) {
-    console.error('Error: --chain, --token1, --token2, and --pool-address are required');
-    process.exit(1);
+  if (config.configCsv) {
+    // Guard: no other args should be provided with --config-csv
+    const otherProvided = REQUIRED_KEYS.some(k => Array.isArray(config[k]) && config[k].length > 0);
+    if (otherProvided) {
+      console.error('Error: When using --config-csv, no other configuration flags may be provided.');
+      process.exit(1);
+    }
+    csvToConfig(config, config.configCsvPath);
   }
 
-  return config;
-}
-
-async function main() {
-  const config = parseArgs();
-  // Establish outermost run directory using program start timestamp
-  const runRootDir = path.resolve(process.cwd(), formatStartTimestamp());
-  try { fs.mkdirSync(runRootDir, { recursive: true }); } catch {
-    console.error(`[Main] Failed to create run directory: ${runRootDir}`);
-    process.exit(1);
-  }
-  
-  // Initialize global rolling rate limiter for RPC/WS
-  initRateLimiter({
-    periodMs: Math.max(1, Math.round((config.rollingRateLimitPeriodSec || 1) * 1000)),
-    maxInPeriod: Math.max(1, Number(config.rollingRateLimitNumRequest || 15))
-  });
-
-  // Install pair-aware console logger
-  installConsoleIntercept();
-
-  // Parse multi-pair arguments
-  const chainArr = toArray(config.chain);
-  const token1Arr = toArray(config.token1);
-  const token2Arr = toArray(config.token2);
-  const poolArr   = toArray(config.poolAddress);
-  const pairCount = Math.max(chainArr.length, token1Arr.length, token2Arr.length, poolArr.length);
-  if (!(pairCount > 0)) {
-    console.error('Error: at least one set of --chain, --token1, --token2, --pool-address is required');
-    process.exit(1);
-  }
-  if (chainArr.length !== pairCount || token1Arr.length !== pairCount || token2Arr.length !== pairCount || poolArr.length !== pairCount) {
-    console.error('Error: --chain, --token1, --token2, and --pool-address must have the same number of entries');
-    process.exit(1);
+  // Common required arrays check (applies to both CLI and CSV)
+  const commonLength = config[REQUIRED_KEYS[0]].length;
+  for (const k of REQUIRED_KEYS) {
+    const arr = config[k];
+    if (!Array.isArray(arr) || arr.length === 0) {
+      console.error(`Error: --${k} is required and must be provided per pair`); process.exit(1);
+    }
+    if (arr.length !== commonLength) {
+      console.error('Error: All repeated arguments must have the same number of entries'); process.exit(1);
+    }
   }
 
-  // Expand per-pair options, repeating last provided value when shorter
-  const highPctArr = repeatToLength(config.highPercentile ?? 95, pairCount).map(Number);
-  const lowPctArr  = repeatToLength(config.lowPercentile  ?? 5,  pairCount).map(Number);
-  const binSizeArr = repeatToLength(config.binSize ?? 60, pairCount).map(Number);
-  const requireLidoArr = repeatToLength(config.requireLido ?? false, pairCount).map(Boolean);
+  // Numeric and boolean validations
+  function ensureAll(arr, pred, msg) { if (!arr.every(pred)) { console.error(msg); process.exit(1); } }
+  ensureAll(config.timeWindowDays, v => Number.isFinite(v) && v > 0, 'Error: time-window must be positive numbers');
+  ensureAll(config.highPercentile, v => Number.isFinite(v), 'Error: high-percentile must be numbers');
+  ensureAll(config.lowPercentile, v => Number.isFinite(v), 'Error: low-percentile must be numbers');
+  ensureAll(config.binSize, v => Number.isFinite(v) && v > 0, 'Error: bin-size must be positive numbers');
+  ensureAll(config.walletIndex, v => Number.isInteger(v) && v >= 0, 'Error: wallet-index must be non-negative integers');
+  ensureAll(config.safetyMarginPercent, v => Number.isFinite(v), 'Error: safety-margin must be numbers');
+  ensureAll(config.roundingMarginPercent, v => Number.isFinite(v), 'Error: rounding-margin must be numbers');
+  ensureAll(config.targetNumTrades, v => Number.isInteger(v) && v > 0, 'Error: target-num-trades must be positive integers');
+  ensureAll(config.rollingRateLimitPeriodSec, v => Number.isFinite(v) && v > 0, 'Error: rolling-rate-limit-period must be positive numbers');
+  ensureAll(config.rollingRateLimitNumRequest, v => Number.isInteger(v) && v > 0, 'Error: rolling-rate-limit-num-request must be positive integers');
+  ensureAll(config.requireLido, v => typeof v === 'boolean', 'Error: require-lido must be true/false');
+  ensureAll(config.approveToken, v => typeof v === 'boolean', 'Error: approve-token must be true/false');
+  ensureAll(config.logFile, v => typeof v === 'boolean', 'Error: log-file must be true/false');
+
+  // Enforce rolling rate limiter identical across pairs
+  const rlPeriodArrPA = config.rollingRateLimitPeriodSec.map(Number);
+  const rlMaxArrPA = config.rollingRateLimitNumRequest.map(Number);
+  if (!rlPeriodArrPA.every(v => v === rlPeriodArrPA[0]) || !rlMaxArrPA.every(v => v === rlMaxArrPA[0])) {
+    console.error('Error: rolling-rate-limit-period and rolling-rate-limit-num-request must be identical across all pairs');
+    process.exit(1);
+  }
 
   // Resolve URLs and addresses for all chains
-  for (let i = 0; i < pairCount; i++) {
-    const chain = chainArr[i];
+  for (let i = 0; i < config.chain.length; i++) {
+    const chain = config.chain[i];
     if (!rpcUrl[chain]) {
       console.error(`[Main] Missing RPC URL for chain ${chain}`);
       process.exit(1);
@@ -289,29 +360,25 @@ async function main() {
   }
 
   // Provider array for all pairs (shared rate limiting RPC queue via wrap)
-  const providerArr = chainArr.map(chain => new JsonRpcProvider(rpcUrl[chain]));
-  providerArr.forEach(provider => wrapProviderSend(provider, { queueName: "default" }));
+  config.provider = config.chain.map(chain => new JsonRpcProvider(rpcUrl[chain]));
+  config.provider.forEach(provider => wrapProviderSend(provider, { queueName: "default" }));
 
-  // Wallets and selection
+  // Validate wallet index
   const wallets = parseWalletsFromEnv();
-  const walletIndexArr = (config.walletIndex && config.walletIndex.length > 0)
-    ? repeatToLength(config.walletIndex.map(Number), pairCount)
-    : Array.from({ length: pairCount }, (_, i) => i);
-
-  // Validate wallet indices
-  if (walletIndexArr.some(idx => !Number.isInteger(idx) || idx < 0)) {
+  if (config.walletIndex.some(idx => !Number.isInteger(idx) || idx < 0)) {
     console.error('[Main] Invalid --wallet-index: must be non-negative integers');
     process.exit(1);
   }
-  const maxWalletIndex = Math.max(...walletIndexArr);
+  const maxWalletIndex = Math.max(...config.walletIndex);
   if (Number.isFinite(maxWalletIndex) && (maxWalletIndex + 1 > wallets.length)) {
     console.error(`[Main] Wallet index out of range: max index ${maxWalletIndex}, available wallets ${wallets.length}`);
     process.exit(1);
   }
+
   // Ensure no duplicate (chain, index) combinations
   const seenCombo = new Set();
-  for (let i = 0; i < pairCount; i++) {
-    const key = `${chainArr[i]}|${walletIndexArr[i]}`;
+  for (let i = 0; i < config.chain.length; i++) {
+    const key = `${config.chain[i]}|${config.walletIndex[i]}`;
     if (seenCombo.has(key)) {
       console.error(`[Main] Duplicate (chain, walletIndex) not allowed: ${key}`);
       process.exit(1);
@@ -319,30 +386,65 @@ async function main() {
     seenCombo.add(key);
   }
 
-  const walletArr = walletIndexArr.map((wIdx, i) => new Wallet(wallets[wIdx].sk, providerArr[i]));
+  // After validating wallet index, construct and save Wallet objects
+  config.wallet = config.walletIndex.map((wIdx, i) => new Wallet(wallets[wIdx].sk, config.provider[i]));
+
+  return config;
+}
+
+async function main() {
+  const config = parseValidateArgs();
+  const pairCount = config.chain.length; // already validated to be of equal length for all arguments
+
+  // Establish outermost run directory using program start timestamp
+  const runRootDir = path.resolve(process.cwd(), formatStartTimestamp());
+  try { fs.mkdirSync(runRootDir, { recursive: true }); } catch {
+    console.error(`[Main] Failed to create run directory: ${runRootDir}`);
+    process.exit(1);
+  }
+
+  // Write resolved config CSV (provided + defaults)
+  try {
+    const csv = configToCsv(config);
+    const outPath = path.join(runRootDir, `${formatStartTimestamp()}_config.csv`);
+    fs.writeFileSync(outPath, csv, 'utf8');
+    console.log(`[Main] Wrote resolved config CSV to ${outPath}`);
+  } catch (e) {
+    console.error('[Main] Failed to write resolved config CSV:', e);
+    process.exit(1);
+  }
+
+  // Initialize global rolling rate limiter for RPC/WS
+  const rlPeriodMs = Math.max(1, Math.round(Number(config.rollingRateLimitPeriodSec[0]) * 1000)); // already validated to be identical across pairs
+  const rlMax = Math.max(1, Number(config.rollingRateLimitNumRequest[0])); // already validated to be identical across pairs
+  initRateLimiter({ periodMs: rlPeriodMs, maxInPeriod: rlMax });
+  
+  // Install pair-aware console logger
+  installConsoleIntercept();
 
   async function runPair(i) {
     const pairPrefix = `[Pair ${i}]`;
 
     const cfg = {
       chain: config.chain[i],
-      pk: walletArr[i].address,
-      signer: walletArr[i],
-      token1: token1Arr[i],
-      token2: token2Arr[i],
-      requireLido: Boolean(requireLidoArr[i]),
-      poolAddress: poolArr[i],
-      timeWindowDays: config.timeWindowDays,
-      highPercentile: highPctArr[i],
-      lowPercentile: lowPctArr[i],
-      approveToken: config.approveToken,
-      safetyMarginPercent: config.safetyMarginPercent,
-      roundingMarginPercent: config.roundingMarginPercent,
-      targetNumTrades: config.targetNumTrades,
-      rollingRateLimitPeriodSec: config.rollingRateLimitPeriodSec,
-      rollingRateLimitNumRequest: config.rollingRateLimitNumRequest,
-      binSize: binSizeArr[i],
-      binOffsetSec: Math.floor((Number(binSizeArr[i]) || 60) / pairCount * i) % (Number(binSizeArr[i]) || 60),
+      pk: config.wallet[i].address,
+      signer: config.wallet[i],
+      token1: config.token1[i],
+      token2: config.token2[i],
+      requireLido: config.requireLido[i],
+      poolAddress: config.poolAddress[i],
+      timeWindowDays: config.timeWindowDays[i],
+      highPercentile: config.highPercentile[i],
+      lowPercentile: config.lowPercentile[i],
+      approveToken: config.approveToken[i],
+      safetyMarginPercent: config.safetyMarginPercent[i],
+      roundingMarginPercent: config.roundingMarginPercent[i],
+      targetNumTrades: config.targetNumTrades[i],
+      rollingRateLimitPeriodSec: config.rollingRateLimitPeriodSec[i],
+      rollingRateLimitNumRequest: config.rollingRateLimitNumRequest[i],
+      binSize: config.binSize[i],
+      binOffsetSec: Math.floor((config.binSize[i] || 60) / pairCount * i) % (config.binSize[i] || 60),
+      logFile: config.logFile[i],
       queueName: `runSignal-${i}`, // debouncing signal queue for each pair
     };
 
@@ -366,7 +468,7 @@ async function main() {
 
     // Resolve optional log file path under run root (timestamp/chain_token1_token2/log/<basename>)
     const logDir = path.join(runRootDir, pairFolder, 'log');
-    const maybeLogPath = config.logFile
+    const maybeLogPath = cfg.logFile
       ? path.join(logDir, `${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}_log.txt`)
       : null;
     if (maybeLogPath) {
@@ -377,7 +479,7 @@ async function main() {
     // Prepare RPC CSV streams if logging is enabled
     let rpcStream = null;
     let rpcErrStream = null;
-    if (config.logFile) {
+    if (cfg.logFile) {
       try { fs.mkdirSync(logDir, { recursive: true }); } catch {}
       const rpcPath = path.join(logDir, `${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}_rpc.csv`);
       const rpcErrPath = path.join(logDir, `${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}_rpc_err.csv`);

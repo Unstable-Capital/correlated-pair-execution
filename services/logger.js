@@ -67,5 +67,3 @@ export function createFileStream(filePath) {
   }
   return fs.createWriteStream(filePath, { flags: 'a' });
 }
-
-

@@ -1,0 +1,1 @@
+chain,token1,token2,poolAddress,timeWindowDays,highPercentile,lowPercentile,binSize,walletIndex,requireLido,safetyMarginPercent,roundingMarginPercent,targetNumTrades,approveToken,rollingRateLimitPeriodSec,rollingRateLimitNumRequest,logFile
