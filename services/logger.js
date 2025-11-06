@@ -10,7 +10,7 @@ const original = {
   error: console.error.bind(console)
 };
 
-function stringify(arg) {
+export function stringify(arg) {
   if (typeof arg === 'string') return arg;
   if (arg instanceof Error) {
     const out = {
@@ -66,4 +66,41 @@ export function createFileStream(filePath) {
     process.exit(1);
   }
   return fs.createWriteStream(filePath, { flags: 'a' });
+}
+
+// ============ Stream helpers ============
+export function logTrade(...args) {
+  try {
+    const ctx = als.getStore();
+    if (ctx?.tradeStream && typeof ctx.tradeStream.write === 'function') {
+      const msg = args.map(stringify).join(' ');
+      ctx.tradeStream.write(`[${new Date().toISOString()}] ${msg}\n`);
+    }
+  } catch (_) {
+    // best-effort, never throw
+  }
+}
+
+export function logRpc(method, ms) {
+  try {
+    const ctx = als.getStore();
+    if (ctx?.rpcStream && typeof ctx.rpcStream.write === 'function') {
+      ctx.rpcStream.write(`${method},${ms}\n`);
+    }
+  } catch (_) {
+    // best-effort, never throw
+  }
+}
+
+export function logRpcErr(method, ms, err) {
+  try {
+    const ctx = als.getStore();
+    if (ctx?.rpcErrStream && typeof ctx.rpcErrStream.write === 'function') {
+      const full = stringify(err);
+      const escaped = `"${String(full).replace(/"/g, '""')}"`; // CSV-escape quotes
+      ctx.rpcErrStream.write(`${method},${ms},${escaped}\n`);
+    }
+  } catch (_) {
+    // best-effort, never throw
+  }
 }

@@ -4,6 +4,7 @@ import { chainId } from "../config/chainIdConfig.js";
 import { aavePoolProxyImplAbi, erc20Abi, aaveAddressesProviderAbi, aavePoolDataProviderAbi, aavePriceOracleAbi } from "../config/rpcConfig.js";
 import { executeSwap } from "../aggregator/swapUtils.js";
 import { retry } from "../services/retry.js";
+import { logTrade } from "../services/logger.js";
 
 /**
  * Initialize Aave contracts for a given pool proxy address
@@ -102,6 +103,8 @@ export async function aaveSupply({
   signingAavePool,
   amount,
   assetDecimals,
+  priceUsd,
+  tokenSymbol,
   approve = true,
   referralCode = 0
 }) {
@@ -138,7 +141,10 @@ export async function aaveSupply({
     console.log('[Aave Supply] Supply confirmed in block:', supplyReceipt.blockNumber);
     lastHash = supplyReceipt.hash;
 
-    console.log('[Aave Supply] Aave supply completed successfully!');
+    const usd = (Number(amount) * Number(priceUsd)).toFixed(2);
+    const msg = `[Aave Supply] ${amount} ${tokenSymbol} ($${usd}) supplied`;
+    console.log(msg);
+    logTrade(msg);
     return lastHash;
     
   } catch (error) {
@@ -160,6 +166,8 @@ export async function aaveWithdraw({
   signingAavePool,
   amount,
   assetDecimals,
+  priceUsd,
+  tokenSymbol,
   to = null
 }) {
   // Default to signer address if no 'to' address specified
@@ -194,7 +202,11 @@ export async function aaveWithdraw({
     console.log('[Aave Withdraw] Withdrawal confirmed in block:', withdrawReceipt.blockNumber);
     lastHash = withdrawReceipt.hash;
 
-    console.log('[Aave Withdraw] Aave withdrawal completed successfully!');
+    const isMax = amount === 'max' || amount === 'MAX';
+    const usd = !isMax ? (Number(amount) * Number(priceUsd)).toFixed(2) : 'unknown';
+    const msg = `[Aave Withdraw] ${amount} ${tokenSymbol} ($${usd}) withdrawn`;
+    console.log(msg);
+    logTrade(msg);
     return withdrawReceipt.hash;
     
   } catch (error) {
@@ -218,6 +230,8 @@ export async function aaveBorrow({
   signingAavePool,
   amount,
   assetDecimals,
+  priceUsd,
+  tokenSymbol,
   interestRateMode = 2, // TODO: is 1 for stable and 2 for variable? Need to understand this better
   referralCode = 0,
   onBehalfOf = null
@@ -247,7 +261,10 @@ export async function aaveBorrow({
     console.log('[Aave Borrow] Borrow confirmed in block:', borrowReceipt.blockNumber);
     lastHash = borrowReceipt.hash;
 
-    console.log('[Aave Borrow] Aave borrow completed successfully!');
+    const usd = (Number(amount) * Number(priceUsd)).toFixed(2);
+    const msg = `[Aave Borrow] ${amount} ${tokenSymbol} ($${usd}) borrowed`;
+    console.log(msg);
+    logTrade(msg);
     return borrowReceipt.hash;
     
   } catch (error) {
@@ -271,6 +288,8 @@ export async function aaveRepay({
   signingAavePool,
   amount = "max", // Default to max repayment
   assetDecimals,
+  priceUsd,
+  tokenSymbol,
   interestRateMode = 2, // 1 = stable, 2 = variable
   onBehalfOf = null,
   approve = true
@@ -322,7 +341,11 @@ export async function aaveRepay({
     console.log('[Aave Repay] Repay confirmed in block:', repayReceipt.blockNumber);
     lastHash = repayReceipt.hash;
 
-    console.log('[Aave Repay] Aave repayment completed successfully!');
+    const isMax = amount === 'max' || amount === 'MAX';
+    const usd = !isMax ? (Number(amount) * Number(priceUsd)).toFixed(2) : 'unknown';
+    const msg = `[Aave Repay] ${amount} ${tokenSymbol} ($${usd}) repaid`;
+    console.log(msg);
+    logTrade(msg);
     return repayReceipt.hash;
     
   } catch (error) {
@@ -396,24 +419,29 @@ export async function leverage({
       console.log(`[Leverage] Already at or above trading LTV (${((currentDebtValueUsd / collateralValueUsd) * 100).toFixed(1)}%). No additional borrowing needed.`);
 
       // Swap any borrow tokens in wallet to target (collateral) token
-      const borrowWalletBalance = ethers.parseUnits(
-        isToken1Target ? positionData.token2Balance : positionData.token1Balance,
-        borrowDecimals
-      );
-      if (borrowWalletBalance > 0n) {
-        const borrowWalletBalanceHuman = ethers.formatUnits(borrowWalletBalance, borrowDecimals);
+      const borrowWalletBalanceHuman = isToken1Target ? positionData.token2Balance : positionData.token1Balance; // already human-readable
+      const borrowWalletBalanceWei = ethers.parseUnits(borrowWalletBalanceHuman, borrowDecimals);
+      if (borrowWalletBalanceWei > 0n) {
         console.log(`[Leverage] Found ${borrowWalletBalanceHuman} ${borrowSymbol} in wallet. Swapping to ${targetSymbol}...`);
         await executeSwap(
           chain,
           borrowTokenAddress,
           targetTokenAddress,
-          borrowWalletBalance.toString(),
+          borrowWalletBalanceWei.toString(),
           userAddress,
           signingWallet,
           aggregator,
           slippage,
           false,
-          approveToken
+          approveToken,
+          {
+            fromSymbol: borrowSymbol,
+            toSymbol: targetSymbol,
+            fromDecimals: borrowDecimals,
+            toDecimals: targetDecimals,
+            fromPriceUsd: Number(borrowPriceUsd),
+            toPriceUsd: Number(targetPriceUsd)
+          }
         );
       }
       
@@ -429,6 +457,8 @@ export async function leverage({
           signingAavePool: signingAavePool,
           amount: walletBalanceHuman,
           assetDecimals: targetDecimals,
+          priceUsd: Number(targetPriceUsd),
+          tokenSymbol: targetSymbol,
           approve: approveToken,
           referralCode: 0
         });
@@ -449,6 +479,8 @@ export async function leverage({
       signingAavePool: signingAavePool,
       amount: additionalBorrowAmount.toFixed(6),
       assetDecimals: borrowDecimals,
+      priceUsd: Number(borrowPriceUsd),
+      tokenSymbol: borrowSymbol,
       interestRateMode: 2, // Variable rate
       referralCode: 0,
       onBehalfOf: userAddress
@@ -462,7 +494,26 @@ export async function leverage({
       const borrowWalletBalanceHuman = ethers.formatUnits(borrowWalletBalance, borrowDecimals);
       console.log(`[Leverage] Swapping entire wallet balance: ${borrowWalletBalanceHuman} ${borrowSymbol} for ${targetSymbol}...`);
       
-      await executeSwap(chain, borrowTokenAddress, targetTokenAddress, borrowWalletBalance.toString(), userAddress, signingWallet, aggregator, slippage, false, approveToken);
+      await executeSwap(
+        chain,
+        borrowTokenAddress,
+        targetTokenAddress,
+        borrowWalletBalance.toString(),
+        userAddress,
+        signingWallet,
+        aggregator,
+        slippage,
+        false,
+        approveToken,
+        {
+          fromSymbol: borrowSymbol,
+          toSymbol: targetSymbol,
+          fromDecimals: borrowDecimals,
+          toDecimals: targetDecimals,
+          fromPriceUsd: Number(borrowPriceUsd),
+          toPriceUsd: Number(targetPriceUsd)
+        }
+      );
     } else {
       console.log(`[Leverage] No ${borrowSymbol} in wallet to swap`);
     }
@@ -479,6 +530,8 @@ export async function leverage({
         signingAavePool: signingAavePool,
         amount: walletBalanceHuman,
         assetDecimals: targetDecimals,
+        priceUsd: Number(targetPriceUsd),
+        tokenSymbol: targetSymbol,
         approve: approveToken,
         referralCode: 0
       });
@@ -569,6 +622,8 @@ export async function deleverage({
           signingAavePool: signingAavePool,
           amount: "max", // Withdraw everything
           assetDecimals: collateralDecimals,
+          priceUsd: Number(collateralPriceUsd),
+          tokenSymbol: collateralSymbol,
           to: userAddress
         });
         lastHash = withdrawHash;
@@ -602,24 +657,29 @@ export async function deleverage({
       console.log(`[Deleverage] Checking wallet for debt tokens to repay...`);
       
       // Swap any collateral tokens in wallet to debt token
-      const collateralWalletBalance = ethers.parseUnits(
-        isToken1Collateral ? positionData.token1Balance : positionData.token2Balance,
-        collateralDecimals
-      );
-      if (collateralWalletBalance > 0n) {
-        const collateralWalletBalanceHuman = ethers.formatUnits(collateralWalletBalance, collateralDecimals);
+      const collateralWalletBalanceHuman = isToken1Collateral ? positionData.token1Balance : positionData.token2Balance; // already human-readable
+      const collateralWalletBalanceWei = ethers.parseUnits(collateralWalletBalanceHuman, collateralDecimals);
+      if (collateralWalletBalanceWei > 0n) {
         console.log(`[Deleverage] Found ${collateralWalletBalanceHuman} ${collateralSymbol} in wallet. Swapping to ${debtSymbol}...`);
         await executeSwap(
           chain,
           collateralTokenAddress,
           debtTokenAddress,
-          collateralWalletBalance.toString(),
+          collateralWalletBalanceWei.toString(),
           userAddress,
           signingWallet,
           aggregator,
           slippage,
           false,
-          approveToken
+          approveToken,
+          {
+            fromSymbol: collateralSymbol,
+            toSymbol: debtSymbol,
+            fromDecimals: collateralDecimals,
+            toDecimals: debtDecimals,
+            fromPriceUsd: Number(collateralPriceUsd),
+            toPriceUsd: Number(debtPriceUsd)
+          }
         );
       }
       
@@ -642,6 +702,8 @@ export async function deleverage({
             signingAavePool: signingAavePool,
             amount: "max", // Repay all debt
             assetDecimals: debtDecimals,
+            priceUsd: Number(debtPriceUsd),
+            tokenSymbol: debtSymbol,
             interestRateMode: 2, // Variable rate
             onBehalfOf: userAddress,
             approve: approveToken
@@ -656,6 +718,8 @@ export async function deleverage({
             signingAavePool: signingAavePool,
             amount: walletBalanceHuman,
             assetDecimals: debtDecimals,
+            priceUsd: Number(debtPriceUsd),
+            tokenSymbol: debtSymbol,
             interestRateMode: 2, // Variable rate
             onBehalfOf: userAddress,
             approve: approveToken
@@ -690,6 +754,8 @@ export async function deleverage({
         signingAavePool: signingAavePool,
         amount: withdrawAmount.toFixed(6),
         assetDecimals: collateralDecimals,
+        priceUsd: Number(collateralPriceUsd),
+        tokenSymbol: collateralSymbol,
         to: userAddress
       });
       lastHash = withdrawHash;
@@ -702,7 +768,26 @@ export async function deleverage({
       const collateralWalletBalanceHuman = ethers.formatUnits(collateralWalletBalance, collateralDecimals);
       console.log(`[Deleverage] Swapping entire wallet balance: ${collateralWalletBalanceHuman} ${collateralSymbol} for ${debtSymbol}...`);
       
-      await executeSwap(chain, collateralTokenAddress, debtTokenAddress, collateralWalletBalance.toString(), userAddress, signingWallet, aggregator, slippage, false, approveToken);
+      await executeSwap(
+        chain,
+        collateralTokenAddress,
+        debtTokenAddress,
+        collateralWalletBalance.toString(),
+        userAddress,
+        signingWallet,
+        aggregator,
+        slippage,
+        false,
+        approveToken,
+        {
+          fromSymbol: collateralSymbol,
+          toSymbol: debtSymbol,
+          fromDecimals: collateralDecimals,
+          toDecimals: debtDecimals,
+          fromPriceUsd: Number(collateralPriceUsd),
+          toPriceUsd: Number(debtPriceUsd)
+        }
+      );
     } else {
       console.log(`[Deleverage] No ${collateralSymbol} in wallet to swap`);
     }
@@ -724,6 +809,8 @@ export async function deleverage({
           signingAavePool: signingAavePool,
           amount: "max", // Repay all debt
           assetDecimals: debtDecimals,
+          priceUsd: Number(debtPriceUsd),
+          tokenSymbol: debtSymbol,
           interestRateMode: 2, // Variable rate
           onBehalfOf: userAddress,
           approve: approveToken
@@ -738,6 +825,8 @@ export async function deleverage({
           signingAavePool: signingAavePool,
           amount: walletBalanceHuman,
           assetDecimals: debtDecimals,
+          priceUsd: Number(debtPriceUsd),
+          tokenSymbol: debtSymbol,
           interestRateMode: 2, // Variable rate
           onBehalfOf: userAddress,
           approve: approveToken

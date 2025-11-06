@@ -1,5 +1,6 @@
 import { WalletBalanceError, AaveQueryError } from '../errors.js';
 import { ethers } from 'ethers';
+import { tradingLog } from './logger.js';
 
 /**
  * Check current position by querying token balances including Aave positions and oracle prices
@@ -64,8 +65,36 @@ export async function checkPosition(tokenContracts, userAddress, aaveContracts) 
       result.token1UsdPrice = ethers.formatUnits(token1Price, 8);
       result.token2UsdPrice = ethers.formatUnits(token2Price, 8);
 
-      console.log(`[Position Check] ${result.token1Symbol} wallet: ${result.token1Balance}, aToken: ${result.token1ATokenBalance}, debt: ${result.token1VariableDebt}, price: $${result.token1UsdPrice}`);
-      console.log(`[Position Check] ${result.token2Symbol} wallet: ${result.token2Balance}, aToken: ${result.token2ATokenBalance}, debt: ${result.token2VariableDebt}, price: $${result.token2UsdPrice}`);
+      // Compute USD breakdowns and net for pretty logging (use numbers for math, keep strings for display)
+      const p1 = Number(result.token1UsdPrice);
+      const w1 = Number(result.token1Balance);
+      const a1 = Number(result.token1ATokenBalance);
+      const d1 = Number(result.token1VariableDebt);
+      const net1 = w1 + a1 - d1;
+      const w1Usd = (w1 * p1).toFixed(2);
+      const a1Usd = (a1 * p1).toFixed(2);
+      const d1Usd = (d1 * p1).toFixed(2);
+      const net1Usd = (net1 * p1).toFixed(2);
+      const price1Usd = p1.toFixed(2);
+
+      const msg1 = `[Position Check] ${result.token1Symbol} NET: ${net1.toFixed(6)} ($${net1Usd}) | wallet: ${result.token1Balance} ($${w1Usd}), aToken: ${result.token1ATokenBalance} ($${a1Usd}), debt: ${result.token1VariableDebt} ($${d1Usd}), price: $${price1Usd}`;
+      tradingLog(msg1);
+      console.log(msg1);
+
+      const p2 = Number(result.token2UsdPrice);
+      const w2 = Number(result.token2Balance);
+      const a2 = Number(result.token2ATokenBalance);
+      const d2 = Number(result.token2VariableDebt);
+      const net2 = w2 + a2 - d2;
+      const w2Usd = (w2 * p2).toFixed(2);
+      const a2Usd = (a2 * p2).toFixed(2);
+      const d2Usd = (d2 * p2).toFixed(2);
+      const net2Usd = (net2 * p2).toFixed(2);
+      const price2Usd = p2.toFixed(2);
+
+      const msg2 = `[Position Check] ${result.token2Symbol} NET: ${net2.toFixed(6)} ($${net2Usd}) | wallet: ${result.token2Balance} ($${w2Usd}), aToken: ${result.token2ATokenBalance} ($${a2Usd}), debt: ${result.token2VariableDebt} ($${d2Usd}), price: $${price2Usd}`;
+      tradingLog(msg2);
+      console.log(msg2);
     } catch (err) {
       throw new AaveQueryError('[Position Check] Failed to fetch Aave data', {
         cause: err,

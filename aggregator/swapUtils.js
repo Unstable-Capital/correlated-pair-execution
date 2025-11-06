@@ -1,4 +1,6 @@
 import { getQuote, swap } from './aggregatorFunctions.js';
+import { ethers } from 'ethers';
+import { logTrade } from '../services/logger.js';
 
 /**
  * Wrapper function to execute swaps using the aggregator API
@@ -13,7 +15,7 @@ import { getQuote, swap } from './aggregatorFunctions.js';
  * @param {boolean} approveToken - Whether to approve token before swap (default: false)
  * @returns {Promise<Object>} - Swap transaction data
  */
-export async function executeSwap(chain, fromToken, toToken, amount, userAddress, signingWallet, protocol = 'kyberswap', slippage = '0.3', removeApproval = false, approveToken = false) {
+export async function executeSwap(chain, fromToken, toToken, amount, userAddress, signingWallet, protocol = 'kyberswap', slippage = '0.3', removeApproval = false, approveToken = false, meta = {}) {
   try {
     console.log(`[Swap] Executing swap: ${amount} wei from ${fromToken} to ${toToken} on ${chain} via ${protocol}`);
     if (removeApproval) console.log(`[Swap] Will remove existing token approval`);
@@ -56,10 +58,19 @@ export async function executeSwap(chain, fromToken, toToken, amount, userAddress
         eip5792: Object.keys(eip5792).length > 0 ? eip5792 : undefined
       }
     });
+
+    // Pretty swap log with symbols and USD values if metadata provided
+    const { fromSymbol, toSymbol, fromDecimals, toDecimals, fromPriceUsd, toPriceUsd } = meta;
+    const fromAmount = ethers.formatUnits(amount, Number(fromDecimals));
+    const toAmount = ethers.formatUnits(quote.amountReturned, Number(toDecimals));
+    const fromUsd = (Number(fromAmount) * Number(fromPriceUsd)).toFixed(2);
+    const toUsd = (Number(toAmount) * Number(toPriceUsd)).toFixed(2);
+    const msg = `[Swap] ${fromAmount} ${fromSymbol} ($${fromUsd}) swapped to ${toAmount} ${toSymbol} ($${toUsd})`;
+    console.log(msg);
+    logTrade(msg);
     
-    console.log(`[Swap] Swap transaction prepared:`, swapTx);
     return swapTx;
-    
+
   } catch (error) {
     console.error('[Swap] Error executing swap');
     throw error;

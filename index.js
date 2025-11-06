@@ -466,21 +466,23 @@ async function main() {
       process.exit(1);
     }
 
-    // Resolve optional log file path under run root (timestamp/chain_token1_token2/log/<basename>)
+    // Resolve log directory and create streams only if logging is enabled
     const logDir = path.join(runRootDir, pairFolder, 'log');
-    const maybeLogPath = cfg.logFile
-      ? path.join(logDir, `${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}_log.txt`)
-      : null;
-    if (maybeLogPath) {
-      try { fs.mkdirSync(logDir, { recursive: true }); } catch {}
-      console.log(`[Pair ${i}] [Main] Logging to file: ${maybeLogPath}`);
-    }
-
-    // Prepare RPC CSV streams if logging is enabled
+    let mainLogStream = null;
+    let tradeStream = null;
     let rpcStream = null;
     let rpcErrStream = null;
     if (cfg.logFile) {
       try { fs.mkdirSync(logDir, { recursive: true }); } catch {}
+      const mainLogPath = path.join(logDir, `${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}_log.txt`);
+      console.log(`[Pair ${i}] [Main] Logging to file: ${mainLogPath}`);
+      mainLogStream = createFileStream(mainLogPath);
+
+      // Prepare trade log stream (separate from main log)
+      const tradeLogPath = path.join(logDir, `${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}_trades.txt`);
+      tradeStream = createFileStream(tradeLogPath);
+
+      // Prepare RPC CSV streams
       const rpcPath = path.join(logDir, `${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}_rpc.csv`);
       const rpcErrPath = path.join(logDir, `${cfg.chain}_${cfg.tokenContracts.token1Symbol}_${cfg.tokenContracts.token2Symbol}_rpc_err.csv`);
       if (!fs.existsSync(rpcPath)) fs.writeFileSync(rpcPath, 'method,ms\n', 'utf8'); // CSV header for logging successful RPC calls
@@ -495,8 +497,8 @@ async function main() {
     cfg.cleanFilePath = path.join(dataDir, `${baseSwapName}_clean.ndjson`);
     cfg.ratioFilePath = path.join(dataDir, `${baseSwapName}_ratio.txt`);
 
-    // Single logger context with stream if provided
-    await runWithLoggerContext({ prefix: pairPrefix, stream: createFileStream(maybeLogPath), rpcStream, rpcErrStream }, async () => {
+    // Single logger context with streams if provided
+    await runWithLoggerContext({ prefix: pairPrefix, stream: mainLogStream, rpcStream, rpcErrStream, tradeStream }, async () => {
       try {
         console.log(`[Main] Initializing Aave contracts for ${cfg.chain}...`);
         const poolProxyAddress = address[cfg.chain].aave.poolProxy;

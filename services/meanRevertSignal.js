@@ -3,6 +3,7 @@ import { ethers } from 'ethers';
 import fs from 'fs';
 import { leverage, deleverage } from '../leverage/aave.js';
 import { checkPosition } from './utils.js';
+import { logTrade } from './logger.js';
 
 // Enums for type safety and consistency
 export const Position = {
@@ -397,6 +398,11 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
     const signal = determineSignal(thresholdHigh, thresholdLow, mu, currentValue);
     const action = determineAction(position, signal);
 
+    // Log if not NO_ACTION
+    if (action !== Action.NO_ACTION) {
+      logTrade(`Action: ${action}, Signal: ${signal}, Position: ${position}`);
+    }
+
     // Execute the determined action
     if (action === Action.TOKEN1_LEVERAGE) {
       const actionDesc = requireLido ? 'LONG wstETH (leverage token1)' : 'LONG token1 (leverage token1)';
@@ -523,7 +529,9 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
     // If any action errors out, reset `config.positionData` so that next `executeMeanRevertSignal` call updates it
     config.positionData = null;
     // Just log error here because `executeMeanRevertSignal` is called in a loop
-    console.error('[Mean Revert] Error in signal execution:', error);
+    const msg = `[Mean Revert] Error in signal execution: ${error}`;
+    console.error(msg);
+    logTrade(msg);
     return;
   }
 }

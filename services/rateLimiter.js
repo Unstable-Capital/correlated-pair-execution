@@ -51,7 +51,7 @@ export function initRateLimiter({ periodMs = 1000, maxInPeriod = 15 } = {}) {
 }
 
 // ============ Tracing / Wrapping ============
-import { getLoggerContext } from './logger.js';
+import { logRpc, logRpcErr } from './logger.js';
 
 export function wrapProviderSend(provider, { queueName } = {}) {
   const originalSend = provider.send.bind(provider);
@@ -120,26 +120,17 @@ export function wrapProviderSend(provider, { queueName } = {}) {
             }
             // Write RPC success CSV if available in context
             try {
-              const ctx = getLoggerContext();
-              // logs rpc to its own stream if `--log-file` enabled
-              if (ctx?.rpcStream && typeof ctx.rpcStream.write === 'function') {
-                const ms = Date.now() - started;
-                ctx.rpcStream.write(`${task.method},${ms}\n`);
-              }
-            } catch {} // do not throw inside promise callback of microtask
+              const ms = Date.now() - started;
+              logRpc(task.method, ms);
+            } catch {}
             task.resolve(result);
           })
           .catch(err => {
             const ms = Date.now() - started;
             console.log('[RPC-ERR]', { method: task.method, ms, err: err?.code || err?.message });
             try {
-              const ctx = getLoggerContext();
-              // logs rpc error to its own stream if `--log-file` enabled
-              if (ctx?.rpcErrStream && typeof ctx.rpcErrStream.write === 'function') {
-                const errField = JSON.stringify(err?.code || err?.message || '');
-                ctx.rpcErrStream.write(`${task.method},${ms},${errField}\n`);
-              }
-            } catch {} // do not throw inside promise callback of microtask
+              logRpcErr(task.method, ms, err);
+            } catch {}
             task.reject(err); // error is thrown to the caller (e.g. ethers) and handled there
           });
         slots--;
