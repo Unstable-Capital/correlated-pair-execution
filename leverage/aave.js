@@ -2,7 +2,7 @@ import { ethers } from "ethers";
 import { address } from "../config/addressConfig.js";
 import { chainId } from "../config/chainIdConfig.js";
 import { aavePoolProxyImplAbi, erc20Abi, aaveAddressesProviderAbi, aavePoolDataProviderAbi, aavePriceOracleAbi } from "../config/rpcConfig.js";
-import { executeSwap } from "../aggregator/swapUtils.js";
+import { executeSwap, TradeDirection } from "../aggregator/swapUtils.js";
 import { retry } from "../services/retry.js";
 import { logTrade } from "../services/logger.js";
 
@@ -379,7 +379,8 @@ export async function leverage({
   chain,
   aggregator = 'kyberswap',
   slippage = '0.5',
-  approveToken = false
+  approveToken = false,
+  signalPrice = null
 }) {
   // Determine which token is target and which is borrow
   const isToken1Target = targetToken === 'token1';
@@ -393,6 +394,8 @@ export async function leverage({
   const borrowSymbol = isToken1Target ? positionData.token2Symbol : positionData.token1Symbol;
   const targetDecimals = isToken1Target ? positionData.token1Decimals : positionData.token2Decimals;
   const borrowDecimals = isToken1Target ? positionData.token2Decimals : positionData.token1Decimals;
+
+  const swapDirection = isToken1Target ? TradeDirection.TOKEN2_TO_TOKEN1 : TradeDirection.TOKEN1_TO_TOKEN2;
 
   console.log(`[Leverage] Starting leverage operation for ${targetSymbol} against ${borrowSymbol}`);
   console.log(`[Leverage] Trading LTV: ${(tradingLtv * 100).toFixed(1)}%`);
@@ -415,7 +418,7 @@ export async function leverage({
     const maxBorrowValueUsd = collateralValueUsd * tradingLtv;
     const additionalBorrowValueUsd = maxBorrowValueUsd - currentDebtValueUsd;
     
-    if (additionalBorrowValueUsd <= 0) {
+    if (additionalBorrowValueUsd <= 0.01) {
       console.log(`[Leverage] Already at or above trading LTV (${((currentDebtValueUsd / collateralValueUsd) * 100).toFixed(1)}%). No additional borrowing needed.`);
 
       // Swap any borrow tokens in wallet to target (collateral) token
@@ -434,6 +437,8 @@ export async function leverage({
           false,
           approveToken,
           {
+            signalPrice,
+            swapDirection,
             fromSymbol: borrowSymbol,
             toSymbol: targetSymbol,
             fromDecimals: borrowDecimals,
@@ -469,6 +474,7 @@ export async function leverage({
     }
 
     const additionalBorrowAmount = additionalBorrowValueUsd / parseFloat(borrowPriceUsd);
+    console.log("borrow amount: ", additionalBorrowAmount);
     console.log(`[Leverage] Can borrow additional ${additionalBorrowAmount.toFixed(6)} ${borrowSymbol} (~$${additionalBorrowValueUsd.toFixed(2)})`);
 
     // Step 1: Borrow additional tokens
@@ -504,6 +510,8 @@ export async function leverage({
         false,
         approveToken,
         {
+          signalPrice,
+          swapDirection,
           fromSymbol: borrowSymbol,
           toSymbol: targetSymbol,
           fromDecimals: borrowDecimals,
@@ -574,7 +582,8 @@ export async function deleverage({
   chain, 
   aggregator = 'kyberswap',
   slippage = '1.0',
-  approveToken = false
+  approveToken = false,
+  signalPrice = null
 }) {
   // Determine which token is collateral and which is debt
   const isToken1Collateral = collateralToken === 'token1';
@@ -588,6 +597,8 @@ export async function deleverage({
   const debtSymbol = isToken1Collateral ? positionData.token2Symbol : positionData.token1Symbol;
   const collateralDecimals = isToken1Collateral ? positionData.token1Decimals : positionData.token2Decimals;
   const debtDecimals = isToken1Collateral ? positionData.token2Decimals : positionData.token1Decimals;
+
+  const swapDirection = isToken1Collateral ? TradeDirection.TOKEN1_TO_TOKEN2 : TradeDirection.TOKEN2_TO_TOKEN1;
 
   console.log(`[Deleverage] Starting deleverage operation for ${collateralSymbol} collateral`);
   console.log(`[Deleverage] Trading LTV: ${(tradingLtv * 100).toFixed(1)}%`);
@@ -650,7 +661,7 @@ export async function deleverage({
     // These conditions are checked below
     const excessCollateralValueUsd = numerator / tradingLtv; 
     
-    if (excessCollateralValueUsd <= 0) {
+    if (excessCollateralValueUsd <= 0.01) {
       console.log(`[Deleverage] Already at or below trading LTV. No collateral can be withdrawn.`);
       console.log(`[Deleverage] Checking wallet for debt tokens to repay...`);
       
@@ -670,6 +681,8 @@ export async function deleverage({
           false,
           approveToken,
           {
+            signalPrice,
+            swapDirection,
             fromSymbol: collateralSymbol,
             toSymbol: debtSymbol,
             fromDecimals: collateralDecimals,
@@ -778,6 +791,8 @@ export async function deleverage({
         false,
         approveToken,
         {
+          signalPrice,
+          swapDirection,
           fromSymbol: collateralSymbol,
           toSymbol: debtSymbol,
           fromDecimals: collateralDecimals,

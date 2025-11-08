@@ -421,7 +421,8 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           chain: config.chain,
           aggregator: 'kyberswap',
           slippage: '0.5',
-          approveToken: config.approveToken === true
+          approveToken: config.approveToken === true,
+          signalPrice: currentValue
         });
         
         // Check and cache updated position if leverage successful
@@ -450,7 +451,8 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           chain: config.chain,
           aggregator: 'kyberswap',
           slippage: '0.5',
-          approveToken: config.approveToken === true
+          approveToken: config.approveToken === true,
+          signalPrice: currentValue
         });
         
         // Check and cache updated position if leverage successful
@@ -480,7 +482,8 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           chain: config.chain,
           aggregator: 'kyberswap',
           slippage: '1.0',
-          approveToken: config.approveToken === true
+          approveToken: config.approveToken === true,
+          signalPrice: currentValue
         });
         
         // Check and cache updated position if deleverage successful
@@ -510,7 +513,8 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           chain: config.chain,
           aggregator: 'kyberswap',
           slippage: '1.0',
-          approveToken: config.approveToken === true
+          approveToken: config.approveToken === true,
+          signalPrice: currentValue
         });
         
         // Check and cache updated position if deleverage successful

@@ -60,14 +60,15 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
 
     // Pretty swap log with symbols and USD values if metadata provided
     if (meta && Object.keys(meta).length > 0) {
-      const { fromSymbol, toSymbol, fromDecimals, toDecimals, fromPriceUsd, toPriceUsd } = meta;
+      const { signalPrice, swapDirection, fromSymbol, toSymbol, fromDecimals, toDecimals, fromPriceUsd, toPriceUsd } = meta;
       const fromAmount = ethers.formatUnits(amount, Number(fromDecimals));
       const toAmount = ethers.formatUnits(settledAmount, Number(toDecimals));
       const quoteAmount = ethers.formatUnits(quote.amountReturned, Number(toDecimals));
       const fromUsd = (Number(fromAmount) * Number(fromPriceUsd)).toFixed(2);
       const toUsd = (Number(toAmount) * Number(toPriceUsd)).toFixed(2);
       const quoteUsd = (Number(quoteAmount) * Number(toPriceUsd)).toFixed(2);
-      const msg = `[Swap] ${fromAmount} ${fromSymbol} ($${fromUsd}) swapped to ${toAmount} ${toSymbol} ($${toUsd}) from quote of ${quoteAmount} ${toSymbol} ($${quoteUsd})`;
+      const comparisonText = buildSignalComparison(signalPrice, swapDirection, Number(fromAmount), Number(toAmount));
+      const msg = `[Swap] ${fromAmount} ${fromSymbol} ($${fromUsd}) swapped to ${toAmount} ${toSymbol} ($${toUsd}) ${comparisonText} from quote of ${quoteAmount} ${toSymbol} ($${quoteUsd})`;
       console.log(msg);
       logTrade(msg);
     } else {
@@ -115,3 +116,27 @@ export async function getSwapQuote(chain, fromToken, toToken, amount, userAddres
     throw error;
   }
 } 
+
+export const TradeDirection = {
+  TOKEN1_TO_TOKEN2: 'TOKEN1_TO_TOKEN2',
+  TOKEN2_TO_TOKEN1: 'TOKEN2_TO_TOKEN1'
+};
+
+// `signalPrice` is always token2 / token1
+function buildSignalComparison(signalPrice, swapDirection, fromAmount, toAmount) {
+  if (!signalPrice || !swapDirection || !fromAmount || !toAmount 
+    || !Number.isFinite(signalPrice) || signalPrice <= 0
+    || !Number.isFinite(fromAmount) || fromAmount <= 0
+    || !Number.isFinite(toAmount) || toAmount <= 0) return '';
+
+  const settledPrice = swapDirection === TradeDirection.TOKEN1_TO_TOKEN2 ? toAmount / fromAmount : fromAmount / toAmount;
+  if (!settledPrice || !Number.isFinite(settledPrice) || settledPrice <= 0) return '';
+
+  const pctDiff = ((settledPrice - signalPrice) / signalPrice) * 100;
+  if (!Number.isFinite(pctDiff)) return '';
+
+  const better = swapDirection === TradeDirection.TOKEN1_TO_TOKEN2 ? pctDiff >= 0 : pctDiff <= 0;
+  const label = better ? 'better than signal' : 'worse than signal';
+
+  return ` (${Math.abs(pctDiff).toFixed(2)}% ${label})`;
+}
