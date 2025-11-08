@@ -1,7 +1,10 @@
 import process from 'process';
 import { Command } from 'commander';
+import { JsonRpcProvider, Wallet } from 'ethers';
 import { getSwapQuote, executeSwap } from './swapUtils.js';
-import { parseAmount } from './utils/parseAmount.js';
+import { parseAmount, parseWalletIndex } from './utils/parse.js';
+import { rpcUrl } from '../config/rpcConfig.js';
+import { parseWalletsFromEnv } from '../services/wallets.js';
 
 const program = new Command();
 program.name('llamaswap').description('LlamaSwap CLI').version('0.1.0');
@@ -35,6 +38,16 @@ program.command('quote')
     }
   });
 
+function buildSigningWallet(chain, walletIndex) {
+  const rpc = rpcUrl[chain];
+  if (!rpc) {
+    throw new Error(`[Swap] Missing RPC URL for chain ${chain}`);
+  }
+  const wallets = parseWalletsFromEnv(walletIndex + 1);
+  const provider = new JsonRpcProvider(rpc);
+  return new Wallet(wallets[walletIndex].sk, provider);
+}
+
 program.command('swap')
   .description('Prepare swap payload and rawTx')
   .requiredOption('-p, --protocol <name>', 'Aggregator name')
@@ -42,18 +55,19 @@ program.command('swap')
   .requiredOption('-f, --from <address>', 'Source token address')
   .requiredOption('-t, --to <address>', 'Destination token address')
   .requiredOption('-a, --amount <amount>', 'Amount in wei (supports scientific, e.g. 1e18)', parseAmount)
-  .option('-u, --user-address <address>', 'Wallet address for building the swap transaction')
+  .requiredOption('-w, --wallet-index <index>', 'Wallet index from WALLETS_JSON for signing', parseWalletIndex)
   .option('-s, --slippage <ratio>', 'Slippage tolerance in percent (e.g. 0.3)', '0.3')
   .option('-r, --remove-approval', 'Remove existing token approval')
   .option('-k, --approve-token', 'Approve token before swap')
   .action(async (opts) => {
     try {
+      const signingWallet = buildSigningWallet(opts.chain, opts.walletIndex);
       const swapTx = await executeSwap(
         opts.chain,
         opts.from,
         opts.to,
         opts.amount,
-        opts.userAddress,
+        signingWallet,
         opts.protocol,
         opts.slippage,
         opts.removeApproval || false,

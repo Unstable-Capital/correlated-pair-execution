@@ -1,6 +1,7 @@
 import { getTxs } from '../utils/getTxs.js';
 import { sendTx } from '../utils/sendTx.js';
 import { zeroAddress } from 'viem';
+import { extractSettledAmount } from '../utils/extractSettledAmount.js';
 import { chainId } from '../../config/chainIdConfig.js';
 
 // https://docs.kyberswap.com/kyberswap-solutions/kyberswap-aggregator/aggregator-api-specification/evm-swaps
@@ -79,7 +80,7 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 		}
 	).then((r) => r.json());
 
-	console.log("log quote:", quote);
+	// console.log("log quote:", quote);
 
 	const tx = extra.userAddress === zeroAddress ? null : await fetch(
 		`https://aggregator-api.kyberswap.com/${chainToId[chain]}/api/v1/route/build`,
@@ -116,9 +117,9 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 	};
 }
 
-export async function swap({ signingWallet, tokens, fromAmount, fromAddress, from, rawQuote, eip5792, chain}) {
+export async function swap({ signingWallet, tokens, fromAmount, from, rawQuote, eip5792, chain}) {
 	const txs = getTxs({
-		fromAddress: fromAddress,
+		fromAddress: signingWallet.address,
 		routerAddress: rawQuote.routerAddress,
 		data: rawQuote.data,
 		...(from === zeroAddress ? { value: rawQuote.amountIn } : {}),
@@ -128,11 +129,20 @@ export async function swap({ signingWallet, tokens, fromAmount, fromAddress, fro
 		tokenApprovalAddress: routers[chain],
 	});
 
-	// console.log("transactions: ", txs);
+	let settledAmount = null;
+	const txHash = await sendTx(txs, signingWallet, {
+		onReceipt: (receipt) => {
+			const value = extractSettledAmount(receipt, tokens?.toToken?.address, signingWallet.address);
+			if (value != null) {
+				settledAmount = value;
+			}
+		}
+	});
 
-	const tx = await sendTx(txs, signingWallet);
-
-	return tx;
+	return {
+		txHash,
+		settledAmount: settledAmount != null ? settledAmount.toString() : null
+	};
 }
 
 export const getTxData = ({ rawQuote }) => rawQuote?.data;

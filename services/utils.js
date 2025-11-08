@@ -1,6 +1,6 @@
 import { WalletBalanceError, AaveQueryError } from '../errors.js';
 import { ethers } from 'ethers';
-import { tradingLog } from './logger.js';
+import { logTrade } from './logger.js';
 
 /**
  * Check current position by querying token balances including Aave positions and oracle prices
@@ -78,7 +78,7 @@ export async function checkPosition(tokenContracts, userAddress, aaveContracts) 
       const price1Usd = p1.toFixed(2);
 
       const msg1 = `[Position Check] ${result.token1Symbol} NET: ${net1.toFixed(6)} ($${net1Usd}) | wallet: ${result.token1Balance} ($${w1Usd}), aToken: ${result.token1ATokenBalance} ($${a1Usd}), debt: ${result.token1VariableDebt} ($${d1Usd}), price: $${price1Usd}`;
-      tradingLog(msg1);
+      logTrade(msg1);
       console.log(msg1);
 
       const p2 = Number(result.token2UsdPrice);
@@ -93,7 +93,7 @@ export async function checkPosition(tokenContracts, userAddress, aaveContracts) 
       const price2Usd = p2.toFixed(2);
 
       const msg2 = `[Position Check] ${result.token2Symbol} NET: ${net2.toFixed(6)} ($${net2Usd}) | wallet: ${result.token2Balance} ($${w2Usd}), aToken: ${result.token2ATokenBalance} ($${a2Usd}), debt: ${result.token2VariableDebt} ($${d2Usd}), price: $${price2Usd}`;
-      tradingLog(msg2);
+      logTrade(msg2);
       console.log(msg2);
     } catch (err) {
       throw new AaveQueryError('[Position Check] Failed to fetch Aave data', {

@@ -15,7 +15,7 @@ import { logTrade } from '../services/logger.js';
  * @param {boolean} approveToken - Whether to approve token before swap (default: false)
  * @returns {Promise<Object>} - Swap transaction data
  */
-export async function executeSwap(chain, fromToken, toToken, amount, userAddress, signingWallet, protocol = 'kyberswap', slippage = '0.3', removeApproval = false, approveToken = false, meta = {}) {
+export async function executeSwap(chain, fromToken, toToken, amount, signingWallet, protocol = 'kyberswap', slippage = '0.3', removeApproval = false, approveToken = false, meta = {}) {
   try {
     console.log(`[Swap] Executing swap: ${amount} wei from ${fromToken} to ${toToken} on ${chain} via ${protocol}`);
     if (removeApproval) console.log(`[Swap] Will remove existing token approval`);
@@ -29,7 +29,7 @@ export async function executeSwap(chain, fromToken, toToken, amount, userAddress
       to: toToken,
       amount: amount,
       extra: {
-        userAddress: userAddress,
+        userAddress: signingWallet.address,
         slippage: slippage
       }
     });
@@ -44,7 +44,7 @@ export async function executeSwap(chain, fromToken, toToken, amount, userAddress
     }
     
     // Execute swap
-    const swapTx = await swap({
+    const { txHash, settledAmount } = await swap({
       protocol: protocol,
       chain: chain,
       signingWallet: signingWallet,
@@ -53,24 +53,27 @@ export async function executeSwap(chain, fromToken, toToken, amount, userAddress
       amount: amount,
       rawQuote: quote.rawQuote || quote,
       extra: {
-        userAddress: userAddress,
         slippage: slippage,
         eip5792: Object.keys(eip5792).length > 0 ? eip5792 : undefined
       }
     });
 
     // Pretty swap log with symbols and USD values if metadata provided
-    const { fromSymbol, toSymbol, fromDecimals, toDecimals, fromPriceUsd, toPriceUsd } = meta;
-    const fromAmount = ethers.formatUnits(amount, Number(fromDecimals));
-    const toAmount = ethers.formatUnits(quote.amountReturned, Number(toDecimals));
-    const fromUsd = (Number(fromAmount) * Number(fromPriceUsd)).toFixed(2);
-    const toUsd = (Number(toAmount) * Number(toPriceUsd)).toFixed(2);
-    const msg = `[Swap] ${fromAmount} ${fromSymbol} ($${fromUsd}) swapped to ${toAmount} ${toSymbol} ($${toUsd})`;
-    console.log(msg);
-    logTrade(msg);
-    
-    return swapTx;
-
+    if (meta && Object.keys(meta).length > 0) {
+      const { fromSymbol, toSymbol, fromDecimals, toDecimals, fromPriceUsd, toPriceUsd } = meta;
+      const fromAmount = ethers.formatUnits(amount, Number(fromDecimals));
+      const toAmount = ethers.formatUnits(settledAmount, Number(toDecimals));
+      const quoteAmount = ethers.formatUnits(quote.amountReturned, Number(toDecimals));
+      const fromUsd = (Number(fromAmount) * Number(fromPriceUsd)).toFixed(2);
+      const toUsd = (Number(toAmount) * Number(toPriceUsd)).toFixed(2);
+      const quoteUsd = (Number(quoteAmount) * Number(toPriceUsd)).toFixed(2);
+      const msg = `[Swap] ${fromAmount} ${fromSymbol} ($${fromUsd}) swapped to ${toAmount} ${toSymbol} ($${toUsd}) from quote of ${quoteAmount} ${toSymbol} ($${quoteUsd})`;
+      console.log(msg);
+      logTrade(msg);
+    } else {
+      console.log(`[Swap] ${amount} ${fromToken} swapped to ${settledAmount} ${toToken} from quote of ${quote.amountReturned}`)
+    }
+    return { txHash, settledAmount };
   } catch (error) {
     console.error('[Swap] Error executing swap');
     throw error;

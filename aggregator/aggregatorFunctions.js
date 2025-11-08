@@ -32,9 +32,6 @@ export async function swap({ protocol, chain, signingWallet, from, to, amount, e
     // include the token-in address if adapter needs it
     from
   };
-  if (extra.userAddress) {
-    swapArgs.fromAddress = extra.userAddress;
-  }
   if (extra.eip5792) {
     swapArgs.eip5792 = extra.eip5792;
   }

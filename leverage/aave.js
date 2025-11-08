@@ -428,7 +428,6 @@ export async function leverage({
           borrowTokenAddress,
           targetTokenAddress,
           borrowWalletBalanceWei.toString(),
-          userAddress,
           signingWallet,
           aggregator,
           slippage,
@@ -499,7 +498,6 @@ export async function leverage({
         borrowTokenAddress,
         targetTokenAddress,
         borrowWalletBalance.toString(),
-        userAddress,
         signingWallet,
         aggregator,
         slippage,
@@ -666,7 +664,6 @@ export async function deleverage({
           collateralTokenAddress,
           debtTokenAddress,
           collateralWalletBalanceWei.toString(),
-          userAddress,
           signingWallet,
           aggregator,
           slippage,
@@ -741,6 +738,8 @@ export async function deleverage({
         signingAavePool: signingAavePool,
         amount: "max", // Withdraw everything
         assetDecimals: collateralDecimals,
+        priceUsd: Number(collateralPriceUsd),
+        tokenSymbol: collateralSymbol,
         to: userAddress
       });
       lastHash = withdrawHash;
@@ -773,7 +772,6 @@ export async function deleverage({
         collateralTokenAddress,
         debtTokenAddress,
         collateralWalletBalance.toString(),
-        userAddress,
         signingWallet,
         aggregator,
         slippage,

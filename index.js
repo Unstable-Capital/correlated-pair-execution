@@ -22,6 +22,7 @@ import { retry } from './services/retry.js';
 import { initRateLimiter } from './services/rateLimiter.js';
 import { checkPosition } from "./services/utils.js";
 import { installConsoleIntercept, runWithLoggerContext, createFileStream } from './services/logger.js';
+import { parseWalletsFromEnv } from './services/wallets.js';
 
 // Format program start timestamp for outermost folder: YYYYMMDD_HHMMSS
 function formatStartTimestamp(d = new Date()) {
@@ -33,40 +34,6 @@ function formatStartTimestamp(d = new Date()) {
   const mi = pad(d.getMinutes());
   const ss = pad(d.getSeconds());
   return `${yyyy}${mm}${dd}_${hh}${mi}${ss}`;
-}
-
-function parseWalletsFromEnv(requiredCount) {
-  const raw = process.env.WALLETS_JSON || '[]';
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (e) {
-    console.error('[Main] Invalid WALLETS_JSON: must be valid JSON');
-    process.exit(1);
-  }
-  if (!Array.isArray(parsed)) {
-    console.error('[Main] WALLETS_JSON must be an array');
-    process.exit(1);
-  }
-  const wallets = parsed.map(w => {
-    const skRaw = w?.sk || w?.privateKey || '';
-    if (!skRaw) {
-      console.error('[Main] Wallet entry missing sk');
-      process.exit(1);
-    }
-    const sk = skRaw.startsWith('0x') ? skRaw : `0x${skRaw}`;
-    const addr = new Wallet(sk).address;
-    if (w.pk && String(w.pk).toLowerCase() !== addr.toLowerCase()) {
-      console.error(`Configured pk ${w.pk} does not match derived address ${addr}`);
-      process.exit(1);
-    }
-    return { sk, pk: addr };
-  });
-  if (requiredCount != null && wallets.length < requiredCount) {
-    console.error(`[Main] Not enough wallets: need ${requiredCount}, have ${wallets.length}`);
-    process.exit(1);
-  }
-  return wallets;
 }
 
 // ---- Required keys and CSV header mapping ----
@@ -364,7 +331,13 @@ Examples:
   config.provider.forEach(provider => wrapProviderSend(provider, { queueName: "default" }));
 
   // Validate wallet index
-  const wallets = parseWalletsFromEnv();
+  let wallets;
+  try {
+    wallets = parseWalletsFromEnv();
+  } catch (err) {
+    console.error(err.message || err);
+    process.exit(1);
+  }
   if (config.walletIndex.some(idx => !Number.isInteger(idx) || idx < 0)) {
     console.error('[Main] Invalid --wallet-index: must be non-negative integers');
     process.exit(1);

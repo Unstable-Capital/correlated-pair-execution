@@ -1,7 +1,8 @@
 import { ethers } from 'ethers';
 import { estimateGas, sendTransaction, sendCalls } from 'viem/actions';
 
-export async function sendTx(calls, signingWallet) {
+export async function sendTx(calls, signingWallet, options = {}) {
+  const { onReceipt } = options;
   if (!Array.isArray(calls) || calls.length === 0) {
     throw new Error('No calls provided');
   }
@@ -33,7 +34,20 @@ export async function sendTx(calls, signingWallet) {
     // Send and wait for confirmation
     const txResponse = await signingWallet.sendTransaction(txRequest);
     const receipt = await txResponse.wait();
+    // console.log("txResponse: ", txResponse);
+    // console.log("receipt: ", receipt);
+
+    if (typeof onReceipt === 'function') {
+      try {
+        await onReceipt(receipt);
+      } catch (err) {
+        // No need to throw as we just attempt to parse settled amount from receipt
+        console.error('[sendTx] onReceipt callback failed:', err);
+      }
+    }
+    
     lastHash = receipt.hash;
   }
+
   return lastHash;
 }
