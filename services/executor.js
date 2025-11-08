@@ -5,7 +5,7 @@ import EventEmitter from 'events';
 import { JsonRpcProvider, Contract } from 'ethers';
 import { rpcUrl, lidoAddress, lidoImplAbi } from '../config/rpcConfig.js';
 import { wrapProviderSend } from '../services/rateLimiter.js';
-import { scheduleUpdateCleanRunSignal } from '../services/serialQueue.js';
+import { scheduleSerialDebounced } from '../services/serialQueue.js';
 
 const LIDO_FILE = process.env.LIDO_FILE || path.join(process.cwd(), 'lidoHistory.ndjson');
 
@@ -53,7 +53,7 @@ export class Executor extends EventEmitter {
         await this.updateSwapData(swap);
 
         // Clean and execute signal via serialized, debounced queue
-        scheduleUpdateCleanRunSignal(this.queueName, swap.timestamp, () => this.updateCleanRunSignal());
+        scheduleSerialDebounced(this.queueName, swap.timestamp, () => this.updateCleanRunSignal());
       } catch (error) {
         console.log('[Executor] newSwap failed @${swap.timestamp}:', error);
         // Non breaking: continue
@@ -345,9 +345,7 @@ export class Executor extends EventEmitter {
   /** Handle clock-aligned ticks: fetch Lido and backfill clean data */
   async handleBinTick() {
     try {
-      // align to the nearest whole minute
-      const nowMs = Date.now();
-      const timestamp = Math.floor(nowMs / 1000 / this.binSize) * this.binSize;
+      const timestamp = Math.floor(Date.now() / 1000);
   
       // Only update Lido on each bin
       if (this.requireLido) {
@@ -356,7 +354,7 @@ export class Executor extends EventEmitter {
       }
 
       // Queue clean data update and signal run via serialized, debounced queue
-      scheduleUpdateCleanRunSignal(timestamp, () => this.updateCleanRunSignal());
+      scheduleSerialDebounced(this.queueName, timestamp, () => this.updateCleanRunSignal());
     } catch (err) {
       console.log('[Executor] handleBinTick failed @${timestamp}:', err);
       // non-breaking: continue
