@@ -40,7 +40,6 @@ export function scheduleSerialDebounced(name, timestampSec, fn) {
 }
 
 // Convenience wrapper for the updateCleanRunSignal queue
-// Convenience wrapper for the updateCleanRunSignal queue
 // Backwards compatible signature: (timestampSec, fn)
 // New signature supports per-executor queue name: (name, timestampSec, fn)
 export function scheduleUpdateCleanRunSignal(nameOrTs, tsOrFn, maybeFn) {
