@@ -344,9 +344,14 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
   sortedValues.forEach(value => stream.write(value.toFixed(10) + '\n'));
 
   const mu = jStat.mean(values);
-  const sigma = jStat.stdev(values, true);
-  const thresholdHigh = jStat.normal.inv(highPct / 100, mu, sigma);
-  const thresholdLow  = jStat.normal.inv(lowPct  / 100, mu, sigma);
+  const thresholdHigh = jStat.percentile(values, highPct / 100);
+  const thresholdLow  = jStat.percentile(values, lowPct  / 100);
+
+  // Swap with the block below to use a normal distribution signal
+  // const mu = jStat.mean(values);
+  // const sigma = jStat.stdev(values, true);
+  // const thresholdHigh = jStat.normal.inv(highPct / 100, mu, sigma);
+  // const thresholdLow  = jStat.normal.inv(lowPct  / 100, mu, sigma);
 
   console.log(
     `[Threshold] µ=${mu.toFixed(6)}, low(${lowPct}%)=${thresholdLow.toFixed(6)}, high(${highPct}%)=${thresholdHigh.toFixed(6)}, n=${values.length}`
