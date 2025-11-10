@@ -6,6 +6,7 @@ import { JsonRpcProvider, Contract } from 'ethers';
 import { rpcUrl, lidoAddress, lidoImplAbi } from '../config/rpcConfig.js';
 import { wrapProviderSend } from '../services/rateLimiter.js';
 import { scheduleSerialDebounced } from '../services/serialQueue.js';
+import { retry } from '../services/retry.js';
 
 const LIDO_FILE = process.env.LIDO_FILE || path.join(process.cwd(), 'lidoHistory.ndjson');
 
@@ -36,10 +37,7 @@ export class Executor extends EventEmitter {
     this.lido = null; // lido contract
     
     if (this.requireLido) {
-      this.ready = this.initLido(); // error will be caught in main
-    } else {
-      // No need to wait for anything in non-Lido mode
-      this.ready = null;
+      this.initLido().then(() => this.startLidoPolling()); // error will be caught in main
     }
 
     // initial merge of minute-by-minute data
@@ -124,7 +122,7 @@ export class Executor extends EventEmitter {
       });
       const totalPooledEther = Number(pooled.toString());
       const totalShares = Number(shares.toString());
-      const lidoPrice = totalShares ? totalPooledEther / totalShares : 0;
+      const lidoPrice = totalPooledEther ? totalShares / totalPooledEther : 0;
 
       this.newLido = { timestamp, totalPooledEther, totalShares, lidoPrice };
       this.data.lido.push(this.newLido);
@@ -138,7 +136,7 @@ export class Executor extends EventEmitter {
         { encoding: 'utf8' }
       );
 
-      console.log(`[Executor] Updated Lido data periodically @${timestamp}, n=${this.data.lido.length}`);
+      console.log(`[Executor] Updated Lido data @${timestamp}, n=${this.data.lido.length}`);
 
       // Debug only: log the last 6 Lido records, one in each line
       // this.data.lido.slice(-6).forEach(l => console.log(`[Executor] Last 6 Lido records:`, l));
@@ -347,12 +345,6 @@ export class Executor extends EventEmitter {
   async handleBinTick() {
     try {
       const timestamp = Math.floor(Date.now() / 1000);
-  
-      // Only update Lido on each bin
-      if (this.requireLido) {
-        await this.ready;
-        await this.updateLidoDataOnTimestamp(timestamp);
-      }
 
       // Queue clean data update and signal run via serialized, debounced queue
       scheduleSerialDebounced(this.queueName, timestamp, () => this.updateCleanRunSignal());
@@ -369,8 +361,23 @@ export class Executor extends EventEmitter {
     const count = records.length;
     const avgPooled = count ? sumPooled / count : 0;
     const avgShares = count ? sumShares / count : 0;
-    const lidoPrice = avgShares ? avgPooled / avgShares : 0;
+    const lidoPrice = avgPooled ? avgShares / avgPooled : 0;
     return { timestamp: binTs, totalPooledEther: avgPooled, totalShares: avgShares, lidoPrice };
+  }
+
+  /** Kick off background Lido polling every ~10 minutes (no alignment required) */
+  startLidoPolling() {
+    if (!this.requireLido) return;
+    const intervalMs = 10 * 60 * 1000;
+    const poll = async () => {
+      try {
+        await this.updateLidoDataOnTimestamp(Math.floor(Date.now() / 1000));
+      } catch (err) {
+        console.error('[Executor] Lido polling failed:', err);
+        // non-breaking: continue
+      }
+    };
+    this.lidoPollInterval = setInterval(poll, intervalMs);
   }
 
   /** Aggregate swap records within an bin */

@@ -605,7 +605,7 @@ async function main() {
             timestamp:        Number(rec.blockTime),
             totalPooledEther: Number(rec.totalPooledEther),
             totalShares:      Number(rec.totalShares),
-            lidoPrice:        rec.totalShares ? Number(rec.totalPooledEther) / Number(rec.totalShares) : 0
+            lidoPrice:        rec.totalPooledEther ? Number(rec.totalShares) / Number(rec.totalPooledEther) : 0
           }));
           console.log(`[Main] Loaded ${historicalLido.length} historical Lido records.`);
         } catch (err) {

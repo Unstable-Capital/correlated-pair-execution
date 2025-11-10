@@ -322,10 +322,10 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
   // cleanData should be cutoff to the appropriate period already
   let values;
   if (requireLido) {
-    // Lido mode: use ratio of lidoPrice / lastMidPrice
+    // Lido mode: use ratio of lastMidPrice / lidoPrice
     values = cleanData
       .filter(r => r.lidoPrice !== 0 && r.lastMidPrice !== 0)
-      .map(r => r.lidoPrice / r.lastMidPrice);
+      .map(r => r.lastMidPrice / r.lidoPrice);
   } else {
     // Non-Lido mode: use just the lastMidPrice
     values = cleanData
