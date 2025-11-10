@@ -23,6 +23,7 @@ import { initRateLimiter } from './services/rateLimiter.js';
 import { checkPosition } from "./services/utils.js";
 import { installConsoleIntercept, runWithLoggerContext, createFileStream } from './services/logger.js';
 import { parseWalletsFromEnv } from './services/wallets.js';
+import { poolAbi } from './config/websocketConfig.js';
 
 // Format program start timestamp for outermost folder: YYYYMMDD_HHMMSS
 function formatStartTimestamp(d = new Date()) {
@@ -131,6 +132,30 @@ function configToCsv(resolved) {
     lines.push(row.join(','));
   }
   return lines.join(os.EOL) + os.EOL;
+}
+
+async function assertPoolTokenOrdering(cfg, pairIndex) {
+  const provider = cfg.signer?.provider;
+  if (!provider) throw new Error('Signer provider not initialized');
+  
+  const pool = new Contract(cfg.poolAddress, poolAbi, provider);
+  const poolToken0 = await retry(() => pool.token0(), {
+    onRetry: (err, attempt) => console.error(`[Pair ${pairIndex}] [Main] pool.token0 retry ${attempt}:`, err?.message || err)
+  });
+  const poolToken1 = await retry(() => pool.token1(), {
+    onRetry: (err, attempt) => console.error(`[Pair ${pairIndex}] [Main] pool.token1 retry ${attempt}:`, err?.message || err)
+  });
+
+  const configuredToken0 = ethers.getAddress(cfg.token0);
+  const configuredToken1 = ethers.getAddress(cfg.token1);
+  const onChainToken0 = ethers.getAddress(poolToken0);
+  const onChainToken1 = ethers.getAddress(poolToken1);
+  if (configuredToken0 !== onChainToken0 || configuredToken1 !== onChainToken1) {
+    throw new Error(
+      `Configured tokens (${configuredToken0}, ${configuredToken1}) do not match pool tokens (${onChainToken0}, ${onChainToken1})`
+    );
+  }
+  console.log(`[Pair ${pairIndex}] [Main] Pool token ordering verified.`);
 }
 
 // where we persist our history
@@ -428,6 +453,15 @@ async function main() {
       console.log(`[Pair ${i}] [Main] Token contracts initialized: ${cfg.tokenContracts.token0Symbol}/${cfg.tokenContracts.token1Symbol}`);
     } catch (error) {
       console.error(`[Pair ${i}] [Main] Failed to initialize token contracts:`, error);
+      process.exit(1);
+    }
+
+    // Ensure configured token addresses match pool's token0/token1 ordering
+    try {
+      await assertPoolTokenOrdering(cfg, i);
+      console.log(`[Pair ${i}] [Main] Uniswap pool token addresses match config.`);
+    } catch (error) {
+      console.error(`[Pair ${i}] [Main] Uniswap pool token addresses verification failed:`, error?.message || error);
       process.exit(1);
     }
 
