@@ -343,7 +343,7 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
   const stream = fs.createWriteStream(ratioFilePath, { flags: 'w', encoding: 'utf8' });
   sortedValues.forEach(value => stream.write(value.toFixed(10) + '\n'));
 
-  const mu = jStat.mean(values);
+  const mu = jStat.percentile(values, 0.5); // median (50th percentile)
   const thresholdHigh = jStat.percentile(values, highPct / 100);
   const thresholdLow  = jStat.percentile(values, lowPct  / 100);
 
