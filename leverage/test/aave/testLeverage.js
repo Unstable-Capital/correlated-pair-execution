@@ -25,7 +25,7 @@ async function testLeverage() {
     // Initialize token contracts using helper function
     console.log('[Test] Initializing token contracts...');
     const tokenContracts = await initializeTokenContracts(WSTETH_ADDRESS, WETH_ADDRESS, provider);
-    console.log(`[Test] ✅ Token contracts initialized: ${tokenContracts.token1Symbol}/${tokenContracts.token2Symbol}`);
+    console.log(`[Test] ✅ Token contracts initialized: ${tokenContracts.token0Symbol}/${tokenContracts.token1Symbol}`);
     
     // Initialize Aave contracts using helper function
     console.log('[Test] Initializing Aave contracts...');
@@ -36,16 +36,16 @@ async function testLeverage() {
     console.log('[Test] Checking current position...');
     const positionData = await checkPosition(tokenContracts, USER_ADDRESS, aaveContracts);
     console.log('[Test] Current position:', {
-      wstethCollateral: positionData.token1ATokenBalance,
-      wethDebt: positionData.token2VariableDebt,
-      wstethWallet: positionData.token1Balance,
-      wethWallet: positionData.token2Balance
+      wstethCollateral: positionData.token0ATokenBalance,
+      wethDebt: positionData.token1VariableDebt,
+      wstethWallet: positionData.token0Balance,
+      wethWallet: positionData.token1Balance
     });
     
     // Test leverage with different scenarios
     console.log('\n--- Test Case 1: Leverage wstETH position with trading LTV 50% ---');
     const leverageResult1 = await leverage({
-      targetToken: 'token1', // wstETH
+      targetToken: 'token0', // wstETH
       positionData: positionData,
       userAddress: USER_ADDRESS,
       tokenContracts: tokenContracts,
@@ -63,13 +63,13 @@ async function testLeverage() {
     // Get updated position for second test
     const updatedPosition1 = await checkPosition(tokenContracts, USER_ADDRESS, aaveContracts);
     console.log('[Test] Updated position after first leverage:', {
-      wstethCollateral: updatedPosition1.token1ATokenBalance,
-      wethDebt: updatedPosition1.token2VariableDebt
+      wstethCollateral: updatedPosition1.token0ATokenBalance,
+      wethDebt: updatedPosition1.token1VariableDebt
     });
     
     console.log('\n--- Test Case 2: Leverage with higher LTV (70%) ---');
     const leverageResult2 = await leverage({
-      targetToken: 'token1', // wstETH
+      targetToken: 'token0', // wstETH
       positionData: updatedPosition1,
       userAddress: USER_ADDRESS,
       tokenContracts: tokenContracts,
@@ -103,7 +103,7 @@ async function testDeleverage() {
     // Initialize token contracts using helper function
     console.log('[Test] Initializing token contracts...');
     const tokenContracts = await initializeTokenContracts(WSTETH_ADDRESS, WETH_ADDRESS, provider);
-    console.log(`[Test] ✅ Token contracts initialized: ${tokenContracts.token1Symbol}/${tokenContracts.token2Symbol}`);
+    console.log(`[Test] ✅ Token contracts initialized: ${tokenContracts.token0Symbol}/${tokenContracts.token1Symbol}`);
     
     // Initialize Aave contracts using helper function
     console.log('[Test] Initializing Aave contracts...');
@@ -114,17 +114,17 @@ async function testDeleverage() {
     console.log('[Test] Checking current position before deleverage...');
     const positionData = await checkPosition(tokenContracts, USER_ADDRESS, aaveContracts);
     console.log('[Test] Current position:', {
-      wstethCollateral: positionData.token1ATokenBalance,
-      wethDebt: positionData.token2VariableDebt,
-      currentLtv: positionData.token2VariableDebt > 0 ? 
-        ((parseFloat(positionData.token2VariableDebt) * parseFloat(positionData.token2UsdPrice)) / 
-         (parseFloat(positionData.token1ATokenBalance) * parseFloat(positionData.token1UsdPrice)) * 100).toFixed(2) + '%' : '0%'
+      wstethCollateral: positionData.token0ATokenBalance,
+      wethDebt: positionData.token1VariableDebt,
+      currentLtv: positionData.token1VariableDebt > 0 ? 
+        ((parseFloat(positionData.token1VariableDebt) * parseFloat(positionData.token1UsdPrice)) / 
+         (parseFloat(positionData.token0ATokenBalance) * parseFloat(positionData.token0UsdPrice)) * 100).toFixed(2) + '%' : '0%'
     });
     
     // Test deleverage with different scenarios
     console.log('\n--- Test Case 1: Deleverage to 50% LTV ---');
     const deleverageResult1 = await deleverage({
-      collateralToken: 'token1', // wstETH collateral
+      collateralToken: 'token0', // wstETH collateral
       positionData: positionData,
       userAddress: USER_ADDRESS,
       tokenContracts: tokenContracts,
@@ -142,16 +142,16 @@ async function testDeleverage() {
     // Get updated position for second test
     const updatedPosition1 = await checkPosition(tokenContracts, USER_ADDRESS, aaveContracts);
     console.log('[Test] Updated position after first deleverage:', {
-      wstethCollateral: updatedPosition1.token1ATokenBalance,
-      wethDebt: updatedPosition1.token2VariableDebt,
-      newLtv: updatedPosition1.token2VariableDebt > 0 ? 
-        ((parseFloat(updatedPosition1.token2VariableDebt) * parseFloat(updatedPosition1.token2UsdPrice)) / 
-         (parseFloat(updatedPosition1.token1ATokenBalance) * parseFloat(updatedPosition1.token1UsdPrice)) * 100).toFixed(2) + '%' : '0%'
+      wstethCollateral: updatedPosition1.token0ATokenBalance,
+      wethDebt: updatedPosition1.token1VariableDebt,
+      newLtv: updatedPosition1.token1VariableDebt > 0 ? 
+        ((parseFloat(updatedPosition1.token1VariableDebt) * parseFloat(updatedPosition1.token1UsdPrice)) / 
+         (parseFloat(updatedPosition1.token0ATokenBalance) * parseFloat(updatedPosition1.token0UsdPrice)) * 100).toFixed(2) + '%' : '0%'
     });
     
     console.log('\n--- Test Case 2: Deleverage to 70% LTV (more aggressive) ---');
     const deleverageResult2 = await deleverage({
-      collateralToken: 'token1', // wstETH collateral
+      collateralToken: 'token0', // wstETH collateral
       positionData: updatedPosition1,
       userAddress: USER_ADDRESS,
       tokenContracts: tokenContracts,
@@ -168,11 +168,11 @@ async function testDeleverage() {
     
     const finalPosition = await checkPosition(tokenContracts, USER_ADDRESS, aaveContracts);
     console.log('[Test] Final position after deleverage tests:', {
-      wstethCollateral: finalPosition.token1ATokenBalance,
-      wethDebt: finalPosition.token2VariableDebt,
-      finalLtv: finalPosition.token2VariableDebt > 0 ? 
-        ((parseFloat(finalPosition.token2VariableDebt) * parseFloat(finalPosition.token2UsdPrice)) / 
-         (parseFloat(finalPosition.token1ATokenBalance) * parseFloat(finalPosition.token1UsdPrice)) * 100).toFixed(2) + '%' : '0%'
+      wstethCollateral: finalPosition.token0ATokenBalance,
+      wethDebt: finalPosition.token1VariableDebt,
+      finalLtv: finalPosition.token1VariableDebt > 0 ? 
+        ((parseFloat(finalPosition.token1VariableDebt) * parseFloat(finalPosition.token1UsdPrice)) / 
+         (parseFloat(finalPosition.token0ATokenBalance) * parseFloat(finalPosition.token0UsdPrice)) * 100).toFixed(2) + '%' : '0%'
     });
     
     console.log('\n=== 🎉 Deleverage Tests Completed Successfully! ===');
@@ -203,7 +203,7 @@ async function testEdgeCases() {
     console.log('--- Edge Case 1: Leverage when already at high LTV ---');
     try {
       const edgeResult1 = await leverage({
-        targetToken: 'token1',
+        targetToken: 'token0',
         positionData: positionData,
         userAddress: USER_ADDRESS,
         tokenContracts: tokenContracts,
@@ -219,10 +219,10 @@ async function testEdgeCases() {
     
     console.log('\n--- Edge Case 2: Deleverage when no debt exists ---');
     // First, let's check if there's debt
-    if (parseFloat(positionData.token2VariableDebt) === 0) {
+    if (parseFloat(positionData.token1VariableDebt) === 0) {
       console.log('[Test] No debt found - testing deleverage with zero debt');
       const edgeResult2 = await deleverage({
-        collateralToken: 'token1',
+        collateralToken: 'token0',
         positionData: positionData,
         userAddress: USER_ADDRESS,
         tokenContracts: tokenContracts,
@@ -239,7 +239,7 @@ async function testEdgeCases() {
     console.log('\n--- Edge Case 3: Test with minimal amounts ---');
     try {
       const edgeResult3 = await leverage({
-        targetToken: 'token1',
+        targetToken: 'token0',
         positionData: positionData,
         userAddress: USER_ADDRESS,
         tokenContracts: tokenContracts,

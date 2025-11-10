@@ -20,8 +20,8 @@ async function main() {
     tokenContracts = await initializeTokenContracts(wstethBaseAddress, wethBaseAddress, provider);
     
     console.log('[Test] Token contracts initialized successfully');
+    console.log(`[Test] - ${tokenContracts.token0Symbol}(${tokenContracts.token0Decimals} decimals): ${tokenContracts.addresses.token0}`);
     console.log(`[Test] - ${tokenContracts.token1Symbol}(${tokenContracts.token1Decimals} decimals): ${tokenContracts.addresses.token1}`);
-    console.log(`[Test] - ${tokenContracts.token2Symbol}(${tokenContracts.token2Decimals} decimals): ${tokenContracts.addresses.token2}`);
   } catch (error) {
     console.error('[Test] Failed to initialize token contracts:', error);
     process.exit(1);

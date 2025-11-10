@@ -10,11 +10,11 @@ import { logTrade } from "../services/logger.js";
  * Initialize Aave contracts for a given pool proxy address
  * @param {string} poolProxyAddress - Aave pool proxy address
  * @param {Object} provider - Ethers provider instance
+ * @param {string|null} token0Address - Optional token0 address to fetch reserve LTVs
  * @param {string|null} token1Address - Optional token1 address to fetch reserve LTVs
- * @param {string|null} token2Address - Optional token2 address to fetch reserve LTVs
  * @returns {Promise<Object>} Object containing all Aave contract instances and optional token LTVs
  */
-export async function initializeAaveContracts(poolProxyAddress, provider, token1Address = null, token2Address = null) {
+export async function initializeAaveContracts(poolProxyAddress, provider, token0Address = null, token1Address = null) {
   try {
     // Get Aave pool contract
     const aavePool = new ethers.Contract(poolProxyAddress, aavePoolProxyImplAbi, provider);
@@ -40,27 +40,27 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token1
     // Optionally fetch LTVs for provided token addresses
     let tokenLtvs = null;
     try {
+      const token0Res = token0Address
+        ? await retry(() => dataProvider.getReserveConfigurationData(token0Address), {
+            onRetry: (err, attempt) => console.error(`[Aave Init] getReserveConfigurationData(token0) retry ${attempt}:`, err?.message || err)
+          })
+        : null;
       const token1Res = token1Address
         ? await retry(() => dataProvider.getReserveConfigurationData(token1Address), {
             onRetry: (err, attempt) => console.error(`[Aave Init] getReserveConfigurationData(token1) retry ${attempt}:`, err?.message || err)
           })
         : null;
-      const token2Res = token2Address
-        ? await retry(() => dataProvider.getReserveConfigurationData(token2Address), {
-            onRetry: (err, attempt) => console.error(`[Aave Init] getReserveConfigurationData(token2) retry ${attempt}:`, err?.message || err)
-          })
-        : null;
 
       tokenLtvs = {
+        token0: token0Res ? {
+          address: token0Address,
+          borrowLtv: Number(token0Res.ltv),
+          liquidationLtv: Number(token0Res.liquidationThreshold)
+        } : null,
         token1: token1Res ? {
           address: token1Address,
           borrowLtv: Number(token1Res.ltv),
           liquidationLtv: Number(token1Res.liquidationThreshold)
-        } : null,
-        token2: token2Res ? {
-          address: token2Address,
-          borrowLtv: Number(token2Res.ltv),
-          liquidationLtv: Number(token2Res.liquidationThreshold)
         } : null
       };
     } catch (ltvErr) {
@@ -357,7 +357,7 @@ export async function aaveRepay({
 /**
  * Leverage position by borrowing against collateral and swapping to increase position
  * @param {Object} params
- * @param {string} params.targetToken - Token address we want to increase position in ('token1' or 'token2')
+ * @param {string} params.targetToken - Token address we want to increase position in ('token0' or 'token1')
  * @param {Object} params.positionData - Current position data from checkPosition
  * @param {string} params.userAddress - User address
  * @param {Object} params.tokenContracts - Token contract instances with metadata
@@ -369,7 +369,7 @@ export async function aaveRepay({
  * @returns {Promise<string>} Final transaction hash
  */
 export async function leverage({
-  targetToken, // 'token1' or 'token2'
+  targetToken, // 'token0' or 'token1'
   positionData,
   userAddress,
   signingTokenContracts,
@@ -383,19 +383,19 @@ export async function leverage({
   signalPrice = null
 }) {
   // Determine which token is target and which is borrow
-  const isToken1Target = targetToken === 'token1';
-  const targetTokenAddress = isToken1Target ? positionData.token1Address : positionData.token2Address;
-  const borrowTokenAddress = isToken1Target ? positionData.token2Address : positionData.token1Address;
+  const isToken0Target = targetToken === 'token0';
+  const targetTokenAddress = isToken0Target ? positionData.token0Address : positionData.token1Address;
+  const borrowTokenAddress = isToken0Target ? positionData.token1Address : positionData.token0Address;
 
-  const targetTokenContract = isToken1Target ? signingTokenContracts.token1 : signingTokenContracts.token2;
-  const borrowTokenContract = isToken1Target ? signingTokenContracts.token2 : signingTokenContracts.token1;
+  const targetTokenContract = isToken0Target ? signingTokenContracts.token0 : signingTokenContracts.token1;
+  const borrowTokenContract = isToken0Target ? signingTokenContracts.token1 : signingTokenContracts.token0;
   
-  const targetSymbol = isToken1Target ? positionData.token1Symbol : positionData.token2Symbol;
-  const borrowSymbol = isToken1Target ? positionData.token2Symbol : positionData.token1Symbol;
-  const targetDecimals = isToken1Target ? positionData.token1Decimals : positionData.token2Decimals;
-  const borrowDecimals = isToken1Target ? positionData.token2Decimals : positionData.token1Decimals;
+  const targetSymbol = isToken0Target ? positionData.token0Symbol : positionData.token1Symbol;
+  const borrowSymbol = isToken0Target ? positionData.token1Symbol : positionData.token0Symbol;
+  const targetDecimals = isToken0Target ? positionData.token0Decimals : positionData.token1Decimals;
+  const borrowDecimals = isToken0Target ? positionData.token1Decimals : positionData.token0Decimals;
 
-  const swapDirection = isToken1Target ? TradeDirection.TOKEN2_TO_TOKEN1 : TradeDirection.TOKEN1_TO_TOKEN2;
+  const swapDirection = isToken0Target ? TradeDirection.TOKEN1_TO_TOKEN0 : TradeDirection.TOKEN0_TO_TOKEN1;
 
   console.log(`[Leverage] Starting leverage operation for ${targetSymbol} against ${borrowSymbol}`);
   console.log(`[Leverage] Trading LTV: ${(tradingLtv * 100).toFixed(1)}%`);
@@ -404,10 +404,10 @@ export async function leverage({
 
   try {
     // Use existing position data instead of making new RPC calls
-    const currentCollateral = isToken1Target ? positionData.token1ATokenBalance : positionData.token2ATokenBalance;
-    const currentDebt = isToken1Target ? positionData.token2VariableDebt : positionData.token1VariableDebt;
-    const targetPriceUsd = isToken1Target ? positionData.token1UsdPrice : positionData.token2UsdPrice;
-    const borrowPriceUsd = isToken1Target ? positionData.token2UsdPrice : positionData.token1UsdPrice;
+    const currentCollateral = isToken0Target ? positionData.token0ATokenBalance : positionData.token1ATokenBalance;
+    const currentDebt = isToken0Target ? positionData.token1VariableDebt : positionData.token0VariableDebt;
+    const targetPriceUsd = isToken0Target ? positionData.token0UsdPrice : positionData.token1UsdPrice;
+    const borrowPriceUsd = isToken0Target ? positionData.token1UsdPrice : positionData.token0UsdPrice;
 
     console.log(`[Leverage] Current ${targetSymbol} collateral: ${currentCollateral} (~$${(parseFloat(currentCollateral) * parseFloat(targetPriceUsd)).toFixed(2)})`);
     console.log(`[Leverage] Current ${borrowSymbol} debt: ${currentDebt} (~$${(parseFloat(currentDebt) * parseFloat(borrowPriceUsd)).toFixed(2)})`);
@@ -422,7 +422,7 @@ export async function leverage({
       console.log(`[Leverage] Already at or above trading LTV (${((currentDebtValueUsd / collateralValueUsd) * 100).toFixed(1)}%). No additional borrowing needed.`);
 
       // Swap any borrow tokens in wallet to target (collateral) token
-      const borrowWalletBalanceHuman = isToken1Target ? positionData.token2Balance : positionData.token1Balance; // already human-readable
+      const borrowWalletBalanceHuman = isToken0Target ? positionData.token1Balance : positionData.token0Balance; // already human-readable
       const borrowWalletBalanceWei = ethers.parseUnits(borrowWalletBalanceHuman, borrowDecimals);
       if (borrowWalletBalanceWei > 0n) {
         console.log(`[Leverage] Found ${borrowWalletBalanceHuman} ${borrowSymbol} in wallet. Swapping to ${targetSymbol}...`);
@@ -559,7 +559,7 @@ export async function leverage({
 /**
  * Deleverage position by withdrawing collateral, swapping, and repaying debt
  * @param {Object} params
- * @param {string} params.collateralToken - Token to withdraw collateral from ('token1' or 'token2')
+ * @param {string} params.collateralToken - Token to withdraw collateral from ('token0' or 'token1')
  * @param {Object} params.positionData - Current position data from checkPosition
  * @param {string} params.userAddress - User address  
  * @param {Object} params.tokenContracts - Token contract instances with metadata
@@ -571,7 +571,7 @@ export async function leverage({
  * @returns {Promise<string>} Final transaction hash
  */
 export async function deleverage({
-  collateralToken, // 'token1' or 'token2'
+  collateralToken, // 'token0' or 'token1'
   positionData,
   userAddress,
   signingTokenContracts,
@@ -586,19 +586,19 @@ export async function deleverage({
   signalPrice = null
 }) {
   // Determine which token is collateral and which is debt
-  const isToken1Collateral = collateralToken === 'token1';
-  const collateralTokenAddress = isToken1Collateral ? positionData.token1Address : positionData.token2Address;
-  const debtTokenAddress = isToken1Collateral ? positionData.token2Address : positionData.token1Address;
+  const isToken0Collateral = collateralToken === 'token0';
+  const collateralTokenAddress = isToken0Collateral ? positionData.token0Address : positionData.token1Address;
+  const debtTokenAddress = isToken0Collateral ? positionData.token1Address : positionData.token0Address;
 
-  const collateralTokenContract = isToken1Collateral ? signingTokenContracts.token1 : signingTokenContracts.token2;
-  const debtTokenContract = isToken1Collateral ? signingTokenContracts.token2 : signingTokenContracts.token1;
+  const collateralTokenContract = isToken0Collateral ? signingTokenContracts.token0 : signingTokenContracts.token1;
+  const debtTokenContract = isToken0Collateral ? signingTokenContracts.token1 : signingTokenContracts.token0;
   
-  const collateralSymbol = isToken1Collateral ? positionData.token1Symbol : positionData.token2Symbol;
-  const debtSymbol = isToken1Collateral ? positionData.token2Symbol : positionData.token1Symbol;
-  const collateralDecimals = isToken1Collateral ? positionData.token1Decimals : positionData.token2Decimals;
-  const debtDecimals = isToken1Collateral ? positionData.token2Decimals : positionData.token1Decimals;
+  const collateralSymbol = isToken0Collateral ? positionData.token0Symbol : positionData.token1Symbol;
+  const debtSymbol = isToken0Collateral ? positionData.token1Symbol : positionData.token0Symbol;
+  const collateralDecimals = isToken0Collateral ? positionData.token0Decimals : positionData.token1Decimals;
+  const debtDecimals = isToken0Collateral ? positionData.token1Decimals : positionData.token0Decimals;
 
-  const swapDirection = isToken1Collateral ? TradeDirection.TOKEN1_TO_TOKEN2 : TradeDirection.TOKEN2_TO_TOKEN1;
+  const swapDirection = isToken0Collateral ? TradeDirection.TOKEN0_TO_TOKEN1 : TradeDirection.TOKEN1_TO_TOKEN0;
 
   console.log(`[Deleverage] Starting deleverage operation for ${collateralSymbol} collateral`);
   console.log(`[Deleverage] Trading LTV: ${(tradingLtv * 100).toFixed(1)}%`);
@@ -607,15 +607,15 @@ export async function deleverage({
 
   try {
     // Use existing position data instead of making new RPC calls
-    const currentCollateral = isToken1Collateral ? positionData.token1ATokenBalance : positionData.token2ATokenBalance;
-    const currentDebt = isToken1Collateral ? positionData.token2VariableDebt : positionData.token1VariableDebt;
-    const collateralPriceUsd = isToken1Collateral ? positionData.token1UsdPrice : positionData.token2UsdPrice;
-    const debtPriceUsd = isToken1Collateral ? positionData.token2UsdPrice : positionData.token1UsdPrice;
+    const currentCollateral = isToken0Collateral ? positionData.token0ATokenBalance : positionData.token1ATokenBalance;
+    const currentDebt = isToken0Collateral ? positionData.token1VariableDebt : positionData.token0VariableDebt;
+    const collateralPriceUsd = isToken0Collateral ? positionData.token0UsdPrice : positionData.token1UsdPrice;
+    const debtPriceUsd = isToken0Collateral ? positionData.token1UsdPrice : positionData.token0UsdPrice;
     
     // ERROR SCENARIO NOTE: otherCollateral and otherDebt are only non-zero in an error scenario
     // Because we might have more than one token debt or collateral
-    const otherCollateral = isToken1Collateral ? positionData.token2ATokenBalance : positionData.token1ATokenBalance;
-    const otherDebt = isToken1Collateral ? positionData.token1VariableDebt : positionData.token2VariableDebt;
+    const otherCollateral = isToken0Collateral ? positionData.token1ATokenBalance : positionData.token0ATokenBalance;
+    const otherDebt = isToken0Collateral ? positionData.token0VariableDebt : positionData.token1VariableDebt;
 
     console.log(`[Deleverage] Current ${collateralSymbol} collateral: ${currentCollateral} (~$${(parseFloat(currentCollateral) * parseFloat(collateralPriceUsd)).toFixed(2)})`);
     console.log(`[Deleverage] Current ${debtSymbol} debt: ${currentDebt} (~$${(parseFloat(currentDebt) * parseFloat(debtPriceUsd)).toFixed(2)})`);
@@ -666,7 +666,7 @@ export async function deleverage({
       console.log(`[Deleverage] Checking wallet for debt tokens to repay...`);
       
       // Swap any collateral tokens in wallet to debt token
-      const collateralWalletBalanceHuman = isToken1Collateral ? positionData.token1Balance : positionData.token2Balance; // already human-readable
+      const collateralWalletBalanceHuman = isToken0Collateral ? positionData.token0Balance : positionData.token1Balance; // already human-readable
       const collateralWalletBalanceWei = ethers.parseUnits(collateralWalletBalanceHuman, collateralDecimals);
       if (collateralWalletBalanceWei > 0n) {
         console.log(`[Deleverage] Found ${collateralWalletBalanceHuman} ${collateralSymbol} in wallet. Swapping to ${debtSymbol}...`);

@@ -94,7 +94,8 @@ export class Executor extends EventEmitter {
     // Clean historical swaps
     swap.timestamp = Number(swap.timestamp);
     const sqrtPrice = Number(swap.sqrtPriceX96); // Calculate midPrice from sqrtPriceX96
-    swap.midPrice = 1 / (Math.pow(sqrtPrice / Math.pow(2, 96), 2));
+    const sqrtRatio = sqrtPrice / Math.pow(2, 96);
+    swap.midPrice = Math.pow(sqrtRatio, 2); // token1/token0 mid price
 
     this.data.swaps.push(swap);
 
@@ -377,7 +378,7 @@ export class Executor extends EventEmitter {
     const sum0 = swaps.reduce((a, s) => a + Math.abs(s.amount0), 0);
     const sum1 = swaps.reduce((a, s) => a + Math.abs(s.amount1), 0);
     const sumUSD = swaps.reduce((a, s) => a + Math.abs(s.amountUSD), 0);
-    const price = sum1 ? sum0 / sum1 : 0;
+    const price = sum0 ? sum1 / sum0 : 0;
     const lastMidPrice = swaps[swaps.length - 1].midPrice;
     return { timestamp: binTs, amount0: sum0, amount1: sum1, amountUSD: sumUSD, price, lastMidPrice };
   }

@@ -118,24 +118,24 @@ export async function getSwapQuote(chain, fromToken, toToken, amount, userAddres
 } 
 
 export const TradeDirection = {
-  TOKEN1_TO_TOKEN2: 'TOKEN1_TO_TOKEN2',
-  TOKEN2_TO_TOKEN1: 'TOKEN2_TO_TOKEN1'
+  TOKEN0_TO_TOKEN1: 'TOKEN0_TO_TOKEN1',
+  TOKEN1_TO_TOKEN0: 'TOKEN1_TO_TOKEN0'
 };
 
-// `signalPrice` is always token2 / token1
+// `signalPrice` is always token1 / token0
 function buildSignalComparison(signalPrice, swapDirection, fromAmount, toAmount) {
   if (!signalPrice || !swapDirection || !fromAmount || !toAmount 
     || !Number.isFinite(signalPrice) || signalPrice <= 0
     || !Number.isFinite(fromAmount) || fromAmount <= 0
     || !Number.isFinite(toAmount) || toAmount <= 0) return '';
 
-  const settledPrice = swapDirection === TradeDirection.TOKEN1_TO_TOKEN2 ? toAmount / fromAmount : fromAmount / toAmount;
+  const settledPrice = swapDirection === TradeDirection.TOKEN0_TO_TOKEN1 ? toAmount / fromAmount : fromAmount / toAmount;
   if (!settledPrice || !Number.isFinite(settledPrice) || settledPrice <= 0) return '';
 
   const pctDiff = ((settledPrice - signalPrice) / signalPrice) * 100;
   if (!Number.isFinite(pctDiff)) return '';
 
-  const better = swapDirection === TradeDirection.TOKEN1_TO_TOKEN2 ? pctDiff >= 0 : pctDiff <= 0;
+  const better = swapDirection === TradeDirection.TOKEN0_TO_TOKEN1 ? pctDiff >= 0 : pctDiff <= 0;
   const label = better ? 'better than signal' : 'worse than signal';
 
   return ` (${Math.abs(pctDiff).toFixed(2)}% ${label})`;
