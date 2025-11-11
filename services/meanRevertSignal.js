@@ -316,21 +316,30 @@ function determineAction(newPosition, newSignal) {
  * @param {Number} highPct    - upper percentile (e.g. 95)
  * @param {Number} lowPct     - lower percentile (e.g. 5)
  * @param {Boolean} requireLido - whether to use Lido ratio or just mid price
- * @returns {{mu: Number, thresholdHigh: Number, thresholdLow: Number, ratios: Number[]}}
+ * @returns {{mu: Number, thresholdHigh: Number, thresholdLow: Number, ratios: Number[], currentValue: Number, currentValuePercentile: Number}}
  */
 export function computeThresholds(cleanData, windowDays, highPct, lowPct, requireLido = false, ratioFilePath = null) {
   // cleanData should be cutoff to the appropriate period already
+  const MAD_SCALE = 1.4826;
+  const INITIAL_Z = 3.5;
+  const Z_INCREMENT = 0.5;
+  const MAX_Z = 10;
+  const MAX_REMOVAL_RATIO = 0.01; // 1%
+
+  // Build ratio/price list (must be positive for log space)
   let values;
   if (requireLido) {
     // Lido mode: use ratio of lastMidPrice / lidoPrice
     values = cleanData
-      .filter(r => r.lidoPrice !== 0 && r.lastMidPrice !== 0)
-      .map(r => r.lastMidPrice / r.lidoPrice);
+      .filter(r => r.lidoPrice > 0 && r.lastMidPrice > 0)
+      .map(r => r.lastMidPrice / r.lidoPrice)
+      .filter(v => v > 0);
   } else {
     // Non-Lido mode: use just the lastMidPrice
     values = cleanData
-      .filter(r => r.lastMidPrice !== 0)
-      .map(r => r.lastMidPrice);
+      .filter(r => r.lastMidPrice > 0)
+      .map(r => r.lastMidPrice)
+      .filter(v => v > 0);
   }
 
   if (values.length < 2) {
@@ -338,25 +347,79 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
     return { mu: null, thresholdHigh: null, thresholdLow: null, ratios: null };
   }
 
-  // write sorted values to file for debugging
-  const sortedValues = values.slice().sort((a, b) => a - b);
+  // Get current value before we filter out the outlier (current value might be outlier)
+  const currentValue = values[values.length - 1];
+
+  // Pre-compute log space representations for robust MAD-based filtering.
+  const datapoints = values.map(value => ({ value, logValue: Math.log(value) }));
+  const logValues = datapoints.map(dp => dp.logValue);
+  const median = jStat.median(logValues);
+  const medianAbsDeviations = logValues.map(lv => Math.abs(lv - median));
+  const mad = jStat.median(medianAbsDeviations);
+
+  let zThreshold = INITIAL_Z;
+  let filteredPoints = datapoints;
+  let outliers = [];
+  // If `mad === 0`, it's a perfectly stable dataset, so we just leave `filteredPoints = datapoints`.
+  if (mad !== 0) {
+    const scoredPoints = datapoints.map(dp => ({
+      ...dp,
+      z: (dp.logValue - median) / (MAD_SCALE * mad)
+    }));
+
+    while (true) {
+      filteredPoints = scoredPoints.filter(dp => Math.abs(dp.z) <= zThreshold);
+      outliers = scoredPoints.filter(dp => Math.abs(dp.z) > zThreshold);
+      const removalRatio = outliers.length / scoredPoints.length;
+
+      if (removalRatio <= MAX_REMOVAL_RATIO) {
+        break; // We are done
+      }
+
+      zThreshold += Z_INCREMENT;
+
+      if (zThreshold > MAX_Z) {
+        throw new Error(
+          `[Threshold] Outlier removal still exceeds ${(MAX_REMOVAL_RATIO * 100).toFixed(2)}% (actual ${(removalRatio * 100).toFixed(2)}%) at z=${zThreshold}.`
+        );
+      }
+    }
+  }
+
+  if (outliers.length) {
+    const outlierMsg = outliers.map(outlier => (
+      `${outlier.value.toFixed(10)} z=${outlier.z.toFixed(2)}`
+    )).join(' | ');
+    console.log(`[Threshold] Removed ${outliers.length}/${datapoints.length} outliers using log-ratio z>${zThreshold.toFixed(1)}. (${outlierMsg})`);
+  }
+
+  const filteredValues = filteredPoints.map(dp => dp.value);
+
+  // write sorted filtered values to file for debugging
+  const sortedValues = filteredValues.slice().sort((a, b) => a - b);
   const stream = fs.createWriteStream(ratioFilePath, { flags: 'w', encoding: 'utf8' });
   sortedValues.forEach(value => stream.write(value.toFixed(10) + '\n'));
+  stream.end();
 
-  const mu = jStat.percentile(values, 0.5); // median (50th percentile)
-  const thresholdHigh = jStat.percentile(values, highPct / 100);
-  const thresholdLow  = jStat.percentile(values, lowPct  / 100);
+  // Swap with the block below to use a percentile based signal
+  // const mu = jStat.percentile(filteredValues, 0.5); // median (50th percentile)
+  // const thresholdHigh = jStat.percentile(filteredValues, highPct / 100);
+  // const thresholdLow  = jStat.percentile(filteredValues, lowPct  / 100);
 
   // Swap with the block below to use a normal distribution signal
-  // const mu = jStat.mean(values);
-  // const sigma = jStat.stdev(values, true);
-  // const thresholdHigh = jStat.normal.inv(highPct / 100, mu, sigma);
-  // const thresholdLow  = jStat.normal.inv(lowPct  / 100, mu, sigma);
+  const mu = jStat.mean(filteredValues);
+  const sigma = jStat.stdev(filteredValues, true);
+  const thresholdHigh = jStat.normal.inv(highPct / 100, mu, sigma);
+  const thresholdLow  = jStat.normal.inv(lowPct  / 100, mu, sigma);
+
+  const currentValueZ = (currentValue - mu) / sigma;
+  const pct = jStat.normal.cdf(currentValueZ, 0, 1) * 100;
+  const currentValuePercentile = Math.min(Math.max(pct, 0), 100);
 
   console.log(
-    `[Threshold] µ=${mu.toFixed(6)}, low(${lowPct}%)=${thresholdLow.toFixed(6)}, high(${highPct}%)=${thresholdHigh.toFixed(6)}, n=${values.length}`
+    `[Threshold] µ=${mu.toFixed(6)}, low(${lowPct}%)=${thresholdLow.toFixed(6)}, high(${highPct}%)=${thresholdHigh.toFixed(6)}, n=${filteredValues.length}`
   );
-  return { mu, thresholdHigh, thresholdLow, ratios: values };
+  return { mu, thresholdHigh, thresholdLow, currentValue, currentValuePercentile };
 }
 
 /**
@@ -370,18 +433,13 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
  */
 export async function executeMeanRevertSignal(cleanData, requireLido = false, config) {
   // derive thresholds + mean
-  const { mu, thresholdHigh, thresholdLow, ratios } = computeThresholds(
+  const { mu, thresholdHigh, thresholdLow, currentValue, currentValuePercentile } = computeThresholds(
     cleanData, config.timeWindowDays, config.highPercentile, config.lowPercentile, requireLido, config.ratioFilePath
   );
-  if (mu === null) return;
+  if (mu === null || typeof currentValue !== 'number' || typeof currentValuePercentile !== 'number') throw new Error('Unable to compute thresholds or current value');
 
-  // compute current value & percentile
-  const currentValue = ratios[ratios.length - 1];
-  const rank = ratios.sort((a, b) => a - b).findIndex(v => v >= currentValue);
-  const pct = (rank / ratios.length) * 100;
-  
   const dataType = requireLido ? 'price ratio' : 'mid price';
-  console.log(`[Mean Revert] current ${dataType}=${currentValue.toFixed(6)}, pct=${pct.toFixed(2)}%`);
+  console.log(`[Mean Revert] current ${dataType}=${currentValue.toFixed(6)}, pct=${currentValuePercentile.toFixed(2)}%`);
 
   // Check position using token contracts from config
   if (!config || !config.tokenContracts) {
