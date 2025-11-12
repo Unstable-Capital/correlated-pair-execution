@@ -252,15 +252,15 @@ Options:
   --token0 <address>                            First token address (repeat per pair)
   --token1 <address>                            Second token address (repeat per pair)
   --pool-address <address>                      Uniswap pool address (repeat per pair)
-  --time-window <days>                          Time window for signal calculation (repeat per pair)
+  --time-window-days <days>                     Time window for signal calculation (repeat per pair)
   --high-percentile <number>                    High percentile threshold (repeat per pair)
   --low-percentile <number>                     Lower percentile threshold (repeat per pair)
-  --safety-margin <percent>                     Safety buffer below liquidation LTV (repeat per pair)
-  --rounding-margin <percent>                   Rounding buffer below collateral LTV (repeat per pair)
+  --safety-margin-percent <percent>             Safety buffer below liquidation LTV (repeat per pair)
+  --rounding-margin-percent <percent>           Rounding buffer below collateral LTV (repeat per pair)
   --target-num-trades <int>                     Leverage cycles to derive target LTV (repeat per pair)
   --approve-token <true|false>                  Approve per-swap (repeat per pair)
   --require-lido <true|false>                   Require Lido functionality (repeat per pair)
-  --rolling-rate-limit-period <sec>             RPC limiter window (repeat per pair; must all match)
+  --rolling-rate-limit-period-sec <sec>         RPC limiter window (repeat per pair; must all match)
   --rolling-rate-limit-num-request <n>          RPC limiter max requests (repeat per pair; must all match)
   --bin-size <sec>                              Bin size in seconds (repeat per pair)
   --wallet-index <int>                          Wallet index from WALLETS_JSON (repeat per pair)
@@ -269,15 +269,15 @@ Options:
   --help                       Show this help message
 
 Examples:
-  # WETH/WSTETH pair with Lido and custom margins and trades
-  node index.js --chain base --token0 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --token1 0x4200000000000000000000000000000000000006 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --require-lido --safety-margin 2 --rounding-margin 0.1 --target-num-trades 3
+  # Base WETH/wstETH pair (mirrors config.csv values)
+  node index.js --chain base --wallet-index 0 --token0 0x4200000000000000000000000000000000000006 --token1 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --time-window-days 7 --high-percentile 85 --low-percentile 15 --bin-size 120 --require-lido true --safety-margin-percent 1.5 --rounding-margin-percent 0.1 --target-num-trades 10 --approve-token false --rolling-rate-limit-period-sec 1 --rolling-rate-limit-num-request 15 --log-file true
 
-  # Generic pair without Lido
-  node index.js --chain mainnet --token0 0xA0b86a33E6441b8c4C8D7d3C3Bc0C8c8c8c8c8c8 --token1 0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984 --pool-address 0x0987654321098765432109876543210987654321
+  # Arbitrum USDC/USDT pair (mirrors config.csv values, no Lido)
+  node index.js --chain arbitrum --wallet-index 0 --token0 0xaf88d065e77c8cC2239327C5EDb3A432268e5831 --token1 0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9 --pool-address 0xbE3aD6a5669Dc0B8b12FeBC03608860C31E2eef6 --time-window-days 7 --high-percentile 85 --low-percentile 15 --bin-size 120 --require-lido false --safety-margin-percent 1.5 --rounding-margin-percent 0.1 --target-num-trades 10 --approve-token false --rolling-rate-limit-period-sec 1 --rolling-rate-limit-num-request 15 --log-file true
 
-  # Two pairs, same wallet but different chains
-  node index.js --chain arbitrum --wallet-index 0 --token0 0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9 --token1 0xaf88d065e77c8cC2239327C5EDb3A432268e5831 --pool-address 0xbE3aD6a5669Dc0B8b12FeBC03608860C31E2eef6 --high-percentile 60 --low-percentile 40 --bin-size 120 
-                --chain base     --wallet-index 0 --token0 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --token1 0x4200000000000000000000000000000000000006 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --high-percentile 60 --low-percentile 40 --bin-size 120
+  # Two pairs, same wallet different chains
+  node index.js --chain arbitrum --wallet-index 0 --token0 0xaf88d065e77c8cC2239327C5EDb3A432268e5831 --token1 0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9 --pool-address 0xbE3aD6a5669Dc0B8b12FeBC03608860C31E2eef6 --time-window-days 7 --high-percentile 85 --low-percentile 15 --bin-size 120 --require-lido false --safety-margin-percent 1.5 --rounding-margin-percent 0.1 --target-num-trades 10 --approve-token false --rolling-rate-limit-period-sec 1 --rolling-rate-limit-num-request 15 --log-file true \\
+                --chain base     --wallet-index 0 --token0 0x4200000000000000000000000000000000000006 --token1 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --time-window-days 7 --high-percentile 85 --low-percentile 15 --bin-size 120 --require-lido true --safety-margin-percent 1.5 --rounding-margin-percent 0.1 --target-num-trades 10 --approve-token false --rolling-rate-limit-period-sec 1 --rolling-rate-limit-num-request 15 --log-file true
         `);
         process.exit(0);
     }

@@ -311,12 +311,13 @@ function determineAction(newPosition, newSignal) {
 
 /**
  * Compute high/low thresholds and mean from historical data distribution.
- * @param {Array} cleanData   - minute-aligned merged data
- * @param {Number} windowDays - lookback window in days
- * @param {Number} highPct    - upper percentile (e.g. 95)
- * @param {Number} lowPct     - lower percentile (e.g. 5)
- * @param {Boolean} requireLido - whether to use Lido ratio or just mid price
- * @returns {{mu: Number, thresholdHigh: Number, thresholdLow: Number, ratios: Number[], currentValue: Number, currentValuePercentile: Number}}
+ * @param {Array<Object>} cleanData - Bin-aligned merged data.
+ * @param {Number} windowDays - Lookback window in days (cleanData is expected to be pre-filtered to this window).
+ * @param {Number} highPct - Upper percentile (e.g. 95).
+ * @param {Number} lowPct - Lower percentile (e.g. 5).
+ * @param {Boolean} requireLido - Whether to evaluate ratio (true) or raw mid price (false).
+ * @param {string|null} ratioFilePath - Optional file path to dump the filtered distribution for debugging.
+ * @returns {{mu: number|null, thresholdHigh: number|null, thresholdLow: number|null, currentValue?: number, currentValuePercentile?: number, ratios?: number[]|null}}
  */
 export function computeThresholds(cleanData, windowDays, highPct, lowPct, requireLido = false, ratioFilePath = null) {
   // cleanData should be cutoff to the appropriate period already
@@ -423,13 +424,10 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
 }
 
 /**
- * Main signal: calculates thresholds and evaluates trade entry/exit.
- * @param {Array} cleanData   - minute-aligned merged data
- * @param {Number} timeWindowDays - lookback window in days
- * @param {Number} highPercentile    - entry upper percentile
- * @param {Number} lowPercentile     - entry lower percentile
- * @param {Boolean} requireLido - whether to use Lido ratio or just mid price
- * @param {Object} config     - configuration object with token contracts
+ * Main signal: calculate thresholds and run leverage/deleverage actions.
+ * @param {Array<Object>} cleanData - Bin-aligned merged data.
+ * @param {Boolean} requireLido - Whether ratios (true) or mid prices (false) are used.
+ * @param {Object} config - Runtime config containing `timeWindowDays`, percentile settings, token contracts, Aave contracts, signer, and logging options.
  */
 export async function executeMeanRevertSignal(cleanData, requireLido = false, config) {
   // derive thresholds + mean

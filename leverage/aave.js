@@ -90,13 +90,17 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token0
 }
 
 /**
- * Supply tokens to Aave with optional approval
+ * Supply tokens to Aave with optional approval.
  * @param {Object} params
- * @param {string} params.asset - Token address to supply
- * @param {string|number} params.amount - Amount to supply (human readable, e.g., "0.1" or 0.1)
- * @param {boolean} params.approve - Whether to include approval transaction
- * @param {string} params.referralCode - Referral code (default: 0)
- * @returns {Promise<string>} Transaction hash
+ * @param {import('ethers').Contract} params.signingSupplyTokenContract - Token contract connected to the signer.
+ * @param {import('ethers').Contract} params.signingAavePool - Pool contract connected to the signer.
+ * @param {string|number} params.amount - Human-readable amount (e.g. "0.1").
+ * @param {number} params.assetDecimals - Token decimals used to convert to wei.
+ * @param {number|string} params.priceUsd - Spot price for logging.
+ * @param {string} params.tokenSymbol - Symbol for logging.
+ * @param {boolean} [params.approve=true] - Whether to approve before supplying.
+ * @param {number} [params.referralCode=0] - Aave referral code.
+ * @returns {Promise<string>} Transaction hash of the last confirmed tx.
  */
 export async function aaveSupply({
   signingSupplyTokenContract,
@@ -154,12 +158,16 @@ export async function aaveSupply({
 }
 
 /**
- * Withdraw tokens from Aave
+ * Withdraw tokens from Aave.
  * @param {Object} params
- * @param {string} params.asset - Token address to withdraw
- * @param {string|number} params.amount - Amount to withdraw (human readable, e.g., "0.1" or 0.1, or "max" for full withdrawal)
- * @param {string} params.to - Address to receive the withdrawn tokens (default: signer address)
- * @returns {Promise<string>} Transaction hash
+ * @param {import('ethers').Contract} params.withdrawTokenContract - Token contract bound to the signer.
+ * @param {import('ethers').Contract} params.signingAavePool - Pool contract bound to the signer.
+ * @param {string|number} params.amount - Human-readable amount or "max".
+ * @param {number} params.assetDecimals - Token decimals for parsing.
+ * @param {number|string} params.priceUsd - Spot price for logging.
+ * @param {string} params.tokenSymbol - Symbol for logging.
+ * @param {string|null} [params.to] - Optional recipient (defaults to signer).
+ * @returns {Promise<string>} Transaction hash.
  */
 export async function aaveWithdraw({
   withdrawTokenContract,
@@ -216,14 +224,18 @@ export async function aaveWithdraw({
 }
 
 /**
- * Borrow tokens from Aave
+ * Borrow tokens from Aave.
  * @param {Object} params
- * @param {string} params.asset - Token address to borrow
- * @param {string|number} params.amount - Amount to borrow (human readable, e.g., "0.1" or 0.1)
- * @param {number} params.interestRateMode - Interest rate mode: 1 for stable, 2 for variable (default: 2)
- * @param {string} params.referralCode - Referral code (default: 0)
- * @param {string} params.onBehalfOf - Address to borrow on behalf of (default: signer address)
- * @returns {Promise<string>} Transaction hash
+ * @param {import('ethers').Contract} params.borrowTokenContract - Token contract bound to the signer.
+ * @param {import('ethers').Contract} params.signingAavePool - Pool contract bound to the signer.
+ * @param {string|number} params.amount - Human-readable amount.
+ * @param {number} params.assetDecimals - Token decimals for parsing.
+ * @param {number|string} params.priceUsd - Spot price for logging.
+ * @param {string} params.tokenSymbol - Symbol for logging.
+ * @param {number} [params.interestRateMode=2] - 1 = stable, 2 = variable.
+ * @param {number} [params.referralCode=0] - Aave referral code.
+ * @param {string|null} [params.onBehalfOf] - Override borrower address (defaults to signer).
+ * @returns {Promise<string>} Transaction hash.
  */
 export async function aaveBorrow({
   borrowTokenContract,
@@ -274,14 +286,18 @@ export async function aaveBorrow({
 }
 
 /**
- * Repay borrowed tokens to Aave
+ * Repay borrowed tokens to Aave.
  * @param {Object} params
- * @param {string} params.asset - Token address to repay
- * @param {string|number} params.amount - Amount to repay (human readable, e.g., "0.1" or 0.1, or "max" for full repayment)
- * @param {number} params.interestRateMode - Interest rate mode: 1 for stable, 2 for variable (default: 2)
- * @param {string} params.onBehalfOf - Address to repay on behalf of (default: signer address)
- * @param {boolean} params.approve - Whether to include approval transaction for repayment
- * @returns {Promise<string>} Transaction hash
+ * @param {import('ethers').Contract} params.signingRepayTokenContract - Token contract bound to the signer.
+ * @param {import('ethers').Contract} params.signingAavePool - Pool contract bound to the signer.
+ * @param {string|number} [params.amount='max'] - Human-readable amount or "max".
+ * @param {number} params.assetDecimals - Token decimals for parsing.
+ * @param {number|string} params.priceUsd - Spot price for logging.
+ * @param {string} params.tokenSymbol - Symbol for logging.
+ * @param {number} [params.interestRateMode=2] - 1 = stable, 2 = variable.
+ * @param {string|null} [params.onBehalfOf] - Override borrower address (defaults to signer).
+ * @param {boolean} [params.approve=true] - Whether to approve before repaying.
+ * @returns {Promise<string>} Transaction hash.
  */
 export async function aaveRepay({
   signingRepayTokenContract,
@@ -355,18 +371,21 @@ export async function aaveRepay({
 }
 
 /**
- * Leverage position by borrowing against collateral and swapping to increase position
+ * Leverage a position by borrowing against collateral and swapping back into the target asset.
  * @param {Object} params
- * @param {string} params.targetToken - Token address we want to increase position in ('token0' or 'token1')
- * @param {Object} params.positionData - Current position data from checkPosition
- * @param {string} params.userAddress - User address
- * @param {Object} params.tokenContracts - Token contract instances with metadata
- * @param {number} params.tradingLtv - Trading loan-to-value ratio (default: 0.7 = 70%)
- * @param {string} params.chain - Chain identifier
- * @param {string} params.aggregator - DEX aggregator to use (default: 'kyberswap')
- * @param {string} params.slippage - Slippage tolerance (default: '0.5')
- * @param {boolean} params.approveToken - Whether to approve token spending for each swap
- * @returns {Promise<string>} Final transaction hash
+ * @param {'token0'|'token1'} params.targetToken - Which side to grow.
+ * @param {Object} params.positionData - Result from `checkPosition`.
+ * @param {string} params.userAddress - Wallet executing the flow.
+ * @param {Object} params.signingTokenContracts - Token contracts bound to the signer.
+ * @param {import('ethers').Contract} params.signingAavePool - Aave pool bound to the signer.
+ * @param {import('ethers').Wallet} params.signingWallet - Wallet used for swaps.
+ * @param {number} params.tradingLtv - Target trading LTV (0-1).
+ * @param {string} params.chain - Chain identifier passed to the aggregator.
+ * @param {string} [params.aggregator='kyberswap'] - Aggregator name.
+ * @param {string} [params.slippage='0.5'] - Slippage percentage string.
+ * @param {boolean} [params.approveToken=false] - Whether swaps should auto-approve.
+ * @param {number|null} [params.signalPrice=null] - Latest signal price for logging.
+ * @returns {Promise<string>} Final transaction hash from the last step.
  */
 export async function leverage({
   targetToken, // 'token0' or 'token1'
@@ -557,18 +576,22 @@ export async function leverage({
 }
 
 /**
- * Deleverage position by withdrawing collateral, swapping, and repaying debt
+ * Deleverage by withdrawing collateral, swapping into the debt token, and repaying.
  * @param {Object} params
- * @param {string} params.collateralToken - Token to withdraw collateral from ('token0' or 'token1')
- * @param {Object} params.positionData - Current position data from checkPosition
- * @param {string} params.userAddress - User address  
- * @param {Object} params.tokenContracts - Token contract instances with metadata
- * @param {number} params.tradingLtv - Trading loan-to-value ratio after deleveraging (default: 0.7 = 70%)
- * @param {string} params.chain - Chain identifier
- * @param {string} params.aggregator - DEX aggregator to use (default: 'kyberswap')
- * @param {string} params.slippage - Slippage tolerance (default: '1.0')
- * @param {boolean} params.approveToken - Whether to approve token spending for each swap
- * @returns {Promise<string>} Final transaction hash
+ * @param {'token0'|'token1'} params.collateralToken - Which collateral to unwind.
+ * @param {Object} params.positionData - Result from `checkPosition`.
+ * @param {string} params.userAddress - Wallet executing the flow.
+ * @param {Object} params.signingTokenContracts - Token contracts bound to the signer.
+ * @param {import('ethers').Contract} params.signingAavePool - Aave pool bound to the signer.
+ * @param {import('ethers').Wallet} params.signingWallet - Wallet used for swaps.
+ * @param {number} params.tradingLtv - Target LTV for the collateral leg.
+ * @param {number} params.otherTradingLtv - Target LTV for the opposite leg (used in error scenarios).
+ * @param {string} params.chain - Chain identifier passed to the aggregator.
+ * @param {string} [params.aggregator='kyberswap'] - Aggregator name.
+ * @param {string} [params.slippage='1.0'] - Slippage percentage string.
+ * @param {boolean} [params.approveToken=false] - Whether swaps should auto-approve.
+ * @param {number|null} [params.signalPrice=null] - Latest signal price for logging.
+ * @returns {Promise<string>} Final transaction hash from the last step.
  */
 export async function deleverage({
   collateralToken, // 'token0' or 'token1'

@@ -50,9 +50,8 @@ export function approvalAddress(chain) {
 
 /**
  * @typedef {Object} ExtraData
- * @property {string} userAddress
- * @property {string} slippage
- * @property {string} amountOut
+ * @property {string} userAddress - Checksummed user address provided by the caller.
+ * @property {string} slippage - Percent string understood by Odos (e.g. "0.3").
  */
 
 /**

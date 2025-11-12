@@ -6,12 +6,12 @@ export async function sleep(ms) {
 /**
  * Retry an async function with configurable attempts and backoff.
  *
- * @param {function(number): Promise<*>} fn - Function that receives (attempt) starting at 1
+ * @param {function(): Promise<*>} fn - Function to invoke on every attempt.
  * @param {Object} [opts]
- * @param {number} [opts.retries=3] - Total attempts
- * @param {number} [opts.delayMs=0] - Initial delay between attempts in ms
- * @param {number} [opts.factor=1] - Backoff multiplier for delay
- * @param {function(Error, number): (void|Promise<void>)} [opts.onRetry] - Called after a failed attempt
+ * @param {number} [opts.retries=3] - Total attempts (including the first).
+ * @param {number} [opts.delayMs=0] - Initial delay between attempts in ms.
+ * @param {number} [opts.factor=1] - Backoff multiplier applied after each delay.
+ * @param {function(Error, number): (void|Promise<void>)} [opts.onRetry] - Called after a failed attempt with (err, attemptNumber).
  * @returns {Promise<*>}
  */
 export async function retry(fn, { retries = 3, delayMs = 200, factor = 2, onRetry } = {}) {

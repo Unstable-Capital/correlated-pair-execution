@@ -3,17 +3,18 @@ import { ethers } from 'ethers';
 import { logTrade } from '../services/logger.js';
 
 /**
- * Wrapper function to execute swaps using the aggregator API
- * @param {string} chain - The blockchain network
- * @param {string} fromToken - Source token address
- * @param {string} toToken - Destination token address
- * @param {string} amount - Amount to swap in wei
- * @param {string} userAddress - User's wallet address
- * @param {string} protocol - Aggregator protocol to use (default: 'kyberswap')
- * @param {string} slippage - Slippage tolerance in percent (default: '0.3')
- * @param {boolean} removeApproval - Whether to remove existing token approval (default: false)
- * @param {boolean} approveToken - Whether to approve token before swap (default: false)
- * @returns {Promise<Object>} - Swap transaction data
+ * Execute a swap through the selected adapter.
+ * @param {string} chain - Network key (e.g. `base`).
+ * @param {string} fromToken - Input token address.
+ * @param {string} toToken - Output token address.
+ * @param {string} amount - Input amount (wei string).
+ * @param {import('ethers').Wallet} signingWallet - Wallet that signs and provides the user address.
+ * @param {string} [protocol='kyberswap'] - Aggregator adapter to use.
+ * @param {string} [slippage='0.3'] - Percent string (0.3 === 0.3%).
+ * @param {boolean} [removeApproval=false] - Flag to revoke existing approvals before swapping.
+ * @param {boolean} [approveToken=false] - Flag to approve the token in-line before swapping.
+ * @param {Object} [meta={}] - Optional metadata for logging (symbols, decimals, USD prices, etc.).
+ * @returns {Promise<{txHash: string, settledAmount: string}>} - Executed tx hash + output amount.
  */
 export async function executeSwap(chain, fromToken, toToken, amount, signingWallet, protocol = 'kyberswap', slippage = '0.3', removeApproval = false, approveToken = false, meta = {}) {
   try {

@@ -1,5 +1,6 @@
 /**
- * Turn a decimal or scientific string (e.g. "0.01e18", "1.2e3", "5") into a bigint-string.
+ * Convert a decimal / scientific string (e.g. "0.01e18") into a BigInt-compatible integer string.
+ * Note: this uses `Number()` + `Math.floor`, so fractional precision beyond ~1e15 is lost.
  */
 export function parseAmount(val) {
   const num = Number(val);

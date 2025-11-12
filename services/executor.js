@@ -40,7 +40,7 @@ export class Executor extends EventEmitter {
       this.initLido().then(() => this.startLidoPolling()); // error will be caught in main
     }
 
-    // initial merge of minute-by-minute data
+    // initial merge of bin-aligned data
     this.cleanData = this.buildCleanData(this.data.swaps, this.data.lido);
 
     // update raw data --> update clean data --> produce signal
@@ -168,7 +168,7 @@ export class Executor extends EventEmitter {
     const startBin = Math.min(...swapKeys, ...lidoKeys);
     const nowBin = Math.floor(Date.now() / 1000 / this.binSize) * this.binSize;
 
-    // generate all minutes, regardless of whether there's swap or Lido data or not
+    // generate every bin between the earliest record and now
     const allBins = [];
     for (let t = startBin; t <= nowBin; t += this.binSize) allBins.push(t);
 
@@ -177,16 +177,15 @@ export class Executor extends EventEmitter {
     let lastLidoRec = null;
     
     allBins.forEach(binTs => {
-      // for swap, if the bin has data, aggregate amount0, amount1, amountUSD, and calculate price as sum of absolute values of one amount0 divided by that of amount1
-      // if the bin has no data, use the last known record's price but fill other variables with 0 (because there's no volume)
-      // if there's no last known record, everything include price is set to 0
+      // Swaps: aggregate amount0/amount1/amountUSD for the bin
+      // If no data exists, carry forward the last price and zero out volumes.
+      // If no prior record exists, everything (including price) is 0.
       const swapRec = swapBuckets[binTs]
         ? this.aggregateBin(binTs, swapBuckets[binTs])
         : { timestamp: binTs, amount0: 0, amount1: 0, amountUSD: 0, lastMidPrice: lastSwapRec?.lastMidPrice || 0, price: lastSwapRec?.price || 0 };
 
-      // for Lido, if the bin has data, take totalPooledEther and totalShares as average value of all such occurrences in the bin
-      // lido price = average total shares / average total pooled ether
-      // if the minute has no data, use the last known record's values (for price, average total shares, and average total pooled ether), or 0 if there's no last known record
+      // Lido: average totalPooledEther/totalShares within the bin and derive price.
+      // If no data exists, carry forward the last known values (or 0 if none exist).
       let lidoRec;
       if (this.requireLido) {
         lidoRec = lidoBuckets[binTs]
@@ -244,16 +243,16 @@ export class Executor extends EventEmitter {
     const lastSwapTs  = this.data.swaps[this.data.swaps.length - 1].timestamp;
     const lastLidoTs  = this.requireLido ? this.data.lido[this.data.lido.length - 1].timestamp : null;
 
-    // We subtract 60 from `lastCleanTs`, which is the start time of each minute bin, 
-    // because the bin might contain partial minute data for an unfinished minute and therefore isn't settled.
-    const candidates = [lastCleanTs - 60, lastSwapTs];
+    // We subtract `binSize` seconds from `lastCleanTs` because clean data is aggregated over bins of `binSize` seconds,
+    // and therefore the trailing bin may still be unsettled when new swaps/Lido points arrive.
+    const candidates = [lastCleanTs - this.binSize, lastSwapTs];
     if (this.requireLido) candidates.push(lastLidoTs);
 
     const startBin = Math.floor(Math.min(...candidates) / this.binSize) * this.binSize;
     // The `nowBin` bin might include partial data but that's fine, because we want the most up to date clean data.
     const nowBin = Math.floor(Date.now() / 1000 / this.binSize) * this.binSize;
 
-    // Seed prior records for carry-forward when a minute lacks data
+    // Seed prior records for carry-forward when a bin lacks data
     const prevClean = this.cleanData.find(c => c.timestamp === startBin - this.binSize);
     if (!prevClean) throw new Error(`updateClean missing previous clean record at ${startBin - this.binSize}`);
     let lastSwapRec = prevClean;
@@ -318,7 +317,7 @@ export class Executor extends EventEmitter {
 
       const rec = { ...swapRec, ...lidoRec };
 
-      // Update in-memory clean data for this minute
+      // Update in-memory clean data for this bin
       const idx = this.cleanData.findIndex(c => c.timestamp === t);
       if (idx >= 0) this.cleanData[idx] = rec;
       else this.cleanData.push(rec);
@@ -354,7 +353,7 @@ export class Executor extends EventEmitter {
     }
   }
   
-  /** Aggregate Lido records within an bin */
+  /** Aggregate Lido records within a bin */
   aggregateLidoBin(binTs, records) {
     const sumPooled = records.reduce((a, r) => a + r.totalPooledEther, 0);
     const sumShares = records.reduce((a, r) => a + r.totalShares, 0);
@@ -380,7 +379,7 @@ export class Executor extends EventEmitter {
     this.lidoPollInterval = setInterval(poll, intervalMs);
   }
 
-  /** Aggregate swap records within an bin */
+  /** Aggregate swap records within a bin */
   aggregateBin(binTs, swaps) {
     const sum0 = swaps.reduce((a, s) => a + Math.abs(s.amount0), 0);
     const sum1 = swaps.reduce((a, s) => a + Math.abs(s.amount1), 0);
