@@ -10,13 +10,21 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@morpho-org/blue-api-sdk": "^2.13.0",
+    "@morpho-org/blue-sdk": "^5.6.0",
+    "@morpho-org/blue-sdk-viem": "^4.1.0",
+    "@morpho-org/liquidation-sdk-viem": "^2.14.1",
+    "@morpho-org/morpho-ts": "^2.4.5",
+    "commander": "^11.0.0",
     "dotenv": "^16.5.0",
     "ethers": "^6.14.1",
-    "graphql-request": "^7.1.2",
+    "evm-maths": "^7.0.1",
+    "graphql": "^16.12.0",
+    "graphql-request": "^6.1.0",
+    "graphql-tag": "^2.12.6",
     "jstat": "^1.9.6",
     "viem": "2.31.3",
-    "wagmi": "2.15.6",
-    "commander": "^11.0.0"
+    "wagmi": "2.15.6"
   },
   "type": "module"
 }
