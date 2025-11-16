@@ -1,10 +1,12 @@
 import "dotenv/config";
+import { ethers } from "ethers";
 import { ChainId, Market } from "@morpho-org/blue-sdk";
 import "@morpho-org/blue-sdk-viem/lib/augment/index.js";
+import { blueAbi } from "@morpho-org/blue-sdk-viem";
 import { apiSdk } from "@morpho-org/liquidation-sdk-viem";
 import { createPublicClient, formatEther, http } from "viem";
 import { base } from "viem/chains";
-import { address as addressConfig } from "../config/addressConfig.js";
+import { logTrade } from "../services/logger.js";
 
 const baseRpcUrl = process.env.RPC_URL_BASE;
 if (!baseRpcUrl) {
@@ -19,6 +21,293 @@ const baseClient = createPublicClient({
   transport: http(baseRpcUrl),
 });
 
+const REQUIRED_MARKET_PARAM_KEYS = [
+  "loanToken",
+  "collateralToken",
+  "oracle",
+  "irm",
+  "lltv",
+];
+const ZERO_BYTES = "0x"; // Use this for empty callback payloads.
+const ZERO_SHARES = 0n; // Morpho Blue lets callers specify either assets or shares; we default to assets.
+
+export function createMorphoBlueContract(address, runnerOrProvider) {
+  if (!address) {
+    throw new Error("[Morpho Contract] Address is required.");
+  }
+  return new ethers.Contract(address, blueAbi, runnerOrProvider);
+}
+
+function validateMarketParams(marketParams, context) {
+  if (!marketParams || typeof marketParams !== "object") {
+    throw new Error(`[${context}] marketParams must be provided.`);
+  }
+
+  for (const key of REQUIRED_MARKET_PARAM_KEYS) {
+    if (marketParams[key] == null) {
+      throw new Error(`[${context}] marketParams.${key} is required.`);
+    }
+  }
+
+  return marketParams;
+}
+
+function ensureSignerAddress(contract, context) {
+  const signerAddress = contract?.runner?.address;
+  if (!signerAddress) {
+    throw new Error(
+      `[${context}] Unable to determine signer address. Make sure the contract is connected to a signer.`
+    );
+  }
+  return signerAddress;
+}
+
+export async function morphoSupplyCollateral({
+  signingMorphoBlue,
+  signingCollateralTokenContract,
+  marketParams,
+  amount,
+  assetDecimals,
+  priceUsd,
+  tokenSymbol,
+  approve = true,
+  onBehalfOf = null,
+}) {
+  const context = "Morpho SupplyCollateral";
+  const params = validateMarketParams(marketParams, context);
+  const signerAddress = ensureSignerAddress(signingMorphoBlue, context);
+  const onBehalf = onBehalfOf || signerAddress;
+  const weiAmount = ethers.parseUnits(amount.toString(), assetDecimals);
+  const payload = ZERO_BYTES; // no callback payload for now
+
+  console.log(`[${context}] Token decimals: ${assetDecimals}`);
+  console.log(`[${context}] Input amount: ${amount}`);
+  console.log(`[${context}] Amount in wei: ${weiAmount.toString()}`);
+  console.log(`[${context}] On behalf of: ${onBehalf}`);
+
+  let lastHash = "";
+
+  try {
+    if (approve) {
+      console.log(`[${context}] Approving collateral transfer...`);
+      const approveTx = await signingCollateralTokenContract.approve(
+        signingMorphoBlue.target,
+        weiAmount
+      );
+      console.log(`[${context}] Approval transaction sent: ${approveTx.hash}`);
+      const approveReceipt = await approveTx.wait();
+      console.log(
+        `[${context}] Approval confirmed in block: ${approveReceipt.blockNumber}`
+      );
+      lastHash = approveReceipt.hash;
+    }
+
+    console.log(`[${context}] Supplying collateral to Morpho Blue...`);
+    const supplyTx = await signingMorphoBlue.supplyCollateral(
+      params,
+      weiAmount,
+      onBehalf,
+      payload
+    );
+    console.log(`[${context}] Supply transaction sent: ${supplyTx.hash}`);
+    const supplyReceipt = await supplyTx.wait();
+    console.log(
+      `[${context}] Supply confirmed in block: ${supplyReceipt.blockNumber}`
+    );
+    lastHash = supplyReceipt.hash;
+
+    const usdValue = (Number(amount) * Number(priceUsd)).toFixed(2);
+    const msg = `[${context}] ${amount} ${tokenSymbol} ($${usdValue}) supplied as collateral`;
+    console.log(msg);
+    logTrade(msg);
+    return supplyReceipt.hash;
+  } catch (error) {
+    console.error(
+      `[${context}] Error with last successful transaction hash:`,
+      lastHash || "None"
+    );
+    throw error;
+  }
+}
+
+export async function morphoWithdrawCollateral({
+  signingMorphoBlue,
+  marketParams,
+  amount,
+  assetDecimals,
+  priceUsd,
+  tokenSymbol,
+  onBehalfOf = null,
+  receiver = null,
+}) {
+  const context = "Morpho WithdrawCollateral";
+  const params = validateMarketParams(marketParams, context);
+  const signerAddress = ensureSignerAddress(signingMorphoBlue, context);
+  const withdrawOnBehalf = onBehalfOf || signerAddress;
+  const withdrawReceiver = receiver || signerAddress;
+  const weiAmount = ethers.parseUnits(amount.toString(), assetDecimals);
+
+  console.log(`[${context}] Token decimals: ${assetDecimals}`);
+  console.log(`[${context}] Input amount: ${amount}`);
+  console.log(`[${context}] Amount in wei: ${weiAmount.toString()}`);
+  console.log(`[${context}] On behalf of: ${withdrawOnBehalf}`);
+  console.log(`[${context}] Receiver: ${withdrawReceiver}`);
+
+  let lastHash = "";
+
+  try {
+    console.log(`[${context}] Withdrawing collateral from Morpho Blue...`);
+    const withdrawTx = await signingMorphoBlue.withdrawCollateral(
+      params,
+      weiAmount,
+      withdrawOnBehalf,
+      withdrawReceiver
+    );
+    console.log(`[${context}] Withdraw transaction sent: ${withdrawTx.hash}`);
+    const withdrawReceipt = await withdrawTx.wait();
+    console.log(
+      `[${context}] Withdraw confirmed in block: ${withdrawReceipt.blockNumber}`
+    );
+    lastHash = withdrawReceipt.hash;
+
+    const usdValue = (Number(amount) * Number(priceUsd)).toFixed(2);
+    const msg = `[${context}] ${amount} ${tokenSymbol} ($${usdValue}) withdrawn as collateral`;
+    console.log(msg);
+    logTrade(msg);
+    return withdrawReceipt.hash;
+  } catch (error) {
+    console.error(
+      `[${context}] Error with last successful transaction hash:`,
+      lastHash || "None"
+    );
+    throw error;
+  }
+}
+
+export async function morphoBorrow({
+  signingMorphoBlue,
+  marketParams,
+  amount,
+  assetDecimals,
+  priceUsd,
+  tokenSymbol,
+  onBehalfOf = null,
+  receiver = null,
+}) {
+  const context = "Morpho Borrow";
+  const params = validateMarketParams(marketParams, context);
+  const signerAddress = ensureSignerAddress(signingMorphoBlue, context);
+  const borrowOnBehalf = onBehalfOf || signerAddress;
+  const borrowReceiver = receiver || signerAddress;
+  const weiAmount = ethers.parseUnits(amount.toString(), assetDecimals);
+
+  console.log(`[${context}] Token decimals: ${assetDecimals}`);
+  console.log(`[${context}] Input amount: ${amount}`);
+  console.log(`[${context}] Amount in wei: ${weiAmount.toString()}`);
+  console.log(`[${context}] On behalf of: ${borrowOnBehalf}`);
+  console.log(`[${context}] Receiver: ${borrowReceiver}`);
+
+  let lastHash = "";
+
+  try {
+    console.log(`[${context}] Borrowing from Morpho Blue...`);
+    const borrowTx = await signingMorphoBlue.borrow(
+      params,
+      weiAmount,
+      ZERO_SHARES,
+      borrowOnBehalf,
+      borrowReceiver
+    );
+    console.log(`[${context}] Borrow transaction sent: ${borrowTx.hash}`);
+    const borrowReceipt = await borrowTx.wait();
+    console.log(
+      `[${context}] Borrow confirmed in block: ${borrowReceipt.blockNumber}`
+    );
+    lastHash = borrowReceipt.hash;
+
+    const usdValue = (Number(amount) * Number(priceUsd)).toFixed(2);
+    const msg = `[${context}] ${amount} ${tokenSymbol} ($${usdValue}) borrowed`;
+    console.log(msg);
+    logTrade(msg);
+    return borrowReceipt.hash;
+  } catch (error) {
+    console.error(
+      `[${context}] Error with last successful transaction hash:`,
+      lastHash || "None"
+    );
+    throw error;
+  }
+}
+
+export async function morphoRepay({
+  signingMorphoBlue,
+  signingRepayTokenContract,
+  marketParams,
+  amount,
+  assetDecimals,
+  priceUsd,
+  tokenSymbol,
+  approve = true,
+  onBehalfOf = null,
+}) {
+  const context = "Morpho Repay";
+  const params = validateMarketParams(marketParams, context);
+  const signerAddress = ensureSignerAddress(signingMorphoBlue, context);
+  const repayOnBehalf = onBehalfOf || signerAddress;
+  const weiAmount = ethers.parseUnits(amount.toString(), assetDecimals);
+  const payload = ZERO_BYTES; // no callback payload for now
+
+  console.log(`[${context}] Token decimals: ${assetDecimals}`);
+  console.log(`[${context}] Input amount: ${amount}`);
+  console.log(`[${context}] Amount in wei: ${weiAmount.toString()}`);
+  console.log(`[${context}] On behalf of: ${repayOnBehalf}`);
+
+  let lastHash = "";
+
+  try {
+    if (approve) {
+      console.log(`[${context}] Approving repay token transfer...`);
+      const approveTx = await signingRepayTokenContract.approve(
+        signingMorphoBlue.target,
+        weiAmount
+      );
+      console.log(`[${context}] Approval transaction sent: ${approveTx.hash}`);
+      const approveReceipt = await approveTx.wait();
+      console.log(
+        `[${context}] Approval confirmed in block: ${approveReceipt.blockNumber}`
+      );
+      lastHash = approveReceipt.hash;
+    }
+
+    console.log(`[${context}] Repaying on Morpho Blue...`);
+    const repayTx = await signingMorphoBlue.repay(
+      params,
+      weiAmount,
+      ZERO_SHARES,
+      repayOnBehalf,
+      payload
+    );
+    console.log(`[${context}] Repay transaction sent: ${repayTx.hash}`);
+    const repayReceipt = await repayTx.wait();
+    console.log(
+      `[${context}] Repay confirmed in block: ${repayReceipt.blockNumber}`
+    );
+    lastHash = repayReceipt.hash;
+
+    const usdValue = (Number(amount) * Number(priceUsd)).toFixed(2);
+    const msg = `[${context}] ${amount} ${tokenSymbol} ($${usdValue}) repaid`;
+    console.log(msg);
+    logTrade(msg);
+    return repayReceipt.hash;
+  } catch (error) {
+    console.error(
+      `[${context}] Error with last successful transaction hash:`,
+      lastHash || "None"
+    );
+    throw error;
+  }
+}
+
 const normalizeAddress = (value) => value?.toLowerCase();
 const formatBig = (value) => (value == null ? null : value.toString());
 const toBigInt = (value) =>
@@ -30,7 +319,7 @@ const formatWadPercent = (value) =>
     ? null
     : `${(Number(formatEther(toBigInt(value))) * 100).toFixed(2)}%`;
 
-async function loadMarkets(collateralAddress, loanAddress) {
+export async function loadMarkets(collateralAddress, loanAddress) {
   if (!collateralAddress || !loanAddress) {
     throw new Error("Both collateral and loan addresses are required.");
   }
@@ -92,24 +381,3 @@ async function loadMarkets(collateralAddress, loanAddress) {
 
   return marketsWithState;
 }
-
-const collateral = addressConfig.base.wsteth;
-const loan = addressConfig.base.weth;
-
-loadMarkets(collateral, loan)
-  .then((markets) => {
-    if (!markets.length) {
-      return;
-    }
-
-    console.log(
-      `Found ${markets.length} market(s) for collateral ${collateral} and loan ${loan}`
-    );
-    markets.forEach((market) => {
-      console.log(JSON.stringify(market, null, 2));
-    });
-  })
-  .catch((error) => {
-    console.error(error);
-    process.exitCode = 1;
-  });
