@@ -1,6 +1,8 @@
 import { WalletBalanceError, AaveQueryError } from '../errors.js';
-import { ethers } from 'ethers';
+import { ethers, JsonRpcProvider, Wallet } from 'ethers';
+import { rpcUrl } from '../config/rpcConfig.js';
 import { logTrade } from './logger.js';
+import { parseWalletsFromEnv } from './wallets.js';
 
 /**
  * Check current position by querying token balances including Aave positions and oracle prices
@@ -107,4 +109,14 @@ export async function checkPosition(tokenContracts, userAddress, aaveContracts) 
     console.error('[Position Check] Error checking position');
     throw error;
   }
+}
+
+export function buildSigningWallet(chain, walletIndex) {
+  const rpc = rpcUrl[chain];
+  if (!rpc) {
+    throw new Error(`[Swap] Missing RPC URL for chain ${chain}`);
+  }
+  const wallets = parseWalletsFromEnv(walletIndex + 1);
+  const provider = new JsonRpcProvider(rpc);
+  return new Wallet(wallets[walletIndex].sk, provider);
 }

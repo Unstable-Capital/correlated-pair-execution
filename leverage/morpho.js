@@ -7,6 +7,8 @@ import { apiSdk } from "@morpho-org/liquidation-sdk-viem";
 import { createPublicClient, formatEther, http } from "viem";
 import { base } from "viem/chains";
 import { logTrade } from "../services/logger.js";
+import { getChainAddresses } from "@morpho-org/blue-sdk"; 
+import { chainId } from "../config/chainIdConfig.js";
 
 const baseRpcUrl = process.env.RPC_URL_BASE;
 if (!baseRpcUrl) {
@@ -31,11 +33,9 @@ const REQUIRED_MARKET_PARAM_KEYS = [
 const ZERO_BYTES = "0x"; // Use this for empty callback payloads.
 const ZERO_SHARES = 0n; // Morpho Blue lets callers specify either assets or shares; we default to assets.
 
-export function createMorphoBlueContract(address, runnerOrProvider) {
-  if (!address) {
-    throw new Error("[Morpho Contract] Address is required.");
-  }
-  return new ethers.Contract(address, blueAbi, runnerOrProvider);
+export function createMorphoBlueContract(chain, provider) {
+  const address = getChainAddresses(chainId[chain]).morpho;
+  return new ethers.Contract(address, blueAbi, provider);
 }
 
 function validateMarketParams(marketParams, context) {
@@ -319,20 +319,20 @@ const formatWadPercent = (value) =>
     ? null
     : `${(Number(formatEther(toBigInt(value))) * 100).toFixed(2)}%`;
 
-export async function loadMarkets(collateralAddress, loanAddress) {
+export async function loadMarkets(collateralAddress, loanAddress, chain) {
   if (!collateralAddress || !loanAddress) {
     throw new Error("Both collateral and loan addresses are required.");
   }
 
   // 1) grab every whitelisted market id on Base
   const { markets } = await apiSdk.getWhitelistedMarketIds({
-    chainId: ChainId.BaseMainnet,
+    chainId: chainId[chain],
   });
   const marketIds = markets.items?.map((m) => m.uniqueKey) ?? [];
 
   // 2) fetch metadata (symbols, decimals, prices) for a subset
   const { markets: meta } = await apiSdk.getMarketsAssets({
-    chainId: ChainId.BaseMainnet,
+    chainId: chainId[chain],
     marketIds,
   });
 
@@ -375,6 +375,13 @@ export async function loadMarkets(collateralAddress, loanAddress) {
         supplyApy: formatPercent(onChainMarket.supplyApy),
         borrowApy: formatPercent(onChainMarket.borrowApy),
         lltv: formatWadPercent(onChainMarket.params.lltv),
+        marketParams: {
+          loanToken: onChainMarket.params.loanToken,
+          collateralToken: onChainMarket.params.collateralToken,
+          oracle: onChainMarket.params.oracle,
+          irm: onChainMarket.params.irm,
+          lltv: formatBig(onChainMarket.params.lltv),
+        },
       };
     })
   );

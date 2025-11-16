@@ -3,8 +3,7 @@ import { Command } from 'commander';
 import { JsonRpcProvider, Wallet } from 'ethers';
 import { getSwapQuote, executeSwap } from './swapUtils.js';
 import { parseAmount, parseWalletIndex } from './utils/parse.js';
-import { rpcUrl } from '../config/rpcConfig.js';
-import { parseWalletsFromEnv } from '../services/wallets.js';
+import { buildSigningWallet } from '../services/utils.js';
 
 const program = new Command();
 program.name('llamaswap').description('LlamaSwap CLI').version('0.1.0');
@@ -37,16 +36,6 @@ program.command('quote')
       process.exit(1);
     }
   });
-
-function buildSigningWallet(chain, walletIndex) {
-  const rpc = rpcUrl[chain];
-  if (!rpc) {
-    throw new Error(`[Swap] Missing RPC URL for chain ${chain}`);
-  }
-  const wallets = parseWalletsFromEnv(walletIndex + 1);
-  const provider = new JsonRpcProvider(rpc);
-  return new Wallet(wallets[walletIndex].sk, provider);
-}
 
 program.command('swap')
   .description('Prepare swap payload and rawTx')
