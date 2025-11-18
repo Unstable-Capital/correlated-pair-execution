@@ -5,6 +5,9 @@ export const rpcUrl = {
   mainnet: process.env.RPC_URL_MAINNET,
   arbitrum: process.env.RPC_URL_ARBITRUM,
 };
+
+export const BLUE_API_URL = "https://blue-api.morpho.org/graphql";
+
 export const lidoAddress = process.env.LIDO_ADDRESS;
 
 // ERC20 ABI

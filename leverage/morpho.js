@@ -9,6 +9,7 @@ import { base } from "viem/chains";
 import { logTrade } from "../services/logger.js";
 import { getChainAddresses } from "@morpho-org/blue-sdk"; 
 import { chainId } from "../config/chainIdConfig.js";
+import { BLUE_API_URL } from "../config/rpcConfig.js";
 
 const baseRpcUrl = process.env.RPC_URL_BASE;
 if (!baseRpcUrl) {
@@ -387,4 +388,67 @@ export async function loadMarkets(collateralAddress, loanAddress, chain) {
   );
 
   return marketsWithState;
+}
+
+export async function fetchMarketPosition(userAddress, marketUniqueKey, chainId) {
+  const query = /* GraphQL */ `
+    query MarketPositionWithPrices(
+      $chainId: Int!
+      $marketUniqueKey: String!
+      $user: String!
+    ) {
+      marketPosition(
+        chainId: $chainId
+        marketUniqueKey: $marketUniqueKey
+        userAddress: $user
+      ) {
+        id
+        user { address }
+        market {
+          uniqueKey
+          loanAsset {
+            address
+            symbol
+            priceUsd
+            oraclePriceUsd
+          }
+          collateralAsset {
+            address
+            symbol
+            priceUsd
+            oraclePriceUsd
+          }
+        }
+        state {
+          supplyAssets
+          supplyAssetsUsd
+          borrowAssets
+          borrowAssetsUsd
+          collateral
+          collateralUsd
+        }
+        healthFactor
+      }
+    }
+  `;
+
+  const response = await fetch(BLUE_API_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      query,
+      variables: {
+        chainId,
+        marketUniqueKey,
+        user: userAddress,
+      },
+    }),
+  });
+
+  const { data, errors } = await response.json();
+  if (errors?.length) {
+    throw new Error(`Blue API error: ${errors.map((e) => e.message).join(", ")}`);
+  }
+
+  return data?.marketPosition ?? null;
 }
