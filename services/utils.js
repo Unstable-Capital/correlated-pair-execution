@@ -119,3 +119,11 @@ export function buildSigningWallet(chain, walletIndex) {
   const provider = new JsonRpcProvider(rpc);
   return new Wallet(wallets[walletIndex].sk, provider);
 }
+
+export function buildProvider(chain) {
+  const rpc = rpcUrl[chain];
+  if (!rpc) {
+    throw new Error(`[Swap] Missing RPC URL for chain ${chain}`);
+  }
+  return new JsonRpcProvider(rpc);
+}

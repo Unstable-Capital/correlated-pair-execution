@@ -21,7 +21,7 @@ import { wrapProviderSend } from './services/rateLimiter.js';
 import { retry } from './services/retry.js';
 import { initRateLimiter } from './services/rateLimiter.js';
 import { checkPosition } from "./services/utils.js";
-import { buildLendingProviders } from "./services/lending/providers.js";
+import { buildLendingProviders } from "./leverage/providers.js";
 import { installConsoleIntercept, runWithLoggerContext, createFileStream } from './services/logger.js';
 import { parseWalletsFromEnv } from './services/wallets.js';
 import { poolAbi } from './config/websocketConfig.js';

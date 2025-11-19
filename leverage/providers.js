@@ -1,7 +1,7 @@
 import { ethers } from "ethers";
-import { chainId as chainIds } from "../../config/chainIdConfig.js";
-import { loadMarkets, fetchMarketPosition } from "../../leverage/morpho.js";
-import { AaveQueryError } from "../../errors.js";
+import { chainId as chainIds } from "../config/chainIdConfig.js";
+import { loadMarkets, fetchMarketPosition } from "./morpho.js";
+import { AaveQueryError } from "../errors.js";
 
 class BaseLendingProvider {
   constructor({ id, protocol, metadata = {} }) {

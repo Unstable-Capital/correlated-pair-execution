@@ -5,7 +5,7 @@ import { ethers } from 'ethers';
 import { address } from '../../config/addressConfig.js';
 import { initializeAaveContracts } from '../../leverage/aave.js';
 import { initializeTokenContracts } from '../../config/tokenConfig.js';
-import { createAaveLendingProvider } from '../lending/providers.js';
+import { createAaveLendingProvider } from '../../leverage/providers.js';
 
 async function main() {
   const wstethBaseAddress = '0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452';

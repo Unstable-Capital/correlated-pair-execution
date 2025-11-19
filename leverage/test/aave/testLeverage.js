@@ -5,7 +5,7 @@ import { address } from '../../../config/addressConfig.js';
 import { PK, RPC } from '../../../config/walletConfig.js';
 import { chainId } from '../../../config/chainIdConfig.js';
 import { ethers } from 'ethers';
-import { createAaveLendingProvider } from '../../../services/lending/providers.js';
+import { createAaveLendingProvider } from '../../providers.js';
 
 // Test configuration
 const CHAIN = 'base';
