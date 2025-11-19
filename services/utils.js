@@ -1,17 +1,18 @@
-import { WalletBalanceError, AaveQueryError } from '../errors.js';
+import { WalletBalanceError } from '../errors.js';
 import { ethers, JsonRpcProvider, Wallet } from 'ethers';
 import { rpcUrl } from '../config/rpcConfig.js';
 import { logTrade } from './logger.js';
 import { parseWalletsFromEnv } from './wallets.js';
 
 /**
- * Check current position by querying token balances including Aave positions and oracle prices
- * @param {Object} tokenContracts - Object containing token contracts and metadata
- * @param {string} userAddress - User address to check
- * @param {Object} aaveContracts - Pre-initialized Aave contracts
- * @returns {Object} Position data with balances, Aave data, and oracle prices
+ * Check current position by querying token balances including lending positions and oracle prices
+ * @param {Object} params
+ * @param {Object} params.tokenContracts - Object containing token contracts and metadata
+ * @param {string} params.userAddress - User address to check
+ * @param {Object} params.lendingProvider - Lending provider instance and metadata
+ * @returns {Promise<Object>} Position data with balances, Aave data, and oracle prices
  */
-export async function checkPosition(tokenContracts, userAddress, aaveContracts) {
+export async function checkPosition({ tokenContracts, userAddress, lendingProvider }) {
   try {
     // Initialize result object upfront to allow incremental population
     const result = {
@@ -37,7 +38,11 @@ export async function checkPosition(tokenContracts, userAddress, aaveContracts) 
 
       // Contract addresses for reference
       token0Address: tokenContracts.token0.target,
-      token1Address: tokenContracts.token1.target
+      token1Address: tokenContracts.token1.target,
+
+      // Provider info
+      lendingProviderId: lendingProvider.id,
+      lendingProtocol: lendingProvider.protocol,
     };
 
     // 1) Wallet balances
@@ -53,56 +58,50 @@ export async function checkPosition(tokenContracts, userAddress, aaveContracts) 
       });
     }
 
-    // 2) Aave data
-    try {
-      const token0ReserveData = await aaveContracts.contracts.dataProvider.getUserReserveData(result.token0Address, userAddress);
-      const token1ReserveData = await aaveContracts.contracts.dataProvider.getUserReserveData(result.token1Address, userAddress);
-      const token0Price = await aaveContracts.contracts.oracle.getAssetPrice(result.token0Address);
-      const token1Price = await aaveContracts.contracts.oracle.getAssetPrice(result.token1Address);
+    // 2) Lending provider data
+    const providerResult = await lendingProvider.fetchPosition({
+      tokenContracts,
+      userAddress,
+    });
+    const providerPosition = providerResult.position;
 
-      result.token0ATokenBalance = ethers.formatUnits(token0ReserveData.currentATokenBalance, result.token0Decimals);
-      result.token1ATokenBalance = ethers.formatUnits(token1ReserveData.currentATokenBalance, result.token1Decimals);
-      result.token0VariableDebt = ethers.formatUnits(token0ReserveData.currentVariableDebt, result.token0Decimals);
-      result.token1VariableDebt = ethers.formatUnits(token1ReserveData.currentVariableDebt, result.token1Decimals);
-      result.token0UsdPrice = ethers.formatUnits(token0Price, 8);
-      result.token1UsdPrice = ethers.formatUnits(token1Price, 8);
+    result.token0ATokenBalance = providerPosition.token0.collateralBalance;
+    result.token1ATokenBalance = providerPosition.token1.collateralBalance;
+    result.token0VariableDebt = providerPosition.token0.debtBalance;
+    result.token1VariableDebt = providerPosition.token1.debtBalance;
+    result.token0UsdPrice = providerPosition.token0.usdPrice;
+    result.token1UsdPrice = providerPosition.token1.usdPrice;
 
-      // Compute USD breakdowns and net for pretty logging (use numbers for math, keep strings for display)
-      const p1 = Number(result.token0UsdPrice);
-      const w1 = Number(result.token0Balance);
-      const a1 = Number(result.token0ATokenBalance);
-      const d1 = Number(result.token0VariableDebt);
-      const net1 = w1 + a1 - d1;
-      const w1Usd = (w1 * p1).toFixed(2);
-      const a1Usd = (a1 * p1).toFixed(2);
-      const d1Usd = (d1 * p1).toFixed(2);
-      const net1Usd = (net1 * p1).toFixed(2);
-      const price1Usd = p1.toFixed(2);
+    // Compute USD breakdowns and net for pretty logging (use numbers for math, keep strings for display)
+    const p1 = Number(result.token0UsdPrice);
+    const w1 = Number(result.token0Balance);
+    const a1 = Number(result.token0ATokenBalance);
+    const d1 = Number(result.token0VariableDebt);
+    const net1 = w1 + a1 - d1;
+    const w1Usd = (w1 * p1).toFixed(2);
+    const a1Usd = (a1 * p1).toFixed(2);
+    const d1Usd = (d1 * p1).toFixed(2);
+    const net1Usd = (net1 * p1).toFixed(2);
+    const price1Usd = p1.toFixed(2);
 
-      const msg1 = `[Position Check] ${result.token0Symbol} NET: ${net1.toFixed(6)} ($${net1Usd}) | wallet: ${result.token0Balance} ($${w1Usd}), aToken: ${result.token0ATokenBalance} ($${a1Usd}), debt: ${result.token0VariableDebt} ($${d1Usd}), price: $${price1Usd}`;
-      logTrade(msg1);
-      console.log(msg1);
+    const msg1 = `[Position Check] ${result.token0Symbol} NET: ${net1.toFixed(6)} ($${net1Usd}) | wallet: ${result.token0Balance} ($${w1Usd}), aToken: ${result.token0ATokenBalance} ($${a1Usd}), debt: ${result.token0VariableDebt} ($${d1Usd}), price: $${price1Usd}`;
+    logTrade(msg1);
+    console.log(msg1);
 
-      const p2 = Number(result.token1UsdPrice);
-      const w2 = Number(result.token1Balance);
-      const a2 = Number(result.token1ATokenBalance);
-      const d2 = Number(result.token1VariableDebt);
-      const net2 = w2 + a2 - d2;
-      const w2Usd = (w2 * p2).toFixed(2);
-      const a2Usd = (a2 * p2).toFixed(2);
-      const d2Usd = (d2 * p2).toFixed(2);
-      const net2Usd = (net2 * p2).toFixed(2);
-      const price2Usd = p2.toFixed(2);
+    const p2 = Number(result.token1UsdPrice);
+    const w2 = Number(result.token1Balance);
+    const a2 = Number(result.token1ATokenBalance);
+    const d2 = Number(result.token1VariableDebt);
+    const net2 = w2 + a2 - d2;
+    const w2Usd = (w2 * p2).toFixed(2);
+    const a2Usd = (a2 * p2).toFixed(2);
+    const d2Usd = (d2 * p2).toFixed(2);
+    const net2Usd = (net2 * p2).toFixed(2);
+    const price2Usd = p2.toFixed(2);
 
-      const msg2 = `[Position Check] ${result.token1Symbol} NET: ${net2.toFixed(6)} ($${net2Usd}) | wallet: ${result.token1Balance} ($${w2Usd}), aToken: ${result.token1ATokenBalance} ($${a2Usd}), debt: ${result.token1VariableDebt} ($${d2Usd}), price: $${price2Usd}`;
-      logTrade(msg2);
-      console.log(msg2);
-    } catch (err) {
-      throw new AaveQueryError('[Position Check] Failed to fetch Aave data', {
-        cause: err,
-        details: { userAddress, token0Address: result.token0Address, token1Address: result.token1Address }
-      });
-    }
+    const msg2 = `[Position Check] ${result.token1Symbol} NET: ${net2.toFixed(6)} ($${net2Usd}) | wallet: ${result.token1Balance} ($${w2Usd}), aToken: ${result.token1ATokenBalance} ($${a2Usd}), debt: ${result.token1VariableDebt} ($${d2Usd}), price: $${price2Usd}`;
+    logTrade(msg2);
+    console.log(msg2);
 
     return result;
   } catch (error) {

@@ -5,6 +5,7 @@ import { ethers } from 'ethers';
 import { address } from '../../config/addressConfig.js';
 import { initializeAaveContracts } from '../../leverage/aave.js';
 import { initializeTokenContracts } from '../../config/tokenConfig.js';
+import { createAaveLendingProvider } from '../lending/providers.js';
 
 async function main() {
   const wstethBaseAddress = '0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452';
@@ -46,7 +47,20 @@ async function main() {
     console.log('[Test] Aave not configured for base chain');
   }
   
-  const result = await checkPosition(tokenContracts, userAddress, aaveContracts);
+  const lendingProvider = createAaveLendingProvider({
+    chain: 'base',
+    tokenContracts,
+    aaveContracts,
+  });
+  if (!lendingProvider) {
+    throw new Error('Aave lending provider unavailable for this test');
+  }
+
+  const result = await checkPosition({
+    tokenContracts,
+    userAddress,
+    lendingProvider,
+  });
   console.log(result);
 }
 

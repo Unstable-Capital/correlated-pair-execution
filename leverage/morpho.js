@@ -10,6 +10,7 @@ import { logTrade } from "../services/logger.js";
 import { getChainAddresses } from "@morpho-org/blue-sdk"; 
 import { chainId } from "../config/chainIdConfig.js";
 import { BLUE_API_URL } from "../config/rpcConfig.js";
+import { request, gql } from "graphql-request";
 
 const baseRpcUrl = process.env.RPC_URL_BASE;
 if (!baseRpcUrl) {
@@ -321,10 +322,6 @@ const formatWadPercent = (value) =>
     : `${(Number(formatEther(toBigInt(value))) * 100).toFixed(2)}%`;
 
 export async function loadMarkets(collateralAddress, loanAddress, chain) {
-  if (!collateralAddress || !loanAddress) {
-    throw new Error("Both collateral and loan addresses are required.");
-  }
-
   // 1) grab every whitelisted market id on Base
   const { markets } = await apiSdk.getWhitelistedMarketIds({
     chainId: chainId[chain],
@@ -369,6 +366,10 @@ export async function loadMarkets(collateralAddress, loanAddress, chain) {
         loanSymbol: market.loanAsset.symbol,
         collateralAddress: market.collateralAsset?.address,
         loanAddress: market.loanAsset.address,
+        collateralPriceUsd: market.collateralAsset?.priceUsd,
+        loanPriceUsd: market.loanAsset?.priceUsd,
+        collateralOraclePriceUsd: market.collateralAsset?.oraclePriceUsd,
+        loanOraclePriceUsd: market.loanAsset?.oraclePriceUsd,
         totalSupplyAssets: formatBig(onChainMarket.totalSupplyAssets),
         totalBorrowAssets: formatBig(onChainMarket.totalBorrowAssets),
         totalSupplyShares: formatBig(onChainMarket.totalSupplyShares),
@@ -391,64 +392,53 @@ export async function loadMarkets(collateralAddress, loanAddress, chain) {
 }
 
 export async function fetchMarketPosition(userAddress, marketUniqueKey, chainId) {
-  const query = /* GraphQL */ `
-    query MarketPositionWithPrices(
-      $chainId: Int!
-      $marketUniqueKey: String!
-      $user: String!
-    ) {
-      marketPosition(
-        chainId: $chainId
-        marketUniqueKey: $marketUniqueKey
-        userAddress: $user
+  try {
+    const query = gql`
+      query MarketPositionWithPrices(
+        $chainId: Int!
+        $marketUniqueKey: String!
+        $user: String!
       ) {
-        id
-        user { address }
-        market {
-          uniqueKey
-          loanAsset {
-            address
-            symbol
-            priceUsd
-            oraclePriceUsd
+        marketPosition(
+          chainId: $chainId
+          marketUniqueKey: $marketUniqueKey
+          userAddress: $user
+        ) {
+          id
+          user { address }
+          market {
+            uniqueKey
+            loanAsset {
+              address
+              symbol
+              priceUsd
+              oraclePriceUsd
+            }
+            collateralAsset {
+              address
+              symbol
+              priceUsd
+              oraclePriceUsd
+            }
           }
-          collateralAsset {
-            address
-            symbol
-            priceUsd
-            oraclePriceUsd
+          state {
+            supplyAssets
+            supplyAssetsUsd
+            borrowAssets
+            borrowAssetsUsd
+            collateral
+            collateralUsd
           }
+          healthFactor
         }
-        state {
-          supplyAssets
-          supplyAssetsUsd
-          borrowAssets
-          borrowAssetsUsd
-          collateral
-          collateralUsd
-        }
-        healthFactor
       }
-    }
-  `;
+    `;
 
-  const response = await fetch(BLUE_API_URL, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      query,
-      variables: {
-        chainId,
-        marketUniqueKey,
-        user: userAddress,
-      },
-    }),
-  });
-
-  const { data, errors } = await response.json();
-  if (errors?.length) {
-    throw new Error(`Blue API error: ${errors.map((e) => e.message).join(", ")}`);
+    const variables = { chainId, marketUniqueKey, user: userAddress };
+    const { marketPosition } = await request(BLUE_API_URL, query, variables);
+    return marketPosition;
+  } catch (err) {
+    console.error(`[Morpho] Failed to fetch market position`);
+    throw err;
   }
-
-  return data?.marketPosition ?? null;
 }

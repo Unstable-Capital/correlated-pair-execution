@@ -21,6 +21,7 @@ import { wrapProviderSend } from './services/rateLimiter.js';
 import { retry } from './services/retry.js';
 import { initRateLimiter } from './services/rateLimiter.js';
 import { checkPosition } from "./services/utils.js";
+import { buildLendingProviders } from "./services/lending/providers.js";
 import { installConsoleIntercept, runWithLoggerContext, createFileStream } from './services/logger.js';
 import { parseWalletsFromEnv } from './services/wallets.js';
 import { poolAbi } from './config/websocketConfig.js';
@@ -536,13 +537,32 @@ async function main() {
           cfg.token1TradingLTV = cfg.token1TradingLTV ?? 0.7;
         }
         console.log(`[Main] Trading LTVs derived: ${cfg.token0TradingLTV * 100}% / ${cfg.token1TradingLTV * 100}%`);
+
+        cfg.lendingProviders = await buildLendingProviders({
+          chain: cfg.chain,
+          tokenContracts: cfg.tokenContracts,
+          aaveContracts,
+        });
+        cfg.activeLendingProviderId = cfg.lendingProviders.defaultProviderId;
+        cfg.lendingProvider = cfg.activeLendingProviderId
+          ? cfg.lendingProviders.providerMap[cfg.activeLendingProviderId]
+          : null;
+        const availableProviders = cfg.lendingProviders.providers.map((p) => p.id).join(', ');
+        console.log(`[Main] Lending providers available: ${availableProviders || 'none'}`);
+        if (!cfg.lendingProvider) {
+          throw new Error(`[Main] No lending provider configured for ${cfg.chain} ${cfg.tokenContracts.token0Symbol}/${cfg.tokenContracts.token1Symbol}`);
+        }
       } catch (error) {
         console.error('[Main] Failed to initialize Aave contracts:', error);
         process.exit(1);
       }
 
       try {
-        cfg.positionData = await checkPosition(cfg.tokenContracts, cfg.signer.address, cfg.aaveContracts);
+        cfg.positionData = await checkPosition({
+          tokenContracts: cfg.tokenContracts,
+          userAddress: cfg.signer.address,
+          lendingProvider: cfg.lendingProvider,
+        });
       } catch (error) {
         console.error('[Main] Failed to check initial position:', error);
         process.exit(1);

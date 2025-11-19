@@ -5,6 +5,7 @@ import { address } from '../../../config/addressConfig.js';
 import { PK, RPC } from '../../../config/walletConfig.js';
 import { chainId } from '../../../config/chainIdConfig.js';
 import { ethers } from 'ethers';
+import { createAaveLendingProvider } from '../../../services/lending/providers.js';
 
 // Test configuration
 const CHAIN = 'base';
@@ -31,10 +32,22 @@ async function testLeverage() {
     console.log('[Test] Initializing Aave contracts...');
     const aaveContracts = await initializeAaveContracts(address.base.aave.poolProxy, provider);
     console.log('[Test] ✅ Aave contracts initialized');
+    const lendingProvider = createAaveLendingProvider({
+      chain: CHAIN,
+      tokenContracts,
+      aaveContracts,
+    });
+    if (!lendingProvider) {
+      throw new Error('Unable to create lending provider');
+    }
     
     // Get current position data
     console.log('[Test] Checking current position...');
-    const positionData = await checkPosition(tokenContracts, USER_ADDRESS, aaveContracts);
+    const positionData = await checkPosition({
+      tokenContracts,
+      userAddress: USER_ADDRESS,
+      lendingProvider,
+    });
     console.log('[Test] Current position:', {
       wstethCollateral: positionData.token0ATokenBalance,
       wethDebt: positionData.token1VariableDebt,
@@ -61,7 +74,11 @@ async function testLeverage() {
     await new Promise(resolve => setTimeout(resolve, 10000));
     
     // Get updated position for second test
-    const updatedPosition1 = await checkPosition(tokenContracts, USER_ADDRESS, aaveContracts);
+    const updatedPosition1 = await checkPosition({
+      tokenContracts,
+      userAddress: USER_ADDRESS,
+      lendingProvider,
+    });
     console.log('[Test] Updated position after first leverage:', {
       wstethCollateral: updatedPosition1.token0ATokenBalance,
       wethDebt: updatedPosition1.token1VariableDebt
@@ -112,7 +129,11 @@ async function testDeleverage() {
     
     // Get current position data
     console.log('[Test] Checking current position before deleverage...');
-    const positionData = await checkPosition(tokenContracts, USER_ADDRESS, aaveContracts);
+    const positionData = await checkPosition({
+      tokenContracts,
+      userAddress: USER_ADDRESS,
+      lendingProvider,
+    });
     console.log('[Test] Current position:', {
       wstethCollateral: positionData.token0ATokenBalance,
       wethDebt: positionData.token1VariableDebt,
@@ -140,7 +161,11 @@ async function testDeleverage() {
     await new Promise(resolve => setTimeout(resolve, 10000));
     
     // Get updated position for second test
-    const updatedPosition1 = await checkPosition(tokenContracts, USER_ADDRESS, aaveContracts);
+    const updatedPosition1 = await checkPosition({
+      tokenContracts,
+      userAddress: USER_ADDRESS,
+      lendingProvider,
+    });
     console.log('[Test] Updated position after first deleverage:', {
       wstethCollateral: updatedPosition1.token0ATokenBalance,
       wethDebt: updatedPosition1.token1VariableDebt,
@@ -166,7 +191,11 @@ async function testDeleverage() {
     console.log('[Test] Waiting 5 seconds before final position check...\n');
     await new Promise(resolve => setTimeout(resolve, 5000));
     
-    const finalPosition = await checkPosition(tokenContracts, USER_ADDRESS, aaveContracts);
+    const finalPosition = await checkPosition({
+      tokenContracts,
+      userAddress: USER_ADDRESS,
+      lendingProvider,
+    });
     console.log('[Test] Final position after deleverage tests:', {
       wstethCollateral: finalPosition.token0ATokenBalance,
       wethDebt: finalPosition.token1VariableDebt,
@@ -196,9 +225,21 @@ async function testEdgeCases() {
     const provider = new ethers.JsonRpcProvider(RPC, chainId.base);
     const tokenContracts = await initializeTokenContracts(WSTETH_ADDRESS, WETH_ADDRESS, provider);
     const aaveContracts = await initializeAaveContracts(address.base.aave.poolProxy, provider);
+    const lendingProvider = createAaveLendingProvider({
+      chain: CHAIN,
+      tokenContracts,
+      aaveContracts,
+    });
+    if (!lendingProvider) {
+      throw new Error('Unable to create lending provider');
+    }
     
     // Get current position
-    const positionData = await checkPosition(tokenContracts, USER_ADDRESS, aaveContracts);
+    const positionData = await checkPosition({
+      tokenContracts,
+      userAddress: USER_ADDRESS,
+      lendingProvider,
+    });
     
     console.log('--- Edge Case 1: Leverage when already at high LTV ---');
     try {
