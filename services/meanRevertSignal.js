@@ -2,7 +2,6 @@ import jStat from 'jstat';
 import { ethers } from 'ethers';
 import fs from 'fs';
 import { leverage, deleverage } from '../leverage/aave.js';
-import { checkPosition } from './utils.js';
 import { logTrade } from './logger.js';
 
 // Enums for type safety and consistency
@@ -446,17 +445,16 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
   }
 
   // These contracts are all signing
-  const { tokenContracts, aaveContracts, token0TargetLTV, token1TargetLTV, token0TradingLTV, token1TradingLTV, signer, lendingProvider } = config;
+  const { tokenContracts, aaveContracts, token0TargetLTV, token1TargetLTV, token0TradingLTV, token1TradingLTV, signer, lendingProviderManager } = config;
   
   try {
     // If `config.positionData` is not cached (usually because prior actions threw errors and explicitly set `config.positionData = null`)
     // we check and cache position data again
     // If prior actions are successful, `config.positionData` is cached and this is skipped
     if (!config.positionData) {
-      config.positionData = await checkPosition({
+      config.positionData = await lendingProviderManager.checkPosition({
         tokenContracts,
         userAddress: signer.address,
-        lendingProvider,
       });
     }
     position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
@@ -491,10 +489,9 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         });
         
         // Check and cache updated position if leverage successful
-        config.positionData = await checkPosition({
+        config.positionData = await lendingProviderManager.checkPosition({
           tokenContracts,
           userAddress: signer.address,
-          lendingProvider,
         });
         position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
         
@@ -525,10 +522,9 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         });
         
         // Check and cache updated position if leverage successful
-        config.positionData = await checkPosition({
+        config.positionData = await lendingProviderManager.checkPosition({
           tokenContracts,
           userAddress: signer.address,
-          lendingProvider,
         });
         position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
         
@@ -560,10 +556,9 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         });
         
         // Check and cache updated position if deleverage successful
-        config.positionData = await checkPosition({
+        config.positionData = await lendingProviderManager.checkPosition({
           tokenContracts,
           userAddress: signer.address,
-          lendingProvider,
         });
         position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
         
@@ -595,10 +590,9 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         });
         
         // Check and cache updated position if deleverage successful
-        config.positionData = await checkPosition({
+        config.positionData = await lendingProviderManager.checkPosition({
           tokenContracts,
           userAddress: signer.address,
-          lendingProvider,
         });
         position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
         

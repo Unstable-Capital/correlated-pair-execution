@@ -4,8 +4,7 @@ import { address } from "../../config/addressConfig.js";
 import { chainId } from "../../config/chainIdConfig.js";
 import { initializeTokenContracts } from "../../config/tokenConfig.js";
 import { initializeAaveContracts } from "../../leverage/aave.js";
-import { buildLendingProviders } from "../../leverage/providers.js";
-import { checkPosition } from "../utils.js";
+import { LendingProviderManager } from "../../leverage/providers.js";
 import { buildSigningWallet, buildProvider } from "../utils.js";
 import { parseWalletsFromEnv } from "../wallets.js";
 
@@ -38,25 +37,21 @@ async function main() {
   }
 
   console.log("[Test] Building lending providers...");
-  const lendingProviders = await buildLendingProviders({
+  const lendingProviderManager = await LendingProviderManager.build({
     chain: CHAIN,
     tokenContracts,
     aaveContracts,
   });
-  const providerLabels = lendingProviders.providers.map((p) => p.id);
+  const providerLabels = lendingProviderManager.availableMarkets.map((p) => p.id);
   console.log(`[Test] Providers detected: ${providerLabels.join(", ") || "none"}`);
-  if (!lendingProviders.providers.length) {
+  if (!lendingProviderManager.availableMarkets.length) {
     throw new Error("No lending providers available for testing.");
   }
 
-  for (const lendingProvider of lendingProviders.providers) {
+  for (const lendingProvider of lendingProviderManager.availableMarkets) {
     try {
       console.log(`\n[Test] Checking position via provider ${lendingProvider.id} (${lendingProvider.protocol})...`);
-      const positionData = await checkPosition({
-        tokenContracts,
-        userAddress,
-        lendingProvider,
-      });
+      const positionData = await lendingProviderManager.checkPosition({ tokenContracts, userAddress, lendingProvider });
       console.log(`[Test] Position for ${lendingProvider.id}:`, positionData);
     } catch (err) {
       console.error(`[Test] Failed to check position for provider ${lendingProvider.id}`, err);

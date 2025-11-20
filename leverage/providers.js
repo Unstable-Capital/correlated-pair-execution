@@ -2,6 +2,7 @@ import { ethers } from "ethers";
 import { chainId as chainIds } from "../config/chainIdConfig.js";
 import { loadMarkets, fetchMarketPosition } from "./morpho.js";
 import { AaveQueryError } from "../errors.js";
+import { checkPosition as runCheckPosition } from "../services/utils.js";
 
 class BaseLendingProvider {
   constructor({ id, protocol, metadata = {} }) {
@@ -274,7 +275,7 @@ async function createMorphoLendingProviders({ chain, tokenContracts }) {
   return result;
 }
 
-export async function buildLendingProviders({ chain, tokenContracts, aaveContracts }) {
+async function buildLendingProviderList({ chain, tokenContracts, aaveContracts }) {
   const providers = [];
   const providerMap = {};
 
@@ -300,6 +301,40 @@ export async function buildLendingProviders({ chain, tokenContracts, aaveContrac
     providerMap,
     defaultProviderId: aaveProvider.id, // default to Aave for now
   };
+}
+
+export class LendingProviderManager {
+  constructor({ providers, providerMap, defaultProviderId }) {
+    this.availableMarkets = providers;
+    this.providerMap = providerMap;
+    this.activeMarketId = defaultProviderId;
+  }
+
+  // Need `build` as the de factor "constructor", which can't be async
+  static async build({ chain, tokenContracts, aaveContracts }) {
+    const { providers, providerMap, defaultProviderId } =
+      await buildLendingProviderList({ chain, tokenContracts, aaveContracts });
+    return new LendingProviderManager({ providers, providerMap, defaultProviderId });
+  }
+
+  setActiveMarket(id) {
+    if (!this.providerMap[id]) {
+      throw new Error(`[Lending Provider] Unknown market id: ${id}`);
+    }
+    this.activeMarketId = id;
+  }
+
+  getActiveMarket() {
+    return this.providerMap[this.activeMarketId];
+  }
+
+  async checkPosition({ tokenContracts, userAddress }) {
+    const provider = this.getActiveMarket();
+    if (!provider) {
+      throw new Error("[Lending Provider] No active market set for position check");
+    }
+    return provider.fetchPosition({ tokenContracts, userAddress });
+  }
 }
 
 export {

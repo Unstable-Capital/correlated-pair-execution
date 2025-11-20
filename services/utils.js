@@ -9,10 +9,10 @@ import { parseWalletsFromEnv } from './wallets.js';
  * @param {Object} params
  * @param {Object} params.tokenContracts - Object containing token contracts and metadata
  * @param {string} params.userAddress - User address to check
- * @param {Object} params.lendingProvider - Lending provider instance and metadata
+ * @param {Object} params.lendingProviderManager - Lending provider instance and metadata
  * @returns {Promise<Object>} Position data with balances, Aave data, and oracle prices
  */
-export async function checkPosition({ tokenContracts, userAddress, lendingProvider }) {
+export async function checkPosition({ tokenContracts, userAddress, lendingProviderManager }) {
   try {
     // Initialize result object upfront to allow incremental population
     const result = {
@@ -41,8 +41,7 @@ export async function checkPosition({ tokenContracts, userAddress, lendingProvid
       token1Address: tokenContracts.token1.target,
 
       // Provider info
-      lendingProviderId: lendingProvider.id,
-      lendingProtocol: lendingProvider.protocol,
+      activeLendingProviderId: lendingProviderManager.activeMarketId,
     };
 
     // 1) Wallet balances
@@ -59,7 +58,7 @@ export async function checkPosition({ tokenContracts, userAddress, lendingProvid
     }
 
     // 2) Lending provider data
-    const providerResult = await lendingProvider.fetchPosition({
+    const providerResult = await lendingProviderManager.checkPosition({
       tokenContracts,
       userAddress,
     });
