@@ -66,7 +66,7 @@ function ensureSignerAddress(contract, context) {
 
 export async function morphoSupplyCollateral({
   signingMorphoBlue,
-  signingCollateralTokenContract,
+  signingSupplyTokenContract,
   marketParams,
   amount,
   assetDecimals,
@@ -92,7 +92,7 @@ export async function morphoSupplyCollateral({
   try {
     if (approve) {
       console.log(`[${context}] Approving collateral transfer...`);
-      const approveTx = await signingCollateralTokenContract.approve(
+      const approveTx = await signingSupplyTokenContract.approve(
         signingMorphoBlue.target,
         weiAmount
       );

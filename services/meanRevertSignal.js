@@ -1,7 +1,7 @@
 import jStat from 'jstat';
 import { ethers } from 'ethers';
 import fs from 'fs';
-import { leverage, deleverage } from '../leverage/aave.js';
+import { leverage, deleverage } from '../leverage/common.js';
 import { logTrade } from './logger.js';
 
 // Enums for type safety and consistency
@@ -445,7 +445,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
   }
 
   // These contracts are all signing
-  const { tokenContracts, aaveContracts, token0TargetLTV, token1TargetLTV, token0TradingLTV, token1TradingLTV, signer, lendingProviderManager } = config;
+  const { tokenContracts, token0TargetLTV, token1TargetLTV, token0TradingLTV, token1TradingLTV, signer, lendingProviderManager } = config;
   
   try {
     // If `config.positionData` is not cached (usually because prior actions threw errors and explicitly set `config.positionData = null`)
@@ -478,7 +478,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           positionData: config.positionData,
           userAddress: signer.address,
           signingTokenContracts: tokenContracts,
-          signingAavePool: aaveContracts.contracts.pool,
+          lendingProviderManager: lendingProviderManager,
           signingWallet: signer,
           tradingLtv: token0TradingLTV,
           chain: config.chain,
@@ -511,7 +511,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           positionData: config.positionData,
           userAddress: signer.address,
           signingTokenContracts: tokenContracts,
-          signingAavePool: aaveContracts.contracts.pool,
+          lendingProviderManager: lendingProviderManager,
           signingWallet: signer,
           tradingLtv: token1TradingLTV,
           chain: config.chain,
@@ -544,7 +544,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           positionData: config.positionData,
           userAddress: signer.address,
           signingTokenContracts: tokenContracts,
-          signingAavePool: aaveContracts.contracts.pool,
+          lendingProviderManager: lendingProviderManager,
           signingWallet: signer,
           tradingLtv: token0TradingLTV,
           otherTradingLtv: token1TradingLTV,
@@ -578,7 +578,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
           positionData: config.positionData,
           userAddress: signer.address,
           signingTokenContracts: tokenContracts,
-          signingAavePool: aaveContracts.contracts.pool,
+          lendingProviderManager: lendingProviderManager,
           signingWallet: signer,
           tradingLtv: token1TradingLTV,
           otherTradingLtv: token0TradingLTV,

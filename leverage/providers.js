@@ -1,8 +1,9 @@
 import { ethers } from "ethers";
 import { chainId as chainIds } from "../config/chainIdConfig.js";
-import { loadMarkets, fetchMarketPosition } from "./morpho.js";
+import { loadMarkets, fetchMarketPosition, morphoSupplyCollateral, morphoWithdrawCollateral, morphoBorrow, morphoRepay, createMorphoBlueContract } from "./morpho.js";
 import { AaveQueryError } from "../errors.js";
 import { checkPosition as runCheckPosition } from "../services/utils.js";
+import { aaveSupply, aaveWithdraw, aaveBorrow, aaveRepay } from "./aave.js";
 
 class BaseLendingProvider {
   constructor({ id, protocol, metadata = {} }) {
@@ -26,6 +27,26 @@ class BaseLendingProvider {
   // Subclasses must implement this to return the position object
   async fetchProtocolPosition() {
     throw new Error("fetchProtocolPosition must be implemented");
+  }
+
+  // Supply collateral
+  async supply() {
+    throw new Error("supply must be implemented");
+  }
+
+  // Withdraw collateral
+  async withdraw() {
+    throw new Error("withdraw must be implemented");
+  }
+
+  // Borrow asset
+  async borrow() {
+    throw new Error("borrow must be implemented");
+  }
+
+  // Repay debt
+  async repay() {
+    throw new Error("repay must be implemented");
   }
 }
 
@@ -99,6 +120,88 @@ class AaveLendingProvider extends BaseLendingProvider {
       });
     }
   }
+
+  async supply({
+      signingSupplyTokenContract,
+      amount,
+      assetDecimals,
+      priceUsd,
+      tokenSymbol,
+      approve
+    }) {
+    return aaveSupply({
+      signingSupplyTokenContract,
+      signingAavePool: this.contracts.pool,
+      amount,
+      assetDecimals,
+      priceUsd,
+      tokenSymbol,
+      approve,
+      referralCode: 0
+    });
+  }
+
+  async withdraw({
+      withdrawTokenContract,
+      amount,
+      assetDecimals,
+      priceUsd,
+      tokenSymbol,
+      to,
+    }) {
+    return aaveWithdraw({
+      withdrawTokenContract,
+      signingAavePool: this.contracts.pool,
+      amount,
+      assetDecimals,
+      priceUsd,
+      tokenSymbol,
+      to,
+    });
+  }
+
+  async borrow({
+    borrowTokenContract,
+    amount,
+    assetDecimals,
+    priceUsd,
+    tokenSymbol,
+    onBehalfOf,
+  }) {
+    return aaveBorrow({
+      borrowTokenContract,
+      signingAavePool: this.contracts.pool,
+      amount,
+      assetDecimals,
+      priceUsd,
+      tokenSymbol,
+      interestRateMode: 2,
+      referralCode: 0,
+      onBehalfOf,
+    });
+  }
+
+  async repay({
+    signingRepayTokenContract,
+    amount,
+    assetDecimals,
+    priceUsd,
+    tokenSymbol,
+    onBehalfOf,
+    approve,
+  }) {
+    return aaveRepay({
+      signingRepayTokenContract,
+      signingAavePool: this.contracts.pool,
+      amount,
+      assetDecimals,
+      priceUsd,
+      tokenSymbol,
+      interestRateMode: 2,
+      onBehalfOf,
+      approve,
+    });
+  }
 }
 
 class MorphoLendingProvider extends BaseLendingProvider {
@@ -108,6 +211,7 @@ class MorphoLendingProvider extends BaseLendingProvider {
     chainNumericId,
     market,
     collateralSlot,
+    morphoContract,
   }) {
     super({
       id,
@@ -126,6 +230,7 @@ class MorphoLendingProvider extends BaseLendingProvider {
     this.chainNumericId = chainNumericId;
     this.marketUniqueKey = market.id;
     this.collateralSlot = collateralSlot;
+    this.morphoContract = morphoContract;
   }
 
   buildPositionFromMarket(marketPosition, tokenContracts) {
@@ -187,6 +292,88 @@ class MorphoLendingProvider extends BaseLendingProvider {
 
     return position;
   }
+
+  async supply({
+      signingSupplyTokenContract,
+      amount,
+      assetDecimals,
+      priceUsd,
+      tokenSymbol,
+      approve
+    }) {
+    return morphoSupplyCollateral({
+      signingMorphoBlue: this.morphoContract,  
+      signingSupplyTokenContract,
+      marketParams: this.metadata.marketParams,
+      amount,
+      assetDecimals,
+      priceUsd,
+      tokenSymbol,
+      approve
+    });
+  }
+
+  async withdraw({
+      withdrawTokenContract,
+      amount,
+      assetDecimals,
+      priceUsd,
+      tokenSymbol,
+      to,
+    }) {
+    return morphoWithdrawCollateral({
+      signingMorphoBlue: this.morphoContract,
+      marketParams: this.metadata.marketParams,
+      amount,
+      assetDecimals,
+      priceUsd,
+      tokenSymbol,
+      onBehalfOf: to,
+      receiver: to,
+    });
+  }
+
+  async borrow({
+    amount,
+    assetDecimals,
+    priceUsd,
+    tokenSymbol,
+    onBehalfOf,
+    receiver,
+  }) {
+    return morphoBorrow({
+      signingMorphoBlue: this.morphoContract,
+      marketParams: this.metadata.marketParams,
+      amount,
+      assetDecimals,
+      priceUsd,
+      tokenSymbol,
+      onBehalfOf,
+      receiver,
+    });
+  }
+
+  async repay({
+    signingRepayTokenContract,
+    amount,
+    assetDecimals,
+    priceUsd,
+    tokenSymbol,
+    approve,
+    onBehalfOf,
+  }) {
+    return morphoRepay({
+      signingMorphoBlue: this.morphoContract,
+      signingRepayTokenContract,
+      marketParams: this.metadata.marketParams,
+      amount,
+      assetDecimals,
+      priceUsd,
+      tokenSymbol,
+      approve,
+      onBehalfOf,
+    });
+  }
 }
 
 function createProviderId(protocol, parts = []) {
@@ -212,6 +399,7 @@ function createMorphoProvider({
   chainNumericId,
   selectedMarket,
   collateralSlot,
+  morphoContract,
 }) {
   const loanSlot = collateralSlot === "token0" ? "token1" : "token0";
   const directionLabel = `${collateralSlot}->${loanSlot}`;
@@ -227,10 +415,11 @@ function createMorphoProvider({
     chainNumericId,
     market: selectedMarket,
     collateralSlot,
+    morphoContract,
   });
 }
 
-async function createMorphoLendingProviders({ chain, tokenContracts }) {
+async function createMorphoLendingProviders({ chain, tokenContracts, morphoContract }) {
   const result = [];
   const chainNumericId = chainIds[chain];
   if (!chainNumericId || chain !== "base") {
@@ -258,6 +447,7 @@ async function createMorphoLendingProviders({ chain, tokenContracts }) {
           chainNumericId,
           selectedMarket: market,
           collateralSlot,
+          morphoContract,
         });
         console.log(
           `[Lending] Added Morpho provider (${collateralSlot} collateral) market ${market.id}`
@@ -275,7 +465,7 @@ async function createMorphoLendingProviders({ chain, tokenContracts }) {
   return result;
 }
 
-async function buildLendingProviderList({ chain, tokenContracts, aaveContracts }) {
+async function buildLendingProviderList({ chain, tokenContracts, aaveContracts, signingWallet }) {
   const providers = [];
   const providerMap = {};
 
@@ -287,9 +477,11 @@ async function buildLendingProviderList({ chain, tokenContracts, aaveContracts }
   providers.push(aaveProvider);
   providerMap[aaveProvider.id] = aaveProvider;
 
+  const morphoContract = createMorphoBlueContract(chain, signingWallet);
   const morphoProviders = await createMorphoLendingProviders({
     chain,
     tokenContracts,
+    morphoContract,
   });
   for (const provider of morphoProviders) {
     providers.push(provider);
@@ -311,11 +503,11 @@ export class LendingProviderManager {
   }
 
   // Need `build` as the de factor "constructor", which can't be async
-  static async build({ chain, tokenContracts, aaveContracts }) {
+  static async build({ chain, tokenContracts, aaveContracts, signingWallet }) {
     const { providers, providerMap, defaultProviderId } =
-      await buildLendingProviderList({ chain, tokenContracts, aaveContracts });
+    await buildLendingProviderList({ chain, tokenContracts, aaveContracts, signingWallet });
     return new LendingProviderManager({ providers, providerMap, defaultProviderId });
-  }
+  } 
 
   setActiveMarket(id) {
     if (!this.providerMap[id]) {
@@ -334,6 +526,26 @@ export class LendingProviderManager {
       throw new Error("[Lending Provider] No active market set for position check");
     }
     return provider.fetchPosition({ tokenContracts, userAddress });
+  }
+
+  async supply(params) {
+    const provider = this.getActiveMarket();
+    return provider.supply(params);
+  }
+
+  async withdraw(params) {
+    const provider = this.getActiveMarket();
+    return provider.withdraw(params);
+  }
+
+  async borrow(params) {
+    const provider = this.getActiveMarket();
+    return provider.borrow(params);
+  }
+
+  async repay(params) {
+    const provider = this.getActiveMarket();
+    return provider.repay(params);
   }
 }
 

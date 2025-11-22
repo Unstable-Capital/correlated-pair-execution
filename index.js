@@ -542,6 +542,7 @@ async function main() {
           chain: cfg.chain,
           tokenContracts: cfg.tokenContracts,
           aaveContracts,
+          signingWallet: cfg.signer,
         });
         const availableProviders = cfg.lendingProviderManager.availableMarkets
           .map((p) => p.id)
