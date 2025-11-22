@@ -1,9 +1,11 @@
 import { ethers } from "ethers";
 import { chainId as chainIds } from "../config/chainIdConfig.js";
+import { address } from "../config/addressConfig.js";
 import { loadMarkets, fetchMarketPosition, morphoSupplyCollateral, morphoWithdrawCollateral, morphoBorrow, morphoRepay, createMorphoBlueContract } from "./morpho.js";
 import { AaveQueryError } from "../errors.js";
 import { checkPosition as runCheckPosition } from "../services/utils.js";
-import { aaveSupply, aaveWithdraw, aaveBorrow, aaveRepay } from "./aave.js";
+import { aaveSupply, aaveWithdraw, aaveBorrow, aaveRepay, initializeAaveContracts } from "./aave.js";
+import { calculateTargetLtv } from "./utils.js";
 
 class BaseLendingProvider {
   constructor({ id, protocol, metadata = {} }) {
@@ -14,6 +16,8 @@ class BaseLendingProvider {
     this.protocol = protocol;
     this.metadata = metadata;
     this.position = null;
+    this.tokenTradingLTV = null;
+    this.tokenTargetLTV = null;
   }
 
   async fetchPosition(context) {
@@ -51,7 +55,7 @@ class BaseLendingProvider {
 }
 
 class AaveLendingProvider extends BaseLendingProvider {
-  constructor({ id, chain, tokenContracts, aaveContracts }) {
+  constructor({ id, chain, tokenContracts, aaveContracts, tokenTradingLTV, tokenTargetLTV }) {
     super({
       id,
       protocol: "aave",
@@ -64,6 +68,8 @@ class AaveLendingProvider extends BaseLendingProvider {
       },
     });
     this.contracts = aaveContracts.contracts;
+    this.tokenTradingLTV = tokenTradingLTV;
+    this.tokenTargetLTV = tokenTargetLTV;
   }
 
   async fetchProtocolPosition({ tokenContracts, userAddress }) {
@@ -380,17 +386,73 @@ function createProviderId(protocol, parts = []) {
   return [protocol, ...parts].join(":");
 }
 
-export function createAaveLendingProvider({ chain, tokenContracts, aaveContracts }) {
+export async function createAaveLendingProvider({
+  chain,
+  tokenContracts,
+  signingWallet,
+  safetyMarginPercent,
+  roundingMarginPercent,
+  targetNumTrades,
+}) {
+  const poolProxyAddress = address[chain].aave.poolProxy;
+
+  const aaveContracts = await initializeAaveContracts(
+    poolProxyAddress,
+    signingWallet,
+    tokenContracts.addresses.token0,
+    tokenContracts.addresses.token1
+  );
+
+  const safetyMarginBps = Math.max(
+    0,
+    Math.round(safetyMarginPercent * 100)
+  );
+  const roundingMarginBps = Math.max(
+    0,
+    Math.round(roundingMarginPercent * 100)
+  );
+
+  const t0 = aaveContracts.tokenLtvs.token0;
+  const t1 = aaveContracts.tokenLtvs.token1;
+
+  const token0TradingLTV = Math.max(
+    0,
+    Math.min(
+      Number(t0.liquidationLtv) - safetyMarginBps,
+      Number(t0.borrowLtv) - roundingMarginBps
+    )
+  ) / 10000;
+  const token1TradingLTV = Math.max(
+    0,
+    Math.min(
+      Number(t1.liquidationLtv) - safetyMarginBps,
+      Number(t1.borrowLtv) - roundingMarginBps
+    )
+  ) / 10000;
+
+  const tokenTradingLTV = {
+    token0: token0TradingLTV,
+    token1: token1TradingLTV,
+  };
+
+  const tokenTargetLTV = {
+    token0: calculateTargetLtv(token0TradingLTV, targetNumTrades),
+    token1: calculateTargetLtv(token1TradingLTV, targetNumTrades),
+  };
+
   const id = createProviderId("aave", [
     chain,
     tokenContracts.token0Symbol,
     tokenContracts.token1Symbol,
   ]);
+
   return new AaveLendingProvider({
     id,
     chain,
     tokenContracts,
     aaveContracts,
+    tokenTradingLTV,
+    tokenTargetLTV,
   });
 }
 
@@ -465,14 +527,24 @@ async function createMorphoLendingProviders({ chain, tokenContracts, morphoContr
   return result;
 }
 
-async function buildLendingProviderList({ chain, tokenContracts, aaveContracts, signingWallet }) {
+async function buildLendingProviderList({
+  chain,
+  tokenContracts,
+  signingWallet,
+  safetyMarginPercent,
+  roundingMarginPercent,
+  targetNumTrades,
+}) {
   const providers = [];
   const providerMap = {};
 
-  const aaveProvider = createAaveLendingProvider({
+  const aaveProvider = await createAaveLendingProvider({
     chain,
     tokenContracts,
-    aaveContracts,
+    signingWallet,
+    safetyMarginPercent,
+    roundingMarginPercent,
+    targetNumTrades,
   });
   providers.push(aaveProvider);
   providerMap[aaveProvider.id] = aaveProvider;
@@ -503,9 +575,23 @@ export class LendingProviderManager {
   }
 
   // Need `build` as the de factor "constructor", which can't be async
-  static async build({ chain, tokenContracts, aaveContracts, signingWallet }) {
+  static async build({
+    chain,
+    tokenContracts,
+    signingWallet,
+    safetyMarginPercent,
+    roundingMarginPercent,
+    targetNumTrades,
+  }) {
     const { providers, providerMap, defaultProviderId } =
-    await buildLendingProviderList({ chain, tokenContracts, aaveContracts, signingWallet });
+    await buildLendingProviderList({
+      chain,
+      tokenContracts,
+      signingWallet,
+      safetyMarginPercent,
+      roundingMarginPercent,
+      targetNumTrades,
+    });
     return new LendingProviderManager({ providers, providerMap, defaultProviderId });
   } 
 
@@ -518,6 +604,16 @@ export class LendingProviderManager {
 
   getActiveMarket() {
     return this.providerMap[this.activeMarketId];
+  }
+
+  getActiveMarketTradingLtv() {
+    const provider = this.getActiveMarket();
+    return provider.tokenTradingLTV;
+  }
+
+  getActiveMarketTargetLtv() {
+    const provider = this.getActiveMarket();
+    return provider.tokenTargetLTV;
   }
 
   async checkPosition({ tokenContracts, userAddress }) {

@@ -12,10 +12,8 @@ import { rpcUrl, erc20Abi, aavePoolProxyImplAbi } from "./config/rpcConfig.js";
 import { wsUrl } from "./config/websocketConfig.js";
 import { uniswapSubgraphUrl } from "./config/historicalConfig.js";
 import { address } from "./config/addressConfig.js";
-import { initializeAaveContracts } from "./leverage/aave.js";
 import { initializeTokenContracts } from "./config/tokenConfig.js";
 import { approvalAddress as kyberApprovalAddress } from "./aggregator/adapters/kyberswap.js";
-import { calculateTargetLtv } from "./leverage/utils.js";
 import { JsonRpcProvider, Wallet, Contract, MaxUint256 } from 'ethers';
 import { wrapProviderSend } from './services/rateLimiter.js';
 import { retry } from './services/retry.js';
@@ -508,48 +506,20 @@ async function main() {
     // Single logger context with streams if provided
     await runWithLoggerContext({ prefix: pairPrefix, stream: mainLogStream, rpcStream, rpcErrStream, tradeStream }, async () => {
       try {
-        console.log(`[Main] Initializing Aave contracts for ${cfg.chain}...`);
-        const poolProxyAddress = address[cfg.chain].aave.poolProxy;
-        const aaveContracts = await initializeAaveContracts(
-          poolProxyAddress,
-          cfg.signer,
-          cfg.tokenContracts.addresses.token0,
-          cfg.tokenContracts.addresses.token1
-        );
-        cfg.aaveContracts = aaveContracts;
-        console.log(`[Main] Aave contracts initialized`);
-
-        const safetyMarginBps = Math.max(0, Math.round((cfg.safetyMarginPercent ?? 2.0) * 100));
-        const roundingMarginBps = Math.max(0, Math.round((cfg.roundingMarginPercent ?? 0.1) * 100));
-        if (aaveContracts.tokenLtvs) {
-          const t1 = aaveContracts.tokenLtvs.token0;
-          const t2 = aaveContracts.tokenLtvs.token1;
-          if (t1) {
-            const token0TradingBps = Math.max(0, Math.min(Number(t1.liquidationLtv) - safetyMarginBps, Number(t1.borrowLtv) - roundingMarginBps));
-            cfg.token0TradingLTV = token0TradingBps / 10000;
-          } else cfg.token0TradingLTV = 0.7;
-          if (t2) {
-            const token1TradingBps = Math.max(0, Math.min(Number(t2.liquidationLtv) - safetyMarginBps, Number(t2.borrowLtv) - roundingMarginBps));
-            cfg.token1TradingLTV = token1TradingBps / 10000;
-          } else cfg.token1TradingLTV = 0.7;
-        } else {
-          cfg.token0TradingLTV = cfg.token0TradingLTV ?? 0.7;
-          cfg.token1TradingLTV = cfg.token1TradingLTV ?? 0.7;
-        }
-        console.log(`[Main] Trading LTVs derived: ${cfg.token0TradingLTV * 100}% / ${cfg.token1TradingLTV * 100}%`);
-
         cfg.lendingProviderManager = await LendingProviderManager.build({
           chain: cfg.chain,
           tokenContracts: cfg.tokenContracts,
-          aaveContracts,
           signingWallet: cfg.signer,
+          safetyMarginPercent: cfg.safetyMarginPercent,
+          roundingMarginPercent: cfg.roundingMarginPercent,
+          targetNumTrades: cfg.targetNumTrades,
         });
         const availableProviders = cfg.lendingProviderManager.availableMarkets
           .map((p) => p.id)
           .join(', ');
         console.log(`[Main] Lending providers available: ${availableProviders || 'none'}`);
       } catch (error) {
-        console.error('[Main] Failed to initialize Aave contracts:', error);
+        console.error('[Main] Failed to initialize lending providers:', error);
         process.exit(1);
       }
 
@@ -564,14 +534,11 @@ async function main() {
         process.exit(1);
       }
 
-      try {
-        cfg.token0TargetLTV = calculateTargetLtv(cfg.token0TradingLTV, cfg.targetNumTrades);
-        cfg.token1TargetLTV = calculateTargetLtv(cfg.token1TradingLTV, cfg.targetNumTrades);
-        console.log(`[Main] Target LTVs derived: ${(cfg.token0TargetLTV * 100).toFixed(2)}% / ${(cfg.token1TargetLTV * 100).toFixed(2)}%`);
-      } catch (e) {
-        console.error('[Main] Failed to derive target LTVs:', e);
-        process.exit(1);
-      }
+      const tradingLtvs = cfg.lendingProviderManager.getActiveMarketTradingLtv();
+      console.log(`[Main] Trading LTVs derived: ${tradingLtvs.token0 * 100}% / ${tradingLtvs.token1 * 100}%`);
+
+      const targetLtvs = cfg.lendingProviderManager.getActiveMarketTargetLtv();
+      console.log(`[Main] Target LTVs derived: ${targetLtvs.token0 * 100}% / ${targetLtvs.token1 * 100}%`);
 
       if (!cfg.approveToken) {
         try {

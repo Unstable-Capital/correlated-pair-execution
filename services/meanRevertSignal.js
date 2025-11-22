@@ -445,7 +445,14 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
   }
 
   // These contracts are all signing
-  const { tokenContracts, token0TargetLTV, token1TargetLTV, token0TradingLTV, token1TradingLTV, signer, lendingProviderManager } = config;
+  const { tokenContracts, signer, lendingProviderManager } = config;
+
+  const activeTradingLtvs = lendingProviderManager.getActiveMarketTradingLtv();
+  const activeTargetLtvs = lendingProviderManager.getActiveMarketTargetLtv();
+  const token0TradingLTV = activeTradingLtvs.token0;
+  const token1TradingLTV = activeTradingLtvs.token1;
+  const token0TargetLTV = activeTargetLtvs.token0;
+  const token1TargetLTV = activeTargetLtvs.token1;
   
   try {
     // If `config.positionData` is not cached (usually because prior actions threw errors and explicitly set `config.positionData = null`)

@@ -3,7 +3,6 @@ import { ethers } from "ethers";
 import { address } from "../../config/addressConfig.js";
 import { chainId } from "../../config/chainIdConfig.js";
 import { initializeTokenContracts } from "../../config/tokenConfig.js";
-import { initializeAaveContracts } from "../../leverage/aave.js";
 import { LendingProviderManager } from "../../leverage/providers.js";
 import { buildSigningWallet, buildProvider } from "../utils.js";
 import { parseWalletsFromEnv } from "../wallets.js";
@@ -22,25 +21,11 @@ async function main() {
   );
   console.log(`[Test] Token contracts ready: ${tokenContracts.token0Symbol}/${tokenContracts.token1Symbol}`);
 
-  let aaveContracts = null;
-  if (address[CHAIN]?.aave?.poolProxy) {
-    console.log("[Test] Initializing Aave contracts...");
-    aaveContracts = await initializeAaveContracts(
-      address[CHAIN].aave.poolProxy,
-      provider,
-      tokenContracts.addresses.token0,
-      tokenContracts.addresses.token1
-    );
-    console.log("[Test] Aave contracts initialized");
-  } else {
-    console.log("[Test] No Aave pool proxy configured for chain", CHAIN);
-  }
-
   console.log("[Test] Building lending providers...");
   const lendingProviderManager = await LendingProviderManager.build({
     chain: CHAIN,
     tokenContracts,
-    aaveContracts,
+    signingWallet: provider,
   });
   const providerLabels = lendingProviderManager.availableMarkets.map((p) => p.id);
   console.log(`[Test] Providers detected: ${providerLabels.join(", ") || "none"}`);
