@@ -29,4 +29,4 @@ export function calculateTargetLtv(tradingLtv, targetNumTrades) {
 
   const ltv = numerator / denominator;
   return Math.min(Math.max(ltv, 0), 0.9999);
-} 
+}

@@ -8,7 +8,7 @@ import { aaveSupply, aaveWithdraw, aaveBorrow, aaveRepay, initializeAaveContract
 import { calculateTargetLtv } from "./utils.js";
 
 class BaseLendingProvider {
-  constructor({ id, protocol, metadata = {} }) {
+  constructor({ id, protocol, tokenTradingLTV, tokenTargetLTV, metadata = {} }) {
     if (!id || !protocol) {
       throw new Error("Lending provider requires id and protocol");
     }
@@ -16,8 +16,8 @@ class BaseLendingProvider {
     this.protocol = protocol;
     this.metadata = metadata;
     this.position = null;
-    this.tokenTradingLTV = null;
-    this.tokenTargetLTV = null;
+    this.tokenTradingLTV = tokenTradingLTV; // two-sided for token0 and token1 in Aave; one-sided in Morpho
+    this.tokenTargetLTV = tokenTargetLTV; // two-sided for token0 and token1 in Aave; one-sided in Morpho
   }
 
   async fetchPosition(context) {
@@ -59,6 +59,8 @@ class AaveLendingProvider extends BaseLendingProvider {
     super({
       id,
       protocol: "aave",
+      tokenTradingLTV,
+      tokenTargetLTV,
       metadata: {
         chain,
         poolProxyAddress: aaveContracts.addresses.poolProxy,
@@ -68,8 +70,6 @@ class AaveLendingProvider extends BaseLendingProvider {
       },
     });
     this.contracts = aaveContracts.contracts;
-    this.tokenTradingLTV = tokenTradingLTV;
-    this.tokenTargetLTV = tokenTargetLTV;
   }
 
   async fetchProtocolPosition({ tokenContracts, userAddress }) {
@@ -218,10 +218,14 @@ class MorphoLendingProvider extends BaseLendingProvider {
     market,
     collateralSlot,
     morphoContract,
+    tradingLtv,
+    targetLtv,
   }) {
     super({
       id,
       protocol: "morpho",
+      tokenTradingLTV: tradingLtv,
+      tokenTargetLTV: targetLtv,
       metadata: {
         chain,
         marketUniqueKey: market.id,
@@ -233,6 +237,7 @@ class MorphoLendingProvider extends BaseLendingProvider {
         direction: `${collateralSlot}->${collateralSlot === "token0" ? "token1" : "token0"}`,
       },
     });
+
     this.chainNumericId = chainNumericId;
     this.marketUniqueKey = market.id;
     this.collateralSlot = collateralSlot;
@@ -403,13 +408,13 @@ export async function createAaveLendingProvider({
     tokenContracts.addresses.token1
   );
 
-  const safetyMarginBps = Math.max(
+  const safetyMargin = Math.max(
     0,
-    Math.round(safetyMarginPercent * 100)
+    Math.round(safetyMarginPercent / 100)
   );
-  const roundingMarginBps = Math.max(
+  const roundingMargin = Math.max(
     0,
-    Math.round(roundingMarginPercent * 100)
+    Math.round(roundingMarginPercent / 100)
   );
 
   const t0 = aaveContracts.tokenLtvs.token0;
@@ -418,15 +423,15 @@ export async function createAaveLendingProvider({
   const token0TradingLTV = Math.max(
     0,
     Math.min(
-      Number(t0.liquidationLtv) - safetyMarginBps,
-      Number(t0.borrowLtv) - roundingMarginBps
+      Number(t0.liquidationLtv) * (1 - safetyMargin),
+      Number(t0.borrowLtv) * (1 - roundingMargin)
     )
   ) / 10000;
   const token1TradingLTV = Math.max(
     0,
     Math.min(
-      Number(t1.liquidationLtv) - safetyMarginBps,
-      Number(t1.borrowLtv) - roundingMarginBps
+      Number(t1.liquidationLtv) * (1 - safetyMargin),
+      Number(t1.borrowLtv) * (1 - roundingMargin)
     )
   ) / 10000;
 
@@ -462,6 +467,8 @@ function createMorphoProvider({
   selectedMarket,
   collateralSlot,
   morphoContract,
+  safetyMarginPercent,
+  targetNumTrades,
 }) {
   const loanSlot = collateralSlot === "token0" ? "token1" : "token0";
   const directionLabel = `${collateralSlot}->${loanSlot}`;
@@ -471,6 +478,12 @@ function createMorphoProvider({
     directionLabel,
   ]);
 
+  const tradingLtv = Number(selectedMarket.marketParams.lltv) / 1e18 * (1 - safetyMarginPercent / 100);
+  const targetLtv = calculateTargetLtv(
+    tradingLtv,
+    targetNumTrades
+  ); 
+
   return new MorphoLendingProvider({
     id,
     chain,
@@ -478,10 +491,12 @@ function createMorphoProvider({
     market: selectedMarket,
     collateralSlot,
     morphoContract,
+    tradingLtv,
+    targetLtv,
   });
 }
 
-async function createMorphoLendingProviders({ chain, tokenContracts, morphoContract }) {
+async function createMorphoLendingProviders({ chain, tokenContracts, morphoContract, safetyMarginPercent, targetNumTrades }) {
   const result = [];
   const chainNumericId = chainIds[chain];
   if (!chainNumericId || chain !== "base") {
@@ -510,6 +525,8 @@ async function createMorphoLendingProviders({ chain, tokenContracts, morphoContr
           selectedMarket: market,
           collateralSlot,
           morphoContract,
+          safetyMarginPercent,
+          targetNumTrades,
         });
         console.log(
           `[Lending] Added Morpho provider (${collateralSlot} collateral) market ${market.id}`
@@ -554,6 +571,8 @@ async function buildLendingProviderList({
     chain,
     tokenContracts,
     morphoContract,
+    safetyMarginPercent,
+    targetNumTrades,
   });
   for (const provider of morphoProviders) {
     providers.push(provider);
@@ -592,6 +611,7 @@ export class LendingProviderManager {
       roundingMarginPercent,
       targetNumTrades,
     });
+
     return new LendingProviderManager({ providers, providerMap, defaultProviderId });
   } 
 
