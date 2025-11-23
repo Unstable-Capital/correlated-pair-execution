@@ -323,14 +323,15 @@ const formatWadPercent = (value) =>
 
 export async function loadMarkets(collateralAddress, loanAddress, chain) {
   // 1) grab every whitelisted market id on Base
+  const numericChainId = chainId[chain];
   const { markets } = await apiSdk.getWhitelistedMarketIds({
-    chainId: chainId[chain],
+    chainId: numericChainId,
   });
   const marketIds = markets.items?.map((m) => m.uniqueKey) ?? [];
 
   // 2) fetch metadata (symbols, decimals, prices) for a subset
   const { markets: meta } = await apiSdk.getMarketsAssets({
-    chainId: chainId[chain],
+    chainId: numericChainId,
     marketIds,
   });
 
@@ -350,6 +351,18 @@ export async function loadMarkets(collateralAddress, loanAddress, chain) {
     return [];
   }
 
+  const marketDetailsQuery = gql`
+    query MarketDetails($chainId: Int!, $marketUniqueKey: String!) {
+      marketByUniqueKey(chainId: $chainId, uniqueKey: $marketUniqueKey) {
+        state {
+          dailyNetBorrowApy
+          weeklyNetBorrowApy
+          biweeklyNetBorrowApy
+        }
+      }
+    }
+  `;
+
   const marketsWithState = await Promise.all(
     filteredMarkets.map(async (market) => {
       const onChainMarket = await Market.fetch(
@@ -359,6 +372,21 @@ export async function loadMarkets(collateralAddress, loanAddress, chain) {
           chainId: ChainId.BaseMainnet,
         }
       );
+
+      let graphDetails = null;
+      try {
+        const resp = await request(BLUE_API_URL, marketDetailsQuery, {
+          chainId: numericChainId,
+          marketUniqueKey: market.uniqueKey,
+        });
+        graphDetails = resp.marketByUniqueKey;
+      } catch (err) {
+        console.log(
+          `[Morpho] Failed to fetch GraphQL market details for ${market.uniqueKey}`
+        );
+      }
+
+      const graphState = graphDetails?.state || {};
 
       return {
         id: market.uniqueKey,
@@ -377,6 +405,9 @@ export async function loadMarkets(collateralAddress, loanAddress, chain) {
         supplyApy: formatPercent(onChainMarket.supplyApy),
         borrowApy: formatPercent(onChainMarket.borrowApy),
         lltv: formatWadPercent(onChainMarket.params.lltv),
+        dailyNetBorrowApy: graphState.dailyNetBorrowApy,
+        weeklyNetBorrowApy: graphState.weeklyNetBorrowApy,
+        biweeklyNetBorrowApy: graphState.biweeklyNetBorrowApy,
         marketParams: {
           loanToken: onChainMarket.params.loanToken,
           collateralToken: onChainMarket.params.collateralToken,
