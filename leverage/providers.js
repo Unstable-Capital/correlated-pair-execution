@@ -52,6 +52,18 @@ class BaseLendingProvider {
   async repay() {
     throw new Error("repay must be implemented");
   }
+
+  calculateliquidityToTargetUsage() {
+    throw new Error("calculateliquidityToTargetUsage must be implemented");
+  }
+
+  getTargetLtv() {
+    throw new Error("getTargetLtv must be implemented");
+  }
+
+  getTradingLtv() {
+    throw new Error("getTradingLtv must be implemented");
+  }
 }
 
 class AaveLendingProvider extends BaseLendingProvider {
@@ -66,10 +78,26 @@ class AaveLendingProvider extends BaseLendingProvider {
         poolProxyAddress: aaveContracts.addresses.poolProxy,
         oracleAddress: aaveContracts.addresses.oracle,
         dataProviderAddress: aaveContracts.addresses.dataProvider,
-        tokenLtvs: aaveContracts.tokenLtvs,
+        tokenData: aaveContracts.tokenData,
       },
     });
     this.contracts = aaveContracts.contracts;
+  }
+
+  calculateliquidityToTargetUsage(tokenKey) {
+    const tokenInfo = this.metadata.tokenData[tokenKey];
+    const usageRatio = tokenInfo.optimalUsageRatio;
+    const supply = tokenInfo.totalSupply;
+    const borrow = tokenInfo.totalBorrow;
+    return supply * usageRatio - borrow;
+  }
+
+  getTargetLtv(tokenKey) {
+    return Number(this.tokenTargetLTV[tokenKey]);
+  }
+
+  getTradingLtv(tokenKey) {
+    return Number(this.tokenTradingLTV[tokenKey]);
   }
 
   async fetchProtocolPosition({ tokenContracts, userAddress }) {
@@ -241,7 +269,14 @@ class MorphoLendingProvider extends BaseLendingProvider {
     this.chainNumericId = chainNumericId;
     this.marketUniqueKey = market.id;
     this.collateralSlot = collateralSlot;
+    this.loanSlot = collateralSlot === "token0" ? "token1" : "token0";
     this.morphoContract = morphoContract;
+    this.marketMetrics = {
+      totalSupplyAssets: BigInt(market.totalSupplyAssets),
+      totalBorrowAssets: BigInt(market.totalBorrowAssets),
+      collateralDecimals: Number(market.collateralDecimals),
+      loanDecimals: Number(market.loanDecimals),
+    };
   }
 
   buildPositionFromMarket(marketPosition, tokenContracts) {
@@ -302,6 +337,32 @@ class MorphoLendingProvider extends BaseLendingProvider {
     );
 
     return position;
+  }
+
+  calculateliquidityToTargetUsage(tokenKey) {
+    if (this.loanSlot !== tokenKey) return null; // Morpho market is one way
+    const supply = Number(
+      ethers.formatUnits(this.marketMetrics.totalSupplyAssets, this.marketMetrics.loanDecimals)
+    );
+    const borrow = Number(
+      ethers.formatUnits(this.marketMetrics.totalBorrowAssets, this.marketMetrics.loanDecimals)
+    );
+    const targetLtv = 0.9; // This is hardcoded as it's true for all vaults
+    return supply * targetLtv - borrow;
+  }
+
+  getTargetLtv(tokenKey) {
+    if (this.loanSlot !== tokenKey) {
+      throw new Error("Morpho target LTV requested for unsupported direction");
+    }
+    return Number(this.tokenTargetLTV);
+  }
+
+  getTradingLtv(tokenKey) {
+    if (this.loanSlot !== tokenKey) {
+      throw new Error("Morpho trading LTV requested for unsupported direction");
+    }
+    return Number(this.tokenTradingLTV);
   }
 
   async supply({
@@ -417,8 +478,8 @@ export async function createAaveLendingProvider({
     Math.round(roundingMarginPercent / 100)
   );
 
-  const t0 = aaveContracts.tokenLtvs.token0;
-  const t1 = aaveContracts.tokenLtvs.token1;
+  const t0 = aaveContracts.tokenData.token0;
+  const t1 = aaveContracts.tokenData.token1;
 
   const token0TradingLTV = Math.max(
     0,
@@ -582,7 +643,7 @@ async function buildLendingProviderList({
   return {
     providers,
     providerMap,
-    defaultProviderId: aaveProvider.id, // default to Aave for now
+    defaultProviderId: aaveProvider.id, // Default to Aave for now
   };
 }
 
@@ -634,6 +695,78 @@ export class LendingProviderManager {
   getActiveMarketTargetLtv() {
     const provider = this.getActiveMarket();
     return provider.tokenTargetLTV;
+  }
+
+  getBestProviders({ positionData }) {
+    const netBalances = {
+      token0:
+        Number(positionData.token0Balance || 0) +
+        Number(positionData.token0ATokenBalance || 0) -
+        Number(positionData.token0VariableDebt || 0),
+      token1:
+        Number(positionData.token1Balance || 0) +
+        Number(positionData.token1ATokenBalance || 0) -
+        Number(positionData.token1VariableDebt || 0),
+    };
+
+    const tokens = ["token0", "token1"];
+    const bestProviders = {};
+
+    for (const tokenKey of tokens) {
+      const candidates = [];
+
+      for (const provider of this.availableMarkets) {
+        if (provider.protocol === "morpho" && provider.loanSlot !== tokenKey) {
+          continue; // Morpho markets are one sided
+        }
+
+        const targetLtv = provider.getTargetLtv(tokenKey);
+        const tradingLtv = provider.getTradingLtv(tokenKey);
+
+        const liquidityToTargetUsage = provider.calculateliquidityToTargetUsage(tokenKey);
+
+        const leverageRatio = 1 / (1 - targetLtv);
+        const fullyLeveragedLiquidityRequired =
+          netBalances[tokenKey] * leverageRatio;
+
+        // Filter step 1: Only consider markets where available liquidty before reaching the kink in interest curve is greater than liquidity required
+        if (liquidityToTargetUsage > fullyLeveragedLiquidityRequired) {
+          candidates.push({
+            provider,
+            liquidityToTargetUsage,
+            fullyLeveragedLiquidityRequired,
+            targetLtv,
+            tradingLtv,
+          });
+        }
+      }
+
+      if (!candidates.length) {
+        throw new Error(
+          `[Lending Provider] No pools left after liquidity filtering for ${tokenKey}`
+        );
+      }
+
+      // Filter step 2: Select the market(s) with the highest trading LTV
+      const maxLtv = Math.max(...candidates.map((c) => c.tradingLtv));
+      const topByLtv = candidates.filter((c) => c.tradingLtv === maxLtv);
+      
+      // Filter step 3: From these, select the one with the highest liquidity to target usage
+      const maxLiquidity = Math.max(...topByLtv.map((c) => c.liquidityToTargetUsage));
+      const bestCandidate = topByLtv.find((c) => c.liquidityToTargetUsage === maxLiquidity);
+
+      bestProviders[tokenKey] = {
+        providerId: bestCandidate.provider.id,
+        provider: bestCandidate.provider,
+        liquidityToTargetUsage: bestCandidate.liquidityToTargetUsage,
+        fullyLeveragedLiquidityRequired:
+          bestCandidate.fullyLeveragedLiquidityRequired,
+        tradingLtv: bestCandidate.tradingLtv,
+        targetLtv: bestCandidate.targetLtv,
+      };
+    }
+
+    return bestProviders;
   }
 
   async checkPosition({ tokenContracts, userAddress }) {

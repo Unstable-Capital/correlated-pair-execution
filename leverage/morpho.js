@@ -394,6 +394,8 @@ export async function loadMarkets(collateralAddress, loanAddress, chain) {
         loanSymbol: market.loanAsset.symbol,
         collateralAddress: market.collateralAsset?.address,
         loanAddress: market.loanAsset.address,
+        collateralDecimals: market.collateralAsset?.decimals,
+        loanDecimals: market.loanAsset?.decimals,
         collateralPriceUsd: market.collateralAsset?.priceUsd,
         loanPriceUsd: market.loanAsset?.priceUsd,
         collateralOraclePriceUsd: market.collateralAsset?.oraclePriceUsd,

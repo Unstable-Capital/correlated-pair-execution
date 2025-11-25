@@ -529,6 +529,28 @@ async function main() {
           userAddress: cfg.signer.address,
           lendingProviderManager: cfg.lendingProviderManager,
         });
+        // const bestProviders = cfg.lendingProviderManager.getBestProviders({
+        //   positionData: cfg.positionData,
+        // });
+        // const formattedProviders = Object.fromEntries(
+        //   Object.entries(bestProviders).map(([key, val]) => [
+        //     key,
+        //     {
+        //       providerId: val.providerId,
+        //       liquidityToTargetUsage: val.liquidityToTargetUsage,
+        //       fullyLeveragedLiquidityRequired: val.fullyLeveragedLiquidityRequired,
+        //       tradingLtv: val.tradingLtv,
+        //       targetLtv: val.targetLtv,
+        //     },
+        //   ])
+        // );
+        // console.log(
+        //   `[Main] Best lending providers for current position:\n${JSON.stringify(
+        //     formattedProviders,
+        //     null,
+        //     2
+        //   )}`
+        // );
       } catch (error) {
         console.error('[Main] Failed to check initial position:', error);
         process.exit(1);

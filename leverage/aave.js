@@ -1,7 +1,7 @@
 import { ethers } from "ethers";
 import { address } from "../config/addressConfig.js";
 import { chainId } from "../config/chainIdConfig.js";
-import { aavePoolProxyImplAbi, erc20Abi, aaveAddressesProviderAbi, aavePoolDataProviderAbi, aavePriceOracleAbi } from "../config/rpcConfig.js";
+import { aavePoolProxyImplAbi, erc20Abi, aaveAddressesProviderAbi, aavePoolDataProviderAbi, aavePriceOracleAbi, aaveReserveInterestRateStrategyAbi } from "../config/rpcConfig.js";
 import { executeSwap, TradeDirection } from "../aggregator/swapUtils.js";
 import { retry } from "../services/retry.js";
 import { logTrade } from "../services/logger.js";
@@ -10,11 +10,11 @@ import { logTrade } from "../services/logger.js";
  * Initialize Aave contracts for a given pool proxy address
  * @param {string} poolProxyAddress - Aave pool proxy address
  * @param {Object} provider - Ethers provider instance
- * @param {string|null} token0Address - Optional token0 address to fetch reserve LTVs
- * @param {string|null} token1Address - Optional token1 address to fetch reserve LTVs
- * @returns {Promise<Object>} Object containing all Aave contract instances and optional token LTVs
+ * @param {string|null} token0Address - token0 address to fetch reserve LTVs
+ * @param {string|null} token1Address - token1 address to fetch reserve LTVs
+ * @returns {Promise<Object>} Object containing all Aave contract instances and token LTVs
  */
-export async function initializeAaveContracts(poolProxyAddress, provider, token0Address = null, token1Address = null) {
+export async function initializeAaveContracts(poolProxyAddress, provider, token0Address, token1Address) {
   try {
     // Get Aave pool contract
     const aavePool = new ethers.Contract(poolProxyAddress, aavePoolProxyImplAbi, provider);
@@ -24,6 +24,12 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token0
       onRetry: (err, attempt) => console.error(`[Aave Init] ADDRESSES_PROVIDER retry ${attempt}:`, err?.message || err)
     });
     const addressesProvider = new ethers.Contract(addressesProviderAddress, aaveAddressesProviderAbi, provider);
+
+    // Get interest rate strategy contract
+    const reserveInterestRateStrategyAddress = await retry(() => aavePool.RESERVE_INTEREST_RATE_STRATEGY(), {
+      onRetry: (err, attempt) => console.error(`[Aave Init] RESERVE_INTEREST_RATE_STRATEGY retry ${attempt}:`, err?.message || err)
+    });
+    const reserveInterestRateStrategy = new ethers.Contract(reserveInterestRateStrategyAddress, aaveReserveInterestRateStrategyAbi, provider);
 
     // Get oracle and data provider addresses
     const oracleAddress = await retry(() => addressesProvider.getPriceOracle(), {
@@ -37,36 +43,56 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token0
     const oracle = new ethers.Contract(oracleAddress, aavePriceOracleAbi, provider);
     const dataProvider = new ethers.Contract(dataProviderAddress, aavePoolDataProviderAbi, provider);
 
-    // Optionally fetch LTVs for provided token addresses
-    let tokenLtvs = null;
-    try {
-      const token0Res = token0Address
-        ? await retry(() => dataProvider.getReserveConfigurationData(token0Address), {
-            onRetry: (err, attempt) => console.error(`[Aave Init] getReserveConfigurationData(token0) retry ${attempt}:`, err?.message || err)
-          })
-        : null;
-      const token1Res = token1Address
-        ? await retry(() => dataProvider.getReserveConfigurationData(token1Address), {
-            onRetry: (err, attempt) => console.error(`[Aave Init] getReserveConfigurationData(token1) retry ${attempt}:`, err?.message || err)
-          })
-        : null;
+    // Fetch LTVs, usage ratios, and reserve totals for provided token addresses
+    const token0Res = await retry(() => dataProvider.getReserveConfigurationData(token0Address), {
+      onRetry: (err, attempt) => console.error(`[Aave Init] getReserveConfigurationData(token0) retry ${attempt}:`, err?.message || err)
+    });
+    const token1Res = await retry(() => dataProvider.getReserveConfigurationData(token1Address), {
+      onRetry: (err, attempt) => console.error(`[Aave Init] getReserveConfigurationData(token1) retry ${attempt}:`, err?.message || err)
+    });
+    const token0OptimalUsage = await retry(() => reserveInterestRateStrategy.getOptimalUsageRatio(token0Address), {
+      onRetry: (err, attempt) => console.error(`[Aave Init] getOptimalUsageRatio(token0) retry ${attempt}:`, err?.message || err)
+    });
+    const token1OptimalUsage = await retry(() => reserveInterestRateStrategy.getOptimalUsageRatio(token1Address), {
+      onRetry: (err, attempt) => console.error(`[Aave Init] getOptimalUsageRatio(token1) retry ${attempt}:`, err?.message || err)
+    });
+    const token0ReserveTotals = await retry(() => dataProvider.getReserveData(token0Address), {
+      onRetry: (err, attempt) => console.error(`[Aave Init] getReserveData(token0) retry ${attempt}:`, err?.message || err)
+    });
+    const token1ReserveTotals = await retry(() => dataProvider.getReserveData(token1Address), {
+      onRetry: (err, attempt) => console.error(`[Aave Init] getReserveData(token1) retry ${attempt}:`, err?.message || err)
+    });
 
-      tokenLtvs = {
-        token0: token0Res ? {
-          address: token0Address,
-          borrowLtv: Number(token0Res.ltv),
-          liquidationLtv: Number(token0Res.liquidationThreshold)
-        } : null,
-        token1: token1Res ? {
-          address: token1Address,
-          borrowLtv: Number(token1Res.ltv),
-          liquidationLtv: Number(token1Res.liquidationThreshold)
-        } : null
-      };
-    } catch (ltvErr) {
-      console.error('[Aave Init] Failed to fetch reserve configuration data');
-      throw ltvErr;
-    }
+    const tokenData = {
+      token0: {
+        address: token0Address,
+        borrowLtv: Number(token0Res.ltv),
+        liquidationLtv: Number(token0Res.liquidationThreshold),
+        // optimalUsageRatio is returned as a ray (1e27)
+        optimalUsageRatio: Number(token0OptimalUsage) / 1e27,
+        decimals: Number(token0Res.decimals),
+        totalSupply: Number(
+          ethers.formatUnits(token0ReserveTotals.totalAToken, token0Res.decimals)
+        ),
+        totalBorrow: Number(
+          ethers.formatUnits(token0ReserveTotals.totalVariableDebt, token0Res.decimals)
+        ),
+      },
+      token1: {
+        address: token1Address,
+        borrowLtv: Number(token1Res.ltv),
+        liquidationLtv: Number(token1Res.liquidationThreshold),
+        // optimalUsageRatio is returned as a ray (1e27)
+        optimalUsageRatio: Number(token1OptimalUsage) / 1e27,
+        decimals: Number(token1Res.decimals),
+        totalSupply: Number(
+          ethers.formatUnits(token1ReserveTotals.totalAToken, token1Res.decimals)
+        ),
+        totalBorrow: Number(
+          ethers.formatUnits(token1ReserveTotals.totalVariableDebt, token1Res.decimals)
+        ),
+      }
+    };
 
     return {
       contracts: {
@@ -81,7 +107,7 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token0
         oracle: oracleAddress,
         dataProvider: dataProviderAddress
       },
-      tokenLtvs
+      tokenData
     };
   } catch (error) {
     console.error('[Aave Init] Failed to initialize Aave contracts');
