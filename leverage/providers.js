@@ -698,16 +698,10 @@ export class LendingProviderManager {
   }
 
   getBestProviders({ positionData }) {
-    const netBalances = {
-      token0:
-        Number(positionData.token0Balance || 0) +
-        Number(positionData.token0ATokenBalance || 0) -
-        Number(positionData.token0VariableDebt || 0),
-      token1:
-        Number(positionData.token1Balance || 0) +
-        Number(positionData.token1ATokenBalance || 0) -
-        Number(positionData.token1VariableDebt || 0),
-    };
+    const netBalanceUsd = positionData.token0UsdNetBalance + positionData.token1UsdNetBalance;
+    if (netBalanceUsd <= 0) {
+      throw new Error("[Lending Provider] Cannot select best providers with non-positive USD net balance");
+    }
 
     const tokens = ["token0", "token1"];
     const bestProviders = {};
@@ -727,7 +721,7 @@ export class LendingProviderManager {
 
         const leverageRatio = 1 / (1 - targetLtv);
         const fullyLeveragedLiquidityRequired =
-          netBalances[tokenKey] * leverageRatio;
+          netBalanceUsd * leverageRatio;
 
         // Filter step 1: Only consider markets where available liquidty before reaching the kink in interest curve is greater than liquidity required
         if (liquidityToTargetUsage > fullyLeveragedLiquidityRequired) {

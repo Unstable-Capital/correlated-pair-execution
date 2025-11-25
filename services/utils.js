@@ -27,14 +27,22 @@ export async function checkPosition({ tokenContracts, userAddress, lendingProvid
       token1Balance: '0',
 
       // Aave positions (defaults)
-      token0ATokenBalance: '0',
-      token1ATokenBalance: '0',
-      token0VariableDebt: '0',
-      token1VariableDebt: '0',
+      token0CollateralBalance: '0',
+      token1CollateralBalance: '0',
+      token0DebtBalance: '0',
+      token1DebtBalance: '0',
+
+      // Net balances
+      token0NetBalance: '0',
+      token1NetBalance: '0',
 
       // Oracle prices (USD, as strings)
       token0UsdPrice: '0',
       token1UsdPrice: '0',
+
+      // Usd net balances
+      token0UsdNetBalance: '0',
+      token1UsdNetBalance: '0',
 
       // Contract addresses for reference
       token0Address: tokenContracts.token0.target,
@@ -64,43 +72,48 @@ export async function checkPosition({ tokenContracts, userAddress, lendingProvid
     });
     const providerPosition = providerResult.position;
 
-    result.token0ATokenBalance = providerPosition.token0.collateralBalance;
-    result.token1ATokenBalance = providerPosition.token1.collateralBalance;
-    result.token0VariableDebt = providerPosition.token0.debtBalance;
-    result.token1VariableDebt = providerPosition.token1.debtBalance;
+    result.token0CollateralBalance = providerPosition.token0.collateralBalance;
+    result.token1CollateralBalance = providerPosition.token1.collateralBalance;
+    result.token0DebtBalance = providerPosition.token0.debtBalance;
+    result.token1DebtBalance = providerPosition.token1.debtBalance;
     result.token0UsdPrice = providerPosition.token0.usdPrice;
     result.token1UsdPrice = providerPosition.token1.usdPrice;
 
     // Compute USD breakdowns and net for pretty logging (use numbers for math, keep strings for display)
     const p1 = Number(result.token0UsdPrice);
     const w1 = Number(result.token0Balance);
-    const a1 = Number(result.token0ATokenBalance);
-    const d1 = Number(result.token0VariableDebt);
+    const a1 = Number(result.token0CollateralBalance);
+    const d1 = Number(result.token0DebtBalance);
     const net1 = w1 + a1 - d1;
     const w1Usd = (w1 * p1).toFixed(2);
     const a1Usd = (a1 * p1).toFixed(2);
     const d1Usd = (d1 * p1).toFixed(2);
-    const net1Usd = (net1 * p1).toFixed(2);
+    const net1Usd = net1 * p1;
     const price1Usd = p1.toFixed(2);
 
-    const msg1 = `[Position Check] ${result.token0Symbol} NET: ${net1.toFixed(6)} ($${net1Usd}) | wallet: ${result.token0Balance} ($${w1Usd}), aToken: ${result.token0ATokenBalance} ($${a1Usd}), debt: ${result.token0VariableDebt} ($${d1Usd}), price: $${price1Usd}`;
+    const msg1 = `[Position Check] ${result.token0Symbol} NET: ${net1.toFixed(6)} ($${net1Usd.toFixed(2)}) | wallet: ${result.token0Balance} ($${w1Usd}), collateral: ${result.token0CollateralBalance} ($${a1Usd}), debt: ${result.token0DebtBalance} ($${d1Usd}), price: $${price1Usd}`;
     logTrade(msg1);
     console.log(msg1);
 
     const p2 = Number(result.token1UsdPrice);
     const w2 = Number(result.token1Balance);
-    const a2 = Number(result.token1ATokenBalance);
-    const d2 = Number(result.token1VariableDebt);
+    const a2 = Number(result.token1CollateralBalance);
+    const d2 = Number(result.token1DebtBalance);
     const net2 = w2 + a2 - d2;
     const w2Usd = (w2 * p2).toFixed(2);
     const a2Usd = (a2 * p2).toFixed(2);
     const d2Usd = (d2 * p2).toFixed(2);
-    const net2Usd = (net2 * p2).toFixed(2);
+    const net2Usd = net2 * p2;
     const price2Usd = p2.toFixed(2);
 
-    const msg2 = `[Position Check] ${result.token1Symbol} NET: ${net2.toFixed(6)} ($${net2Usd}) | wallet: ${result.token1Balance} ($${w2Usd}), aToken: ${result.token1ATokenBalance} ($${a2Usd}), debt: ${result.token1VariableDebt} ($${d2Usd}), price: $${price2Usd}`;
+    const msg2 = `[Position Check] ${result.token1Symbol} NET: ${net2.toFixed(6)} ($${net2Usd.toFixed(2)}) | wallet: ${result.token1Balance} ($${w2Usd}), collateral: ${result.token1CollateralBalance} ($${a2Usd}), debt: ${result.token1DebtBalance} ($${d2Usd}), price: $${price2Usd}`;
     logTrade(msg2);
     console.log(msg2);
+
+    result.token0NetBalance = net1;
+    result.token1NetBalance = net2;
+    result.token0UsdNetBalance = net1Usd;
+    result.token1UsdNetBalance = net2Usd;
 
     return result;
   } catch (error) {

@@ -49,8 +49,8 @@ async function testLeverage() {
       lendingProvider,
     });
     console.log('[Test] Current position:', {
-      wstethCollateral: positionData.token0ATokenBalance,
-      wethDebt: positionData.token1VariableDebt,
+      wstethCollateral: positionData.token0CollateralBalance,
+      wethDebt: positionData.token1DebtBalance,
       wstethWallet: positionData.token0Balance,
       wethWallet: positionData.token1Balance
     });
@@ -80,8 +80,8 @@ async function testLeverage() {
       lendingProvider,
     });
     console.log('[Test] Updated position after first leverage:', {
-      wstethCollateral: updatedPosition1.token0ATokenBalance,
-      wethDebt: updatedPosition1.token1VariableDebt
+      wstethCollateral: updatedPosition1.token0CollateralBalance,
+      wethDebt: updatedPosition1.token1DebtBalance
     });
     
     console.log('\n--- Test Case 2: Leverage with higher LTV (70%) ---');
@@ -135,11 +135,11 @@ async function testDeleverage() {
       lendingProvider,
     });
     console.log('[Test] Current position:', {
-      wstethCollateral: positionData.token0ATokenBalance,
-      wethDebt: positionData.token1VariableDebt,
-      currentLtv: positionData.token1VariableDebt > 0 ? 
-        ((parseFloat(positionData.token1VariableDebt) * parseFloat(positionData.token1UsdPrice)) / 
-         (parseFloat(positionData.token0ATokenBalance) * parseFloat(positionData.token0UsdPrice)) * 100).toFixed(2) + '%' : '0%'
+      wstethCollateral: positionData.token0CollateralBalance,
+      wethDebt: positionData.token1DebtBalance,
+      currentLtv: positionData.token1DebtBalance > 0 ? 
+        ((parseFloat(positionData.token1DebtBalance) * parseFloat(positionData.token1UsdPrice)) / 
+         (parseFloat(positionData.token0CollateralBalance) * parseFloat(positionData.token0UsdPrice)) * 100).toFixed(2) + '%' : '0%'
     });
     
     // Test deleverage with different scenarios
@@ -167,11 +167,11 @@ async function testDeleverage() {
       lendingProvider,
     });
     console.log('[Test] Updated position after first deleverage:', {
-      wstethCollateral: updatedPosition1.token0ATokenBalance,
-      wethDebt: updatedPosition1.token1VariableDebt,
-      newLtv: updatedPosition1.token1VariableDebt > 0 ? 
-        ((parseFloat(updatedPosition1.token1VariableDebt) * parseFloat(updatedPosition1.token1UsdPrice)) / 
-         (parseFloat(updatedPosition1.token0ATokenBalance) * parseFloat(updatedPosition1.token0UsdPrice)) * 100).toFixed(2) + '%' : '0%'
+      wstethCollateral: updatedPosition1.token0CollateralBalance,
+      wethDebt: updatedPosition1.token1DebtBalance,
+      newLtv: updatedPosition1.token1DebtBalance > 0 ? 
+        ((parseFloat(updatedPosition1.token1DebtBalance) * parseFloat(updatedPosition1.token1UsdPrice)) / 
+         (parseFloat(updatedPosition1.token0CollateralBalance) * parseFloat(updatedPosition1.token0UsdPrice)) * 100).toFixed(2) + '%' : '0%'
     });
     
     console.log('\n--- Test Case 2: Deleverage to 70% LTV (more aggressive) ---');
@@ -197,11 +197,11 @@ async function testDeleverage() {
       lendingProvider,
     });
     console.log('[Test] Final position after deleverage tests:', {
-      wstethCollateral: finalPosition.token0ATokenBalance,
-      wethDebt: finalPosition.token1VariableDebt,
-      finalLtv: finalPosition.token1VariableDebt > 0 ? 
-        ((parseFloat(finalPosition.token1VariableDebt) * parseFloat(finalPosition.token1UsdPrice)) / 
-         (parseFloat(finalPosition.token0ATokenBalance) * parseFloat(finalPosition.token0UsdPrice)) * 100).toFixed(2) + '%' : '0%'
+      wstethCollateral: finalPosition.token0CollateralBalance,
+      wethDebt: finalPosition.token1DebtBalance,
+      finalLtv: finalPosition.token1DebtBalance > 0 ? 
+        ((parseFloat(finalPosition.token1DebtBalance) * parseFloat(finalPosition.token1UsdPrice)) / 
+         (parseFloat(finalPosition.token0CollateralBalance) * parseFloat(finalPosition.token0UsdPrice)) * 100).toFixed(2) + '%' : '0%'
     });
     
     console.log('\n=== 🎉 Deleverage Tests Completed Successfully! ===');
@@ -260,7 +260,7 @@ async function testEdgeCases() {
     
     console.log('\n--- Edge Case 2: Deleverage when no debt exists ---');
     // First, let's check if there's debt
-    if (parseFloat(positionData.token1VariableDebt) === 0) {
+    if (parseFloat(positionData.token1DebtBalance) === 0) {
       console.log('[Test] No debt found - testing deleverage with zero debt');
       const edgeResult2 = await deleverage({
         collateralToken: 'token0',

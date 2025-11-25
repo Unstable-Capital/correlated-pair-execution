@@ -46,7 +46,7 @@ let position = null;   // Position enum value or null
 let entryRatio = null; // ratio at entry (for Lido mode) or price at entry (for non-Lido mode)
 
 /**
- * Determine position based on net token balances (wallet + aToken - debt) in USD value
+ * Determine position based on net token balances (wallet + collateral - debt) in USD value
  * @param {Object} positionData - Object containing token balances, Aave data, and oracle prices
  * @param {number} token0TargetLTV - Target LTV for token0 position
  * @param {number} token1TargetLTV - Target LTV for token1 position
@@ -56,32 +56,27 @@ let entryRatio = null; // ratio at entry (for Lido mode) or price at entry (for 
 function determinePosition(positionData, token0TargetLTV, token1TargetLTV) {
   try {
     // ERROR SCENARIOS
-    // Calculate net balances: wallet + aToken - debt
-    const token0NetBalance = parseFloat(positionData.token0Balance) + 
-                            parseFloat(positionData.token0ATokenBalance) - 
-                            parseFloat(positionData.token0VariableDebt);
+    // Net balances: wallet + collateral - debt
+    const token0NetBalance = positionData.token0NetBalance;
+    const token1NetBalance = positionData.token1NetBalance;
     
-    const token1NetBalance = parseFloat(positionData.token1Balance) + 
-                            parseFloat(positionData.token1ATokenBalance) - 
-                            parseFloat(positionData.token1VariableDebt);
-    
-    // Convert to USD values
-    const token0UsdValue = token0NetBalance * parseFloat(positionData.token0UsdPrice);
-    const token1UsdValue = token1NetBalance * parseFloat(positionData.token1UsdPrice);
+    // Net USD values
+    const token0UsdValue = positionData.token0UsdNetBalance;
+    const token1UsdValue = positionData.token1UsdNetBalance;
     
     const baseMsg = `${positionData.token0Symbol} net: ${token0NetBalance.toFixed(6)} (~$${token0UsdValue.toFixed(2)}), ${positionData.token1Symbol} net: ${token1NetBalance.toFixed(6)} (~$${token1UsdValue.toFixed(2)})`;
     
     // All scenarios with debt on both tokens
-    if (positionData.token0VariableDebt > 0 && positionData.token1VariableDebt > 0) {
-      if (positionData.token0ATokenBalance > 0) {
-        if (positionData.token1ATokenBalance > 0) {
+    if (positionData.token0DebtBalance > 0 && positionData.token1DebtBalance > 0) {
+      if (positionData.token0CollateralBalance > 0) {
+        if (positionData.token1CollateralBalance > 0) {
           console.log(`[Position] BOTH_DEBT_BOTH_COLLATERAL, ${baseMsg}`);
           return Position.BOTH_DEBT_BOTH_COLLATERAL;
         }
         console.log(`[Position] BOTH_DEBT_TOKEN0_COLLATERAL, ${baseMsg}`);
         return Position.BOTH_DEBT_TOKEN0_COLLATERAL;
       } 
-      if (positionData.token1ATokenBalance > 0) {
+      if (positionData.token1CollateralBalance > 0) {
         console.log(`[Position] BOTH_DEBT_TOKEN1_COLLATERAL, ${baseMsg}`);
         return Position.BOTH_DEBT_TOKEN1_COLLATERAL;
       } 
@@ -90,12 +85,12 @@ function determinePosition(positionData, token0TargetLTV, token1TargetLTV) {
     } 
     
     // All scenarios with collateral on both tokens (except both debt both collateral, which is already covered)
-    if (positionData.token0ATokenBalance > 0 && positionData.token1ATokenBalance > 0) {
-      if (positionData.token0VariableDebt > 0) {
+    if (positionData.token0CollateralBalance > 0 && positionData.token1CollateralBalance > 0) {
+      if (positionData.token0DebtBalance > 0) {
         console.log(`[Position] BOTH_COLLATERAL_TOKEN0_DEBT, ${baseMsg}`);
         return Position.BOTH_COLLATERAL_TOKEN0_DEBT;
       } 
-      if (positionData.token1VariableDebt > 0) {
+      if (positionData.token1DebtBalance > 0) {
         console.log(`[Position] BOTH_COLLATERAL_TOKEN1_DEBT, ${baseMsg}`);
         return Position.BOTH_COLLATERAL_TOKEN1_DEBT;
       } 
@@ -104,11 +99,11 @@ function determinePosition(positionData, token0TargetLTV, token1TargetLTV) {
     }
     
     // All scenarios with one debt and one collateral on the same token
-    if (positionData.token0ATokenBalance > 0 && positionData.token0VariableDebt > 0) {
+    if (positionData.token0CollateralBalance > 0 && positionData.token0DebtBalance > 0) {
       console.log(`[Position] TOKEN0_COLLATERAL_AND_DEBT, ${baseMsg}`);
       return Position.TOKEN0_COLLATERAL_AND_DEBT;
     }
-    if (positionData.token1ATokenBalance > 0 && positionData.token1VariableDebt > 0) {
+    if (positionData.token1CollateralBalance > 0 && positionData.token1DebtBalance > 0) {
       console.log(`[Position] TOKEN1_COLLATERAL_AND_DEBT, ${baseMsg}`);
       return Position.TOKEN1_COLLATERAL_AND_DEBT;
     }

@@ -54,8 +54,8 @@ export async function leverage({
 
   try {
     // Use existing position data instead of making new RPC calls
-    const currentCollateral = isToken0Target ? positionData.token0ATokenBalance : positionData.token1ATokenBalance;
-    const currentDebt = isToken0Target ? positionData.token1VariableDebt : positionData.token0VariableDebt;
+    const currentCollateral = isToken0Target ? positionData.token0CollateralBalance : positionData.token1CollateralBalance;
+    const currentDebt = isToken0Target ? positionData.token1DebtBalance : positionData.token0DebtBalance;
     const targetPriceUsd = isToken0Target ? positionData.token0UsdPrice : positionData.token1UsdPrice;
     const borrowPriceUsd = isToken0Target ? positionData.token1UsdPrice : positionData.token0UsdPrice;
 
@@ -254,15 +254,15 @@ export async function deleverage({
 
   try {
     // Use existing position data instead of making new RPC calls
-    const currentCollateral = isToken0Collateral ? positionData.token0ATokenBalance : positionData.token1ATokenBalance;
-    const currentDebt = isToken0Collateral ? positionData.token1VariableDebt : positionData.token0VariableDebt;
+    const currentCollateral = isToken0Collateral ? positionData.token0CollateralBalance : positionData.token1CollateralBalance;
+    const currentDebt = isToken0Collateral ? positionData.token1DebtBalance : positionData.token0DebtBalance;
     const collateralPriceUsd = isToken0Collateral ? positionData.token0UsdPrice : positionData.token1UsdPrice;
     const debtPriceUsd = isToken0Collateral ? positionData.token1UsdPrice : positionData.token0UsdPrice;
     
     // ERROR SCENARIO NOTE: otherCollateral and otherDebt are only non-zero in an error scenario
     // Because we might have more than one token debt or collateral
-    const otherCollateral = isToken0Collateral ? positionData.token1ATokenBalance : positionData.token0ATokenBalance;
-    const otherDebt = isToken0Collateral ? positionData.token0VariableDebt : positionData.token1VariableDebt;
+    const otherCollateral = isToken0Collateral ? positionData.token1CollateralBalance : positionData.token0CollateralBalance;
+    const otherDebt = isToken0Collateral ? positionData.token0DebtBalance : positionData.token1DebtBalance;
 
     console.log(`[Deleverage] Current ${collateralSymbol} collateral: ${currentCollateral} (~$${(parseFloat(currentCollateral) * parseFloat(collateralPriceUsd)).toFixed(2)})`);
     console.log(`[Deleverage] Current ${debtSymbol} debt: ${currentDebt} (~$${(parseFloat(currentDebt) * parseFloat(debtPriceUsd)).toFixed(2)})`);
