@@ -5,7 +5,7 @@ import { address } from '../../../config/addressConfig.js';
 import { PK, RPC } from '../../../config/walletConfig.js';
 import { chainId } from '../../../config/chainIdConfig.js';
 import { ethers } from 'ethers';
-import { createAaveLendingProvider } from '../../providers.js';
+import { createAaveProvider } from '../../providers.js';
 
 // Test configuration
 const CHAIN = 'base';
@@ -32,7 +32,7 @@ async function testLeverage() {
     console.log('[Test] Initializing Aave contracts...');
     const aaveContracts = await initializeAaveContracts(address.base.aave.poolProxy, provider);
     console.log('[Test] ✅ Aave contracts initialized');
-    const lendingProvider = createAaveLendingProvider({
+    const lendingProvider = createAaveProvider({
       chain: CHAIN,
       tokenContracts,
       aaveContracts,
@@ -225,7 +225,7 @@ async function testEdgeCases() {
     const provider = new ethers.JsonRpcProvider(RPC, chainId.base);
     const tokenContracts = await initializeTokenContracts(WSTETH_ADDRESS, WETH_ADDRESS, provider);
     const aaveContracts = await initializeAaveContracts(address.base.aave.poolProxy, provider);
-    const lendingProvider = createAaveLendingProvider({
+    const lendingProvider = createAaveProvider({
       chain: CHAIN,
       tokenContracts,
       aaveContracts,

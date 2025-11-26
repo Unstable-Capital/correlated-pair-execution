@@ -6,22 +6,16 @@ import { AaveQueryError } from "../errors.js";
 import { aaveSupply, aaveWithdraw, aaveBorrow, aaveRepay, initializeAaveContracts } from "./aave.js";
 import { calculateTargetLtv } from "./utils.js";
 
-class BaseLendingProvider {
-  constructor({ id, protocol, tokenTradingLTV, tokenTargetLTV, metadata = {} }) {
-    if (!id || !protocol) {
-      throw new Error("Lending provider requires id and protocol");
-    }
+class BaseProvider {
+  constructor({ id, protocol, chain }) {
     this.id = id;
     this.protocol = protocol;
-    this.metadata = metadata;
+    this.chain = chain;
     this.position = null;
-    this.tokenTradingLTV = tokenTradingLTV; // two-sided for token0 and token1 in Aave; one-sided in Morpho
-    this.tokenTargetLTV = tokenTargetLTV; // two-sided for token0 and token1 in Aave; one-sided in Morpho
   }
 
   async fetchPosition(context) {
-    const position = await this.fetchProtocolPosition(context);
-    this.position = position;
+    this.position = await this.fetchProtocolPosition(context);
     return {
       position: this.position,
     };
@@ -31,15 +25,13 @@ class BaseLendingProvider {
   async fetchProtocolPosition() {
     throw new Error("fetchProtocolPosition must be implemented");
   }
+}
 
+// Abstract-capability class for lending-style operations. Applied as a mixin to providers.
+class LendingBehavior {
   // Supply collateral
   async supplyCollateral() {
     throw new Error("supplyCollateral must be implemented");
-  }
-
-  // Optional generic supply hook (non-collateral)
-  async supply() {
-    // Intentionally blank; override if needed
   }
 
   // Withdraw collateral
@@ -70,26 +62,32 @@ class BaseLendingProvider {
   }
 }
 
-class AaveLendingProvider extends BaseLendingProvider {
+// Abstract-capability class for earning-style operations. Applied as a mixin to providers.
+class EarningBehavior {
+  // Optional generic supply hook (non-collateral)
+  async supply() {
+    // Intentionally blank; override if needed
+  }
+}
+
+class AaveProvider extends BaseProvider {
   constructor({ id, chain, tokenContracts, aaveContracts, tokenTradingLTV, tokenTargetLTV }) {
     super({
       id,
       protocol: "aave",
-      tokenTradingLTV,
-      tokenTargetLTV,
-      metadata: {
-        chain,
-        poolProxyAddress: aaveContracts.addresses.poolProxy,
-        oracleAddress: aaveContracts.addresses.oracle,
-        dataProviderAddress: aaveContracts.addresses.dataProvider,
-        tokenData: aaveContracts.tokenData,
-      },
+      chain,
     });
+    this.tokenTradingLTV = tokenTradingLTV; // two-sided for token0 and token1 in Aave
+    this.tokenTargetLTV = tokenTargetLTV; // two-sided for token0 and token1 in Aave
+    this.poolProxyAddress = aaveContracts.addresses.poolProxy;
+    this.oracleAddress = aaveContracts.addresses.oracle;
+    this.dataProviderAddress = aaveContracts.addresses.dataProvider;
+    this.tokenData = aaveContracts.tokenData;
     this.contracts = aaveContracts.contracts;
   }
 
   calculateliquidityToTargetUsage(tokenKey) {
-    const tokenInfo = this.metadata.tokenData[tokenKey];
+    const tokenInfo = this.tokenData[tokenKey];
     const usageRatio = tokenInfo.optimalUsageRatio;
     const supply = tokenInfo.totalSupply;
     const borrow = tokenInfo.totalBorrow;
@@ -246,7 +244,7 @@ class AaveLendingProvider extends BaseLendingProvider {
   }
 }
 
-class MorphoLendingProvider extends BaseLendingProvider {
+class MorphoLendingProvider extends BaseProvider {
   constructor({
     id,
     chain,
@@ -260,22 +258,19 @@ class MorphoLendingProvider extends BaseLendingProvider {
     super({
       id,
       protocol: "morpho",
-      tokenTradingLTV: tradingLtv,
-      tokenTargetLTV: targetLtv,
-      metadata: {
-        chain,
-        marketUniqueKey: market.id,
-        marketParams: market.marketParams,
-        collateralSymbol: market.collateralSymbol,
-        loanSymbol: market.loanSymbol,
-        collateralAddress: market.collateralAddress,
-        loanAddress: market.loanAddress,
-        direction: `${collateralSlot}->${collateralSlot === "token0" ? "token1" : "token0"}`,
-      },
+      chain,
     });
 
-    this.chainNumericId = chainNumericId;
+    this.tokenTradingLTV = tradingLtv; // one-sided in Morpho
+    this.tokenTargetLTV = targetLtv; // one-sided in Morpho
     this.marketUniqueKey = market.id;
+    this.marketParams = market.marketParams;
+    this.collateralSymbol = market.collateralSymbol;
+    this.loanSymbol = market.loanSymbol;
+    this.collateralAddress = market.collateralAddress;
+    this.loanAddress = market.loanAddress;
+    this.direction = `${collateralSlot}->${collateralSlot === "token0" ? "token1" : "token0"}`;
+    this.chainNumericId = chainNumericId;
     this.collateralSlot = collateralSlot;
     this.loanSlot = collateralSlot === "token0" ? "token1" : "token0";
     this.morphoContract = morphoContract;
@@ -384,17 +379,13 @@ class MorphoLendingProvider extends BaseLendingProvider {
     return morphoSupplyCollateral({
       signingMorphoBlue: this.morphoContract,  
       signingSupplyTokenContract,
-      marketParams: this.metadata.marketParams,
+      marketParams: this.marketParams,
       amount,
       assetDecimals,
       priceUsd,
       tokenSymbol,
       approve
     });
-  }
-
-  async supply() {
-    // Intentionally blank; non-collateral supply not implemented for Morpho
   }
 
   async withdraw({
@@ -407,7 +398,7 @@ class MorphoLendingProvider extends BaseLendingProvider {
     }) {
     return morphoWithdrawCollateral({
       signingMorphoBlue: this.morphoContract,
-      marketParams: this.metadata.marketParams,
+      marketParams: this.marketParams,
       amount,
       assetDecimals,
       priceUsd,
@@ -427,7 +418,7 @@ class MorphoLendingProvider extends BaseLendingProvider {
   }) {
     return morphoBorrow({
       signingMorphoBlue: this.morphoContract,
-      marketParams: this.metadata.marketParams,
+      marketParams: this.marketParams,
       amount,
       assetDecimals,
       priceUsd,
@@ -449,7 +440,7 @@ class MorphoLendingProvider extends BaseLendingProvider {
     return morphoRepay({
       signingMorphoBlue: this.morphoContract,
       signingRepayTokenContract,
-      marketParams: this.metadata.marketParams,
+      marketParams: this.marketParams,
       amount,
       assetDecimals,
       priceUsd,
@@ -460,11 +451,67 @@ class MorphoLendingProvider extends BaseLendingProvider {
   }
 }
 
+class MorphoEarningProvider extends BaseProvider {
+  constructor({
+    id,
+    chain,
+    chainNumericId,
+    market,
+    morphoContract,
+  }) {
+    super({
+      id,
+      protocol: "morpho",
+      chain,
+    });
+    this.chainNumericId = chainNumericId;
+    this.marketUniqueKey = market.id;
+    this.marketParams = market.marketParams;
+    this.collateralSymbol = market.collateralSymbol;
+    this.loanSymbol = market.loanSymbol;
+    this.collateralAddress = market.collateralAddress;
+    this.loanAddress = market.loanAddress;
+    this.morphoContract = morphoContract;
+  }
+
+  async fetchProtocolPosition() {
+    throw new Error("fetchProtocolPosition must be implemented for MorphoEarningProvider");
+  }
+
+  async supply() {
+    // Intentionally blank; override if needed
+  }
+}
+
+// Simple mixin helper to graft capability class prototypes onto provider classes.
+// Basically hooks up `LendingBehavior` and `EarningBehavior` base classes to `AaveProvider` and `MorphoProvider` target classes.
+function applyMixins(targetClass, baseClasses) {
+  for (const baseClass of baseClasses) {
+    Object.getOwnPropertyNames(baseClass.prototype).forEach((name) => {
+      if (name === "constructor") return;
+      if (Object.prototype.hasOwnProperty.call(targetClass.prototype, name)) {
+        return; // keep provider's implementation if it exists
+      }
+      // If provider implementation doesn't exist, copy from base class, which include methods that throw if not implemented.
+      // This essentially helps enforce that the provider implements the required methods at run time.
+      Object.defineProperty(
+        targetClass.prototype,
+        name,
+        Object.getOwnPropertyDescriptor(baseClass.prototype, name)
+      );
+    });
+  }
+}
+
+applyMixins(AaveProvider, [LendingBehavior, EarningBehavior]);
+applyMixins(MorphoLendingProvider, [LendingBehavior]);
+applyMixins(MorphoEarningProvider, [EarningBehavior]);
+
 function createProviderId(protocol, parts = []) {
   return [protocol, ...parts].join(":");
 }
 
-export async function createAaveLendingProvider({
+export async function createAaveProvider({
   chain,
   tokenContracts,
   signingWallet,
@@ -524,7 +571,7 @@ export async function createAaveLendingProvider({
     tokenContracts.token1Symbol,
   ]);
 
-  return new AaveLendingProvider({
+  return new AaveProvider({
     id,
     chain,
     tokenContracts,
@@ -534,7 +581,7 @@ export async function createAaveLendingProvider({
   });
 }
 
-function createMorphoProvider({
+function createMorphoLendingProvider({
   chain,
   chainNumericId,
   selectedMarket,
@@ -592,7 +639,7 @@ async function createMorphoLendingProviders({ chain, tokenContracts, morphoContr
       }
 
       for (const market of markets) {
-        const provider = createMorphoProvider({
+        const provider = createMorphoLendingProvider({
           chain,
           chainNumericId,
           selectedMarket: market,
@@ -628,7 +675,7 @@ async function buildLendingProviderList({
   const providers = [];
   const providerMap = {};
 
-  const aaveProvider = await createAaveLendingProvider({
+  const aaveProvider = await createAaveProvider({
     chain,
     tokenContracts,
     signingWallet,
@@ -775,7 +822,7 @@ export class LendingProviderManager {
     return bestProviders;
   }
 
-  async checkPosition({ tokenContracts, userAddress }) {
+  async checkProtocolPosition({ tokenContracts, userAddress }) {
     const provider = this.getActiveMarket();
     if (!provider) {
       throw new Error("[Lending Provider] No active market set for position check");
@@ -810,7 +857,10 @@ export class LendingProviderManager {
 }
 
 export {
-  BaseLendingProvider,
-  AaveLendingProvider,
+  BaseProvider,
+  LendingBehavior,
+  EarningBehavior,
+  AaveProvider,
   MorphoLendingProvider,
+  MorphoEarningProvider,
 };

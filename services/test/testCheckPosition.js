@@ -36,7 +36,7 @@ async function main() {
   for (const lendingProvider of lendingProviderManager.availableMarkets) {
     try {
       console.log(`\n[Test] Checking position via provider ${lendingProvider.id} (${lendingProvider.protocol})...`);
-      const positionData = await lendingProviderManager.checkPosition({ tokenContracts, userAddress, lendingProvider });
+      const positionData = await lendingProviderManager.checkProtocolPosition({ tokenContracts, userAddress, lendingProvider });
       console.log(`[Test] Position for ${lendingProvider.id}:`, positionData);
     } catch (err) {
       console.error(`[Test] Failed to check position for provider ${lendingProvider.id}`, err);

@@ -66,7 +66,7 @@ export async function checkPosition({ tokenContracts, userAddress, lendingProvid
     }
 
     // 2) Lending provider data
-    const providerResult = await lendingProviderManager.checkPosition({
+    const providerResult = await lendingProviderManager.checkProtocolPosition({
       tokenContracts,
       userAddress,
     });
