@@ -123,32 +123,32 @@ function determinePosition(positionData, token0TargetLTV, token1TargetLTV) {
     // This implies there has to be collateral on the other token (or we can't take out debt)
     // There can be wallet balance or not
     if (positionData.token0DebtBalance > 0) {
-      const targetLeverage = 1 / (1 - token0TargetLTV); // TODO: this can be cached in config
-      const currLeverage = Math.abs(token0UsdValue) / (Math.abs(token0UsdValue) - Math.abs(token1UsdValue)); // leverage = asset / (asset - debt)
+      const targetLeverage = 1 / (1 - token1TargetLTV); // TODO: this can be cached in config
+      const currLeverage = Math.abs(token1UsdValue) / (Math.abs(token1UsdValue) - Math.abs(token0UsdValue)); // leverage = asset / (asset - debt)
       // Fully leveraged is defined as:
       // 1. No token in wallet (so it has to be either collateral or debt)
       // 2. Collateral and debt satisfy the target leverage
       if (positionData.token0Balance <= 0 && positionData.token1Balance <= 0 && targetLeverage <= currLeverage) {
-        console.log(`[Position] TOKEN0_FULLY_LEVERAGED (target: ${targetLeverage.toFixed(2)}x <= current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
-        return Position.TOKEN0_FULLY_LEVERAGED;
+        console.log(`[Position] TOKEN1_FULLY_LEVERAGED (target: ${targetLeverage.toFixed(2)}x <= current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
+        return Position.TOKEN1_FULLY_LEVERAGED;
       }
       // If leveraged but not fully leveraged, it's just a TOKEN0 position
-      console.log(`[Position] TOKEN0 (can leverage more: ${targetLeverage.toFixed(2)}x > current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
-      return Position.TOKEN0;
+      console.log(`[Position] TOKEN1 (can leverage more: ${targetLeverage.toFixed(2)}x > current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
+      return Position.TOKEN1;
     }
     
     // Similar logic for token1 debt
     if (positionData.token1DebtBalance > 0) {
-      const targetLeverage = 1 / (1 - token1TargetLTV); // TODO: this can be cached in config
-      const currLeverage = Math.abs(token1UsdValue) / (Math.abs(token1UsdValue) - Math.abs(token0UsdValue)); // leverage = asset / (asset - debt)
-      
-      if (positionData.token0Balance <= 0 && positionData.token1Balance <= 0 && targetLeverage <= currLeverage) {
-        console.log(`[Position] TOKEN1_FULLY_LEVERAGED (target: ${targetLeverage.toFixed(2)}x <= current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
-        return Position.TOKEN1_FULLY_LEVERAGED;
-      }
+      const targetLeverage = 1 / (1 - token0TargetLTV); // TODO: this can be cached in config
+      const currLeverage = Math.abs(token0UsdValue) / (Math.abs(token0UsdValue) - Math.abs(token1UsdValue)); // leverage = asset / (asset - debt)
 
-      console.log(`[Position] TOKEN1 (can leverage more: ${targetLeverage.toFixed(2)}x > current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
-      return Position.TOKEN1;
+      if (positionData.token0Balance <= 0 && positionData.token1Balance <= 0 && targetLeverage <= currLeverage) {
+        console.log(`[Position] TOKEN0_FULLY_LEVERAGED (target: ${targetLeverage.toFixed(2)}x <= current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
+        return Position.TOKEN0_FULLY_LEVERAGED;
+      }
+      
+      console.log(`[Position] TOKEN0 (can leverage more: ${targetLeverage.toFixed(2)}x > current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
+      return Position.TOKEN0;
     }
 
     // Reaching here means we have no debt position on either token
@@ -201,17 +201,17 @@ function determineSignal(thresholdHigh, thresholdLow, mu, currentValue) {
     
     // Determine signal based on current value
     if (currentValue >= thresholdHigh) {
-      console.log(`[Signal] TOKEN0_BUY: price (${currentValue.toFixed(10)}) >= thresholdHigh (${thresholdHigh.toFixed(10)})`);
-      return Signal.TOKEN0_BUY;
-    } else if (currentValue >= mu && currentValue < thresholdHigh) {
-      console.log(`[Signal] TOKEN1_MEAN_REVERT: thresholdHigh (${thresholdHigh.toFixed(10)}) > price (${currentValue.toFixed(10)}) >= mu (${mu.toFixed(10)})`);
-      return Signal.TOKEN1_MEAN_REVERT;
-    } else if (currentValue > thresholdLow && currentValue < mu) {
-      console.log(`[Signal] TOKEN0_MEAN_REVERT: mu (${mu.toFixed(10)}) > price (${currentValue.toFixed(10)}) > thresholdLow (${thresholdLow.toFixed(10)})`);
-      return Signal.TOKEN0_MEAN_REVERT;
-    } else if (currentValue <= thresholdLow) {
-      console.log(`[Signal] TOKEN1_BUY: price (${currentValue.toFixed(10)}) <= thresholdLow (${thresholdLow.toFixed(10)})`);
+      console.log(`[Signal] TOKEN1_BUY: price (${currentValue.toFixed(10)}) >= thresholdHigh (${thresholdHigh.toFixed(10)})`);
       return Signal.TOKEN1_BUY;
+    } else if (currentValue >= mu && currentValue < thresholdHigh) {
+      console.log(`[Signal] TOKEN0_MEAN_REVERT: thresholdHigh (${thresholdHigh.toFixed(10)}) > price (${currentValue.toFixed(10)}) >= mu (${mu.toFixed(10)})`);
+      return Signal.TOKEN0_MEAN_REVERT;
+    } else if (currentValue > thresholdLow && currentValue < mu) {
+      console.log(`[Signal] TOKEN1_MEAN_REVERT: mu (${mu.toFixed(10)}) > price (${currentValue.toFixed(10)}) > thresholdLow (${thresholdLow.toFixed(10)})`);
+      return Signal.TOKEN1_MEAN_REVERT;
+    } else if (currentValue <= thresholdLow) {
+      console.log(`[Signal] TOKEN0_BUY: price (${currentValue.toFixed(10)}) <= thresholdLow (${thresholdLow.toFixed(10)})`);
+      return Signal.TOKEN0_BUY;
     }
     
     // This should never be reached given the logic above, but adding for safety
