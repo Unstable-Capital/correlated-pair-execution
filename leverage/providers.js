@@ -3,7 +3,6 @@ import { chainId as chainIds } from "../config/chainIdConfig.js";
 import { address } from "../config/addressConfig.js";
 import { loadMarkets, fetchMarketPosition, morphoSupplyCollateral, morphoWithdrawCollateral, morphoBorrow, morphoRepay, createMorphoBlueContract } from "./morpho.js";
 import { AaveQueryError } from "../errors.js";
-import { checkPosition as runCheckPosition } from "../services/utils.js";
 import { aaveSupply, aaveWithdraw, aaveBorrow, aaveRepay, initializeAaveContracts } from "./aave.js";
 import { calculateTargetLtv } from "./utils.js";
 
@@ -34,8 +33,13 @@ class BaseLendingProvider {
   }
 
   // Supply collateral
+  async supplyCollateral() {
+    throw new Error("supplyCollateral must be implemented");
+  }
+
+  // Optional generic supply hook (non-collateral)
   async supply() {
-    throw new Error("supply must be implemented");
+    // Intentionally blank; override if needed
   }
 
   // Withdraw collateral
@@ -155,7 +159,7 @@ class AaveLendingProvider extends BaseLendingProvider {
     }
   }
 
-  async supply({
+  async supplyCollateral({
       signingSupplyTokenContract,
       amount,
       assetDecimals,
@@ -235,6 +239,10 @@ class AaveLendingProvider extends BaseLendingProvider {
       onBehalfOf,
       approve,
     });
+  }
+
+  async supply() {
+    // Intentionally blank; non-collateral supply not implemented for Aave
   }
 }
 
@@ -365,7 +373,7 @@ class MorphoLendingProvider extends BaseLendingProvider {
     return Number(this.tokenTradingLTV);
   }
 
-  async supply({
+  async supplyCollateral({
       signingSupplyTokenContract,
       amount,
       assetDecimals,
@@ -383,6 +391,10 @@ class MorphoLendingProvider extends BaseLendingProvider {
       tokenSymbol,
       approve
     });
+  }
+
+  async supply() {
+    // Intentionally blank; non-collateral supply not implemented for Morpho
   }
 
   async withdraw({
@@ -769,6 +781,11 @@ export class LendingProviderManager {
       throw new Error("[Lending Provider] No active market set for position check");
     }
     return provider.fetchPosition({ tokenContracts, userAddress });
+  }
+
+  async supplyCollateral(params) {
+    const provider = this.getActiveMarket();
+    return provider.supplyCollateral(params);
   }
 
   async supply(params) {

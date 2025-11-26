@@ -9,8 +9,10 @@ export const Position = {
   // Valid positions
   TOKEN0: 'TOKEN0',
   TOKEN0_FULLY_LEVERAGED: 'TOKEN0_FULLY_LEVERAGED',
+  TOKEN0_SUPPLY: 'TOKEN0_SUPPLY',
   TOKEN1: 'TOKEN1', 
   TOKEN1_FULLY_LEVERAGED: 'TOKEN1_FULLY_LEVERAGED',
+  TOKEN1_SUPPLY: 'TOKEN1_SUPPLY',
   NEUTRAL: 'NEUTRAL',
 
   // Error positions to correct back to valid ones
@@ -39,6 +41,8 @@ export const Action = {
   TOKEN1_LEVERAGE: 'TOKEN1_LEVERAGE',
   TOKEN0_DELEVERAGE: 'TOKEN0_DELEVERAGE',
   TOKEN1_DELEVERAGE: 'TOKEN1_DELEVERAGE',
+  TOKEN0_SUPPLY: 'TOKEN0_SUPPLY',
+  TOKEN1_SUPPLY: 'TOKEN1_SUPPLY',
   NO_ACTION: 'NO_ACTION'
 };
 
@@ -113,35 +117,54 @@ function determinePosition(positionData, token0TargetLTV, token1TargetLTV) {
     // the ones left have to have at most one debt and at most one collateral, and if both, on different tokens.
     // These are "valid scenarios"
 
-    // VALID SCENARIOS
-    // Determine position based on which token has positive balance and the other negative
-    // token0 position: token0 balance is positive and token1 balance is negative
-    if (token0UsdValue > 0 && token1UsdValue < 0) {
-      // Check if position is fully leveraged
+    // VALID SCENARIOS (at most one debt and at most one collateral)
+    // Having debt means its a leveraged position, though not necessarily fully leveraged
+    // This implies there has to be collateral on the other token (or we can't take out debt)
+    // There can be wallet balance or not
+    if (positionData.token0DebtBalance > 0) {
       const targetLeverage = 1 / (1 - token0TargetLTV); // TODO: this can be cached in config
       const currLeverage = Math.abs(token0UsdValue) / (Math.abs(token0UsdValue) - Math.abs(token1UsdValue)); // leverage = asset / (asset - debt)
-      if (targetLeverage <= currLeverage) {
+      // Fully leveraged is defined as:
+      // 1. No token in wallet (so it has to be either collateral or debt)
+      // 2. Collateral and debt satisfy the target leverage
+      if (positionData.token0Balance <= 0 && positionData.token1Balance <= 0 && targetLeverage <= currLeverage) {
         console.log(`[Position] TOKEN0_FULLY_LEVERAGED (target: ${targetLeverage.toFixed(2)}x <= current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
         return Position.TOKEN0_FULLY_LEVERAGED;
       }
+      // If leveraged but not fully leveraged, it's just a TOKEN0 position
       console.log(`[Position] TOKEN0 (can leverage more: ${targetLeverage.toFixed(2)}x > current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
       return Position.TOKEN0;
     }
     
-    // token1 position: token1 balance is positive and token0 balance is negative  
-    if (token1UsdValue > 0 && token0UsdValue < 0) {
-      // Check if position is fully leveraged
+    // Similar logic for token1 debt
+    if (positionData.token1DebtBalance > 0) {
       const targetLeverage = 1 / (1 - token1TargetLTV); // TODO: this can be cached in config
       const currLeverage = Math.abs(token1UsdValue) / (Math.abs(token1UsdValue) - Math.abs(token0UsdValue)); // leverage = asset / (asset - debt)
-      if (targetLeverage <= currLeverage) {
+      
+      if (positionData.token0Balance <= 0 && positionData.token1Balance <= 0 && targetLeverage <= currLeverage) {
         console.log(`[Position] TOKEN1_FULLY_LEVERAGED (target: ${targetLeverage.toFixed(2)}x <= current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
         return Position.TOKEN1_FULLY_LEVERAGED;
       }
+
       console.log(`[Position] TOKEN1 (can leverage more: ${targetLeverage.toFixed(2)}x > current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
       return Position.TOKEN1;
     }
-    
-    // Otherwise, position is neutral
+
+    // Reaching here means we have no debt position on either token
+    // Having collateral means it's a SUPPLY position and can only happen for one token (because we ruled out the both collateral scenario above)
+    // There can be wallet balance or not
+    if (positionData.token0CollateralBalance > 0) {
+      console.log(`[Position] TOKEN0_SUPPLY, ${baseMsg}`);
+      return Position.TOKEN0_SUPPLY;
+    }
+
+    if (positionData.token1CollateralBalance > 0) {
+      console.log(`[Position] TOKEN1_SUPPLY, ${baseMsg}`);
+      return Position.TOKEN1_SUPPLY;
+    }
+
+    // Reaching here means we have no debt or no collateral, so all balances are in wallet
+    // Therefore, the position is neutral
     console.log(`[Position] NEUTRAL, ${baseMsg}`);
     return Position.NEUTRAL;
   } catch (error) {
@@ -260,11 +283,11 @@ function determineAction(newPosition, newSignal) {
   // VALID SCENARIOS
   // token0BuySignal actions
   if (newSignal === Signal.TOKEN0_BUY) {
-    if (newPosition === Position.TOKEN0 || newPosition === Position.NEUTRAL) {
+    if (newPosition === Position.TOKEN0 || newPosition === Position.NEUTRAL || newPosition === Position.TOKEN0_SUPPLY) {
       console.log(`[Action] TOKEN0_LEVERAGE: signal=${newSignal}, position=${newPosition}`);
       return Action.TOKEN0_LEVERAGE;
     } 
-    if (newPosition === Position.TOKEN1 || newPosition === Position.TOKEN1_FULLY_LEVERAGED) {
+    if (newPosition === Position.TOKEN1 || newPosition === Position.TOKEN1_FULLY_LEVERAGED || newPosition === Position.TOKEN1_SUPPLY) {
       console.log(`[Action] TOKEN1_DELEVERAGE: signal=${newSignal}, position=${newPosition}`);
       return Action.TOKEN1_DELEVERAGE;
     }
@@ -276,15 +299,21 @@ function determineAction(newPosition, newSignal) {
       console.log(`[Action] TOKEN0_DELEVERAGE: signal=${newSignal}, position=${newPosition}`);
       return Action.TOKEN0_DELEVERAGE;
     }
+    if (newPosition === Position.NEUTRAL) {
+      // This typically happens from deleveraging a TOKEN0 position,
+      // though more typically TOKEN0_SUPPLY happens.
+      console.log(`[Action] TOKEN0_SUPPLY: signal=${newSignal}, position=${newPosition}`);
+      return Action.TOKEN0_SUPPLY;
+    }
   }
   
   // token1BuySignal actions
   if (newSignal === Signal.TOKEN1_BUY) {
-    if (newPosition === Position.TOKEN1 || newPosition === Position.NEUTRAL) {
+    if (newPosition === Position.TOKEN1 || newPosition === Position.NEUTRAL || newPosition === Position.TOKEN1_SUPPLY) {
       console.log(`[Action] TOKEN1_LEVERAGE: signal=${newSignal}, position=${newPosition}`);
       return Action.TOKEN1_LEVERAGE;
     } 
-    if (newPosition === Position.TOKEN0 || newPosition === Position.TOKEN0_FULLY_LEVERAGED) {
+    if (newPosition === Position.TOKEN0 || newPosition === Position.TOKEN0_FULLY_LEVERAGED || newPosition === Position.TOKEN0_SUPPLY) {
       console.log(`[Action] TOKEN0_DELEVERAGE: signal=${newSignal}, position=${newPosition}`);
       return Action.TOKEN0_DELEVERAGE;
     }
@@ -296,10 +325,16 @@ function determineAction(newPosition, newSignal) {
       console.log(`[Action] TOKEN1_DELEVERAGE: signal=${newSignal}, position=${newPosition}`);
       return Action.TOKEN1_DELEVERAGE;
     }
+    if (newPosition === Position.NEUTRAL) {
+      // This typically happens from deleveraging a TOKEN1 position,
+      // though more typically TOKEN1_SUPPLY happens.
+      console.log(`[Action] TOKEN1_SUPPLY: signal=${newSignal}, position=${newPosition}`);
+      return Action.TOKEN1_SUPPLY;
+    }
   }
   
-  // All other combinations result in no action
-  console.log(`[Action] NO_ACTION`);
+  // All other combinations result in no action (should be Position.SUPPLY and Signal.MEAN_REVERT combinations only)
+  console.log(`[Action] NO_ACTION: signal=${newSignal}, position=${newPosition}`);
   return Action.NO_ACTION;
 }
 
@@ -469,142 +504,158 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
     }
 
     // Execute the determined action
-    if (action === Action.TOKEN0_LEVERAGE) {
-      const actionDesc = requireLido ? 'LONG wstETH (leverage token0)' : 'LONG token0 (leverage token0)';
-      console.log(`➡️ ${actionDesc}`);
-      
-      try {
-        // Use Aave leverage function
-        await leverage({
-          targetToken: 'token0',
-          positionData: config.positionData,
-          userAddress: signer.address,
-          signingTokenContracts: tokenContracts,
-          lendingProviderManager: lendingProviderManager,
-          signingWallet: signer,
-          tradingLtv: token0TradingLTV,
-          chain: config.chain,
-          aggregator: 'kyberswap',
-          slippage: '0.5',
-          approveToken: config.approveToken === true,
-          signalPrice: currentValue
-        });
+    let actionDesc;
+    switch (action) {
+      case Action.TOKEN0_LEVERAGE:
+        actionDesc = requireLido ? 'LONG wstETH (leverage token0)' : 'LONG token0 (leverage token0)';
+        console.log(`➡️ ${actionDesc}`);
         
-        // Check and cache updated position if leverage successful
-        config.positionData = await lendingProviderManager.checkPosition({
-          tokenContracts,
-          userAddress: signer.address,
-        });
-        position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
+        try {
+          // Use leverage function
+          await leverage({
+            targetToken: 'token0',
+            positionData: config.positionData,
+            userAddress: signer.address,
+            signingTokenContracts: tokenContracts,
+            lendingProviderManager: lendingProviderManager,
+            signingWallet: signer,
+            tradingLtv: token0TradingLTV,
+            chain: config.chain,
+            aggregator: 'kyberswap',
+            slippage: '0.5',
+            approveToken: config.approveToken === true,
+            signalPrice: currentValue
+          });
+          
+          // Check and cache updated position if leverage successful
+          config.positionData = await lendingProviderManager.checkPosition({
+            tokenContracts,
+            userAddress: signer.address,
+          });
+          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
+          
+          console.log(`[Mean Revert] Position after token0 leverage: ${position}`);
+        } catch (error) {
+          console.error('[Mean Revert] Failed to execute token0 leverage');
+          throw error;
+        }
+        break;
+      case Action.TOKEN1_LEVERAGE:
+        actionDesc = requireLido ? 'LONG ETH (leverage token1)' : 'LONG token1 (leverage token1)';
+        console.log(`➡️ ${actionDesc}`);
         
-        console.log(`[Mean Revert] Position after token0 leverage: ${position}`);
-      } catch (error) {
-        console.error('[Mean Revert] Failed to execute token0 leverage');
-        throw error;
-      }
-    } else if (action === Action.TOKEN1_LEVERAGE) {
-      const actionDesc = requireLido ? 'LONG ETH (leverage token1)' : 'LONG token1 (leverage token1)';
-      console.log(`➡️ ${actionDesc}`);
-      
-      try {
-        // Use Aave leverage function
-        await leverage({
-          targetToken: 'token1',
-          positionData: config.positionData,
-          userAddress: signer.address,
-          signingTokenContracts: tokenContracts,
-          lendingProviderManager: lendingProviderManager,
-          signingWallet: signer,
-          tradingLtv: token1TradingLTV,
-          chain: config.chain,
-          aggregator: 'kyberswap',
-          slippage: '0.5',
-          approveToken: config.approveToken === true,
-          signalPrice: currentValue
-        });
+        try {
+          // Use leverage function
+          await leverage({
+            targetToken: 'token1',
+            positionData: config.positionData,
+            userAddress: signer.address,
+            signingTokenContracts: tokenContracts,
+            lendingProviderManager: lendingProviderManager,
+            signingWallet: signer,
+            tradingLtv: token1TradingLTV,
+            chain: config.chain,
+            aggregator: 'kyberswap',
+            slippage: '0.5',
+            approveToken: config.approveToken === true,
+            signalPrice: currentValue
+          });
+          
+          // Check and cache updated position if leverage successful
+          config.positionData = await lendingProviderManager.checkPosition({
+            tokenContracts,
+            userAddress: signer.address,
+          });
+          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
+          
+          console.log(`[Mean Revert] Position after token1 leverage: ${position}`);
+        } catch (error) {
+          console.error('[Mean Revert] Failed to execute token1 leverage');
+          throw error;
+        }
+        break;
+      case Action.TOKEN0_DELEVERAGE:
+        actionDesc = requireLido ? 'Deleverage token0 (close/reduce wstETH position)' : 'Deleverage token0 (close/reduce token0 position)';
+        console.log(`🛑 ${actionDesc}`);
         
-        // Check and cache updated position if leverage successful
-        config.positionData = await lendingProviderManager.checkPosition({
-          tokenContracts,
-          userAddress: signer.address,
-        });
-        position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
+        try {
+          // Use deleverage function
+          await deleverage({
+            collateralToken: 'token0',
+            positionData: config.positionData,
+            userAddress: signer.address,
+            signingTokenContracts: tokenContracts,
+            lendingProviderManager: lendingProviderManager,
+            signingWallet: signer,
+            tradingLtv: token0TradingLTV,
+            otherTradingLtv: token1TradingLTV,
+            chain: config.chain,
+            aggregator: 'kyberswap',
+            slippage: '1.0',
+            approveToken: config.approveToken === true,
+            signalPrice: currentValue
+          });
+          
+          // Check and cache updated position if deleverage successful
+          config.positionData = await lendingProviderManager.checkPosition({
+            tokenContracts,
+            userAddress: signer.address,
+          });
+          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
+          
+          console.log(`[Mean Revert] Position after token0 deleverage: ${position}`);
+        } catch (error) {
+          console.error('[Mean Revert] Failed to execute token0 deleverage');
+          throw error;
+        }
+        break;
+      case Action.TOKEN1_DELEVERAGE:
+        actionDesc = requireLido ? 'Deleverage token1 (close/reduce ETH position)' : 'Deleverage token1 (close/reduce token1 position)';
+        console.log(`🛑 ${actionDesc}`);
         
-        console.log(`[Mean Revert] Position after token1 leverage: ${position}`);
-      } catch (error) {
-        console.error('[Mean Revert] Failed to execute token1 leverage');
-        throw error;
-      }
-    } else if (action === Action.TOKEN0_DELEVERAGE) {
-      const actionDesc = requireLido ? 'Deleverage token0 (close/reduce wstETH position)' : 'Deleverage token0 (close/reduce token0 position)';
-      console.log(`🛑 ${actionDesc}`);
-      
-      try {
-        // Use Aave deleverage function
-        await deleverage({
-          collateralToken: 'token0',
-          positionData: config.positionData,
-          userAddress: signer.address,
-          signingTokenContracts: tokenContracts,
-          lendingProviderManager: lendingProviderManager,
-          signingWallet: signer,
-          tradingLtv: token0TradingLTV,
-          otherTradingLtv: token1TradingLTV,
-          chain: config.chain,
-          aggregator: 'kyberswap',
-          slippage: '1.0',
-          approveToken: config.approveToken === true,
-          signalPrice: currentValue
-        });
-        
-        // Check and cache updated position if deleverage successful
-        config.positionData = await lendingProviderManager.checkPosition({
-          tokenContracts,
-          userAddress: signer.address,
-        });
-        position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
-        
-        console.log(`[Mean Revert] Position after token0 deleverage: ${position}`);
-      } catch (error) {
-        console.error('[Mean Revert] Failed to execute token0 deleverage');
-        throw error;
-      }
-    } else if (action === Action.TOKEN1_DELEVERAGE) {
-      const actionDesc = requireLido ? 'Deleverage token1 (close/reduce ETH position)' : 'Deleverage token1 (close/reduce token1 position)';
-      console.log(`🛑 ${actionDesc}`);
-      
-      try {
-        // Use Aave deleverage function
-        await deleverage({
-          collateralToken: 'token1',
-          positionData: config.positionData,
-          userAddress: signer.address,
-          signingTokenContracts: tokenContracts,
-          lendingProviderManager: lendingProviderManager,
-          signingWallet: signer,
-          tradingLtv: token1TradingLTV,
-          otherTradingLtv: token0TradingLTV,
-          chain: config.chain,
-          aggregator: 'kyberswap',
-          slippage: '1.0',
-          approveToken: config.approveToken === true,
-          signalPrice: currentValue
-        });
-        
-        // Check and cache updated position if deleverage successful
-        config.positionData = await lendingProviderManager.checkPosition({
-          tokenContracts,
-          userAddress: signer.address,
-        });
-        position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
-        
-        console.log(`[Mean Revert] Position after token1 deleverage: ${position}`);
-      } catch (error) {
-        console.error('[Mean Revert] Failed to execute token1 deleverage');
-        throw error;
-      }
-    } else if (action === Action.NO_ACTION) {
-      // Do nothing
+        try {
+          // Use deleverage function
+          await deleverage({
+            collateralToken: 'token1',
+            positionData: config.positionData,
+            userAddress: signer.address,
+            signingTokenContracts: tokenContracts,
+            lendingProviderManager: lendingProviderManager,
+            signingWallet: signer,
+            tradingLtv: token1TradingLTV,
+            otherTradingLtv: token0TradingLTV,
+            chain: config.chain,
+            aggregator: 'kyberswap',
+            slippage: '1.0',
+            approveToken: config.approveToken === true,
+            signalPrice: currentValue
+          });
+          
+          // Check and cache updated position if deleverage successful
+          config.positionData = await lendingProviderManager.checkPosition({
+            tokenContracts,
+            userAddress: signer.address,
+          });
+          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
+          
+          console.log(`[Mean Revert] Position after token1 deleverage: ${position}`);
+        } catch (error) {
+          console.error('[Mean Revert] Failed to execute token1 deleverage');
+          throw error;
+        }
+        break;
+      case Action.TOKEN0_SUPPLY:
+        console.log(`🛑 Supply token0`);
+        // TODO: need to implement supply in providers
+        break;
+      case Action.TOKEN1_SUPPLY:
+        console.log(`🛑 Supply token1`);
+        // TODO: need to implement supply in providers
+        break;
+      default:
+          // NO_ACTION or unrecognized action
+          // Do nothing
+        break;
     }
   } catch (error) {
     // If any action errors out, reset `config.positionData` so that next `executeMeanRevertSignal` call updates it

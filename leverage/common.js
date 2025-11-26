@@ -106,7 +106,7 @@ export async function leverage({
         const walletBalanceHuman = ethers.formatUnits(walletBalance, targetDecimals);
         console.log(`[Leverage] Found ${walletBalanceHuman} ${targetSymbol} in wallet. Supplying as additional collateral...`);
         
-        const supplyHash = await lendingProviderManager.supply({
+        const supplyHash = await lendingProviderManager.supplyCollateral({
           signingSupplyTokenContract: targetTokenContract,
           amount: walletBalanceHuman,
           assetDecimals: targetDecimals,
@@ -176,7 +176,7 @@ export async function leverage({
       const walletBalanceHuman = ethers.formatUnits(walletBalance, targetDecimals);
       console.log(`[Leverage] Supplying ${walletBalanceHuman} ${targetSymbol} to Aave as collateral...`);
       
-      const supplyHash = await lendingProviderManager.supply({
+      const supplyHash = await lendingProviderManager.supplyCollateral({
         signingSupplyTokenContract: targetTokenContract,
         amount: walletBalanceHuman,
         assetDecimals: targetDecimals,
