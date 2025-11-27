@@ -310,6 +310,74 @@ export async function morphoRepay({
   }
 }
 
+export async function morphoSupplyVault({
+  signingVaultContract,
+  signingAssetContract,
+  amount,
+  assetDecimals,
+  tokenSymbol,
+  priceUsd,
+  receiver = null,
+  approve = true,
+}) {
+  const context = "Morpho SupplyVault";
+  const signerAddress = ensureSignerAddress(signingVaultContract, context);
+  const depositReceiver = receiver || signerAddress;
+  const weiAmount = ethers.parseUnits(amount.toString(), assetDecimals);
+
+  console.log(`[${context}] Token decimals: ${assetDecimals}`);
+  console.log(`[${context}] Input amount: ${amount}`);
+  console.log(`[${context}] Amount in wei: ${weiAmount.toString()}`);
+  console.log(`[${context}] Receiver: ${depositReceiver}`);
+
+  let lastHash = "";
+
+  try {
+    if (approve) {
+      console.log(`[${context}] Approving vault to spend assets...`);
+      const approveTx = await signingAssetContract.approve(
+        signingVaultContract.target,
+        weiAmount
+      );
+      console.log(`[${context}] Approval transaction sent: ${approveTx.hash}`);
+      const approveReceipt = await approveTx.wait();
+      console.log(
+        `[${context}] Approval confirmed in block: ${approveReceipt.blockNumber}`
+      );
+      lastHash = approveReceipt.hash;
+    }
+
+    console.log(`[${context}] Supplying to Morpho vault...`);
+    const depositTx = await signingVaultContract.deposit(
+      weiAmount,
+      depositReceiver
+    );
+    console.log(`[${context}] Deposit transaction sent: ${depositTx.hash}`);
+    const depositReceipt = await depositTx.wait();
+    console.log(
+      `[${context}] Deposit confirmed in block: ${depositReceipt.blockNumber}`
+    );
+    lastHash = depositReceipt.hash;
+
+    if (tokenSymbol && priceUsd != null) {
+      const usdValue = (Number(amount) * Number(priceUsd)).toFixed(2);
+      const msg = `[${context}] ${amount} ${tokenSymbol} ($${usdValue}) supplied to vault`;
+      console.log(msg);
+      logTrade(msg);
+    } else {
+      console.log(`[${context}] ${amount} supplied to vault`);
+    }
+
+    return depositReceipt.hash;
+  } catch (error) {
+    console.error(
+      `[${context}] Error with last successful transaction hash:`,
+      lastHash || "None"
+    );
+    throw error;
+  }
+}
+
 const normalizeAddress = (value) => value?.toLowerCase();
 const formatBig = (value) => (value == null ? null : value.toString());
 const toBigInt = (value) =>
@@ -321,7 +389,98 @@ const formatWadPercent = (value) =>
     ? null
     : `${(Number(formatEther(toBigInt(value))) * 100).toFixed(2)}%`;
 
-export async function loadMarkets(collateralAddress, loanAddress, chain) {
+export async function loadMorphoVaults(assetAddress, chain) {
+  const context = "Morpho LoadVaults";
+  const numericChainId = chainId[chain];
+  if (!numericChainId) {
+    throw new Error(`[${context}] Unsupported chain: ${chain}`);
+  }
+
+  const normalizedAsset = normalizeAddress(assetAddress);
+  if (!normalizedAsset) {
+    throw new Error(`[${context}] assetAddress must be provided`);
+  }
+
+  // Filter by asset, chainId, and totalSupply share >= 1 to avoid empty vaults
+  const vaultsByAssetQuery = gql`
+    query VaultsByAsset($asset: [String!], $chainIds: [Int!]) {
+      vaults(
+        where: { 
+          assetAddress_in: $asset, 
+          chainId_in: $chainIds,
+          totalSupply_gte: "1",
+        }
+      ) {
+        items {
+          id
+          address
+          name
+          symbol
+          chain {
+            id
+            network
+          }
+          asset {
+            address
+            symbol
+            decimals
+            priceUsd
+            oraclePriceUsd
+          }
+          state {
+            apy
+            netApy
+            dailyNetApy
+            weeklyNetApy
+            biweeklyNetApy
+            totalAssets
+            totalSupply
+          }
+        }
+      }
+    }
+  `;
+
+  try {
+    const variables = { asset: [normalizedAsset], chainIds: [numericChainId] };
+    const resp = await request(BLUE_API_URL, vaultsByAssetQuery, variables);
+    const vaults = resp?.vaults?.items ?? [];
+
+    if (!vaults.length) {
+      console.log(
+        `[${context}] No Morpho vaults found for asset ${assetAddress} on ${chain}`
+      );
+      return [];
+    }
+
+    return vaults.map((vault) => ({
+      id: vault.id,
+      address: vault.address,
+      name: vault.name,
+      symbol: vault.symbol,
+      chainId: vault.chain.id,
+      chain: vault.chain.network,
+      asset: {
+        address: vault.asset.address,
+        symbol: vault.asset.symbol,
+        decimals: vault.asset.decimals,
+        priceUsd: vault.asset.priceUsd,
+        oraclePriceUsd: vault.asset.oraclePriceUsd,
+      },
+      state: {
+        apy: vault.state.apy,
+        netApy: vault.state.netApy,
+        totalAssets: formatBig(vault.state.totalAssets),
+        totalSupply: formatBig(vault.state.totalSupply),
+      },
+    }));
+  } catch (err) {
+    console.error(`[${context}] Failed to load Morpho vaults`, err);
+    throw err;
+  }
+}
+
+export async function loadMorphoPools(collateralAddress, loanAddress, chain) {
   // 1) grab every whitelisted market id on Base
   const numericChainId = chainId[chain];
   const { markets } = await apiSdk.getWhitelistedMarketIds({

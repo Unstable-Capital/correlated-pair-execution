@@ -1,11 +1,11 @@
 import { address as addressConfig } from "../../config/addressConfig.js";
-import { loadMarkets } from "../morpho.js";
+import { loadMorphoPools } from "../morpho.js";
 
 const collateral =
   process.env.MORPHO_TEST_COLLATERAL ?? addressConfig.base.wsteth;
 const loan = process.env.MORPHO_TEST_LOAN ?? addressConfig.base.weth;
 
-loadMarkets(collateral, loan, "base")
+loadMorphoPools(collateral, loan, "base")
   .then((markets) => {
     if (!markets.length) {
       console.log(

@@ -2,7 +2,7 @@ import "dotenv/config";
 import { ethers } from "ethers";
 import { address as addressConfig } from "../../../config/addressConfig.js";
 import { erc20Abi } from "../../../config/rpcConfig.js";
-import { loadMarkets, createMorphoBlueContract } from "../../morpho.js";
+import { loadMorphoPools, createMorphoBlueContract } from "../../morpho.js";
 import { buildSigningWallet } from "../../../services/utils.js";
 
 const DEFAULT_COLLATERAL = addressConfig.base.wsteth;
@@ -30,7 +30,7 @@ export function getLoanPriceUsd() {
 }
 
 async function fetchMarketParams(collateralAddress, loanAddress) {
-  const markets = await loadMarkets(collateralAddress, loanAddress, "base");
+  const markets = await loadMorphoPools(collateralAddress, loanAddress, "base");
   if (!markets.length) {
     throw new Error(
       `[Morpho Test] No Morpho Blue markets found for collateral ${collateralAddress} and loan ${loanAddress}`

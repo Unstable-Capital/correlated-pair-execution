@@ -1,7 +1,7 @@
 import { ethers } from "ethers";
 import { chainId as chainIds } from "../config/chainIdConfig.js";
 import { address } from "../config/addressConfig.js";
-import { loadMarkets, fetchMarketPosition, morphoSupplyCollateral, morphoWithdrawCollateral, morphoBorrow, morphoRepay, createMorphoBlueContract } from "./morpho.js";
+import { loadMorphoPools, fetchMarketPosition, morphoSupplyCollateral, morphoWithdrawCollateral, morphoBorrow, morphoRepay, createMorphoBlueContract } from "./morpho.js";
 import { AaveQueryError } from "../errors.js";
 import { aaveSupply, aaveWithdraw, aaveBorrow, aaveRepay, initializeAaveContracts } from "./aave.js";
 import { calculateTargetLtv } from "./utils.js";
@@ -630,7 +630,7 @@ async function createMorphoLendingProviders({ chain, tokenContracts, morphoContr
     const collateralAddress = tokenContracts.addresses[collateralSlot];
     const loanAddress = tokenContracts.addresses[loanSlot];
     try {
-      const markets = await loadMarkets(collateralAddress, loanAddress, chain);
+      const markets = await loadMorphoPools(collateralAddress, loanAddress, chain);
       if (!markets.length) {
         console.log(
           `[Lending] No Morpho markets for ${collateralSlot} collateral and ${loanSlot} debt on ${chain}`
