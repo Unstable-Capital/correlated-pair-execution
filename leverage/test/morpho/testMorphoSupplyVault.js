@@ -1,6 +1,6 @@
 import { ethers } from "ethers";
 import { metaMorphoAbi } from "@morpho-org/blue-sdk-viem";
-import { morphoSupplyVault, loadMorphoVaults } from "../../morpho.js";
+import { morphoSupplyVault, morphoRedeemVault, loadMorphoVaults } from "../../morpho.js";
 import { erc20Abi } from "../../../config/rpcConfig.js";
 import { address as addressConfig } from "../../../config/addressConfig.js";
 import { buildSigningWallet } from "../../../services/utils.js";
@@ -21,6 +21,7 @@ async function testMorphoSupplyVault() {
 
   try {
     const wallet = buildSigningWallet(chain, walletIndex);
+    const ownerAddress = wallet.address;
     const vaults = await loadMorphoVaults(assetAddress, chain);
     if (!vaults.length) {
       throw new Error(
@@ -73,6 +74,18 @@ async function testMorphoSupplyVault() {
     });
 
     console.log("[Morpho SupplyVault Test] Transaction hash:", txHash);
+
+    const redeemTxHash = await morphoRedeemVault({
+      signingVaultContract,
+      receiver: ownerAddress,
+      owner: ownerAddress,
+      sharesAmount: "max",
+      assetDecimals,
+      tokenSymbol: assetSymbol,
+      priceUsd: assetPriceUsd,
+    });
+
+    console.log("[Morpho SupplyVault Test] Redeem transaction hash:", redeemTxHash);
   } catch (error) {
     console.error("[Morpho SupplyVault Test] Failed:", error);
     process.exitCode = 1;

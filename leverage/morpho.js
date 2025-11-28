@@ -378,6 +378,112 @@ export async function morphoSupplyVault({
   }
 }
 
+// No approving shares token needed, because owner of ERC-4626 shares can always redeem
+// Use `redeem` instead of `withdraw` to specify shares for maximum redeemable amount
+export async function morphoRedeemVault({
+  signingVaultContract,
+  receiver = null,
+  owner = null,
+  sharesAmount = "max",
+  assetDecimals = null,
+  tokenSymbol,
+  priceUsd,
+}) {
+  const context = "Morpho RedeemVault";
+  const signerAddress = ensureSignerAddress(signingVaultContract, context);
+  const redeemOwner = owner || signerAddress;
+  const redeemReceiver = receiver || signerAddress;
+
+  console.log(`[${context}] Owner: ${redeemOwner}`);
+  console.log(`[${context}] Receiver: ${redeemReceiver}`);
+
+  let lastHash = "";
+
+  try {
+    let shares;
+    if (sharesAmount === "max" || sharesAmount == null) {
+      const shareBalance = await signingVaultContract.balanceOf(redeemOwner);
+      shares = BigInt(shareBalance);
+    } else if (typeof sharesAmount === "bigint") {
+      shares = sharesAmount;
+    } else if (typeof sharesAmount === "number") {
+      shares = BigInt(sharesAmount);
+    } else {
+      shares = BigInt(sharesAmount);
+    }
+
+    if (shares === 0n) {
+      throw new Error(
+        `[${context}] No vault shares to redeem for ${redeemOwner}`
+      );
+    }
+
+    let shareDecimals = null;
+    try {
+      const decimalsValue = await signingVaultContract.decimals();
+      shareDecimals = Number(decimalsValue);
+    } catch (err) {
+      console.log(`[${context}] Failed to read share decimals: ${err}`);
+    }
+
+    const formattedShares =
+      shareDecimals != null
+        ? ethers.formatUnits(shares, shareDecimals)
+        : shares.toString();
+    const shareSource =
+      sharesAmount === "max" || sharesAmount == null
+        ? "full balance"
+        : "custom amount";
+    console.log(
+      `[${context}] Redeeming ${formattedShares} shares (raw: ${shares.toString()}) using ${shareSource}`
+    );
+
+    let formattedAssets = null;
+    if (assetDecimals != null) {
+      try {
+        const previewAssets = await signingVaultContract.previewRedeem(shares);
+        formattedAssets = ethers.formatUnits(previewAssets, assetDecimals);
+      console.log(
+        `[${context}] previewRedeem estimates ${formattedAssets} assets returned`
+      );
+      } catch (err) {
+        console.log(
+          `[${context}] previewRedeem failed, continuing without estimate: ${err}`
+        );
+      }
+    }
+
+    const redeemTx = await signingVaultContract.redeem(
+      shares,
+      redeemReceiver,
+      redeemOwner
+    );
+    console.log(`[${context}] Redeem transaction sent: ${redeemTx.hash}`);
+    const redeemReceipt = await redeemTx.wait();
+    console.log(
+      `[${context}] Redeem confirmed in block: ${redeemReceipt.blockNumber}`
+    );
+    lastHash = redeemReceipt.hash;
+
+    if (formattedAssets != null && tokenSymbol && priceUsd != null) {
+      const usdValue = (Number(formattedAssets) * Number(priceUsd)).toFixed(2);
+      const msg = `[${context}] Redeemed ${formattedAssets} ${tokenSymbol} ($${usdValue})`;
+      console.log(msg);
+      logTrade(msg);
+    } else {
+      console.log(`[${context}] Redeem complete`);
+    }
+
+    return redeemReceipt.hash;
+  } catch (error) {
+    console.error(
+      `[${context}] Error with last successful transaction hash:`,
+      lastHash || "None"
+    );
+    throw error;
+  }
+}
+
 const normalizeAddress = (value) => value?.toLowerCase();
 const formatBig = (value) => (value == null ? null : value.toString());
 const toBigInt = (value) =>
