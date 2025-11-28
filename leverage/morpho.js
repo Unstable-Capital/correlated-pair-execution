@@ -1,6 +1,6 @@
 import "dotenv/config";
 import { ethers } from "ethers";
-import { ChainId, Market } from "@morpho-org/blue-sdk";
+import { ChainId, Market, MarketParams } from "@morpho-org/blue-sdk";
 import "@morpho-org/blue-sdk-viem/lib/augment/index.js";
 import { blueAbi } from "@morpho-org/blue-sdk-viem";
 import { apiSdk } from "@morpho-org/liquidation-sdk-viem";
@@ -34,6 +34,7 @@ const REQUIRED_MARKET_PARAM_KEYS = [
 ];
 const ZERO_BYTES = "0x"; // Use this for empty callback payloads.
 const ZERO_SHARES = 0n; // Morpho Blue lets callers specify either assets or shares; we default to assets.
+const ZERO_ASSETS = 0n;
 
 export function createMorphoBlueContract(chain, provider) {
   const address = getChainAddresses(chainId[chain]).morpho;
@@ -135,7 +136,7 @@ export async function morphoSupplyCollateral({
 export async function morphoWithdrawCollateral({
   signingMorphoBlue,
   marketParams,
-  amount,
+  amount = "max",
   assetDecimals,
   priceUsd,
   tokenSymbol,
@@ -147,7 +148,21 @@ export async function morphoWithdrawCollateral({
   const signerAddress = ensureSignerAddress(signingMorphoBlue, context);
   const withdrawOnBehalf = onBehalfOf || signerAddress;
   const withdrawReceiver = receiver || signerAddress;
-  const weiAmount = ethers.parseUnits(amount.toString(), assetDecimals);
+  let weiAmount;
+
+  if (amount === "max" || amount == null) {
+    const marketId = new MarketParams(params).id;
+    const position = await signingMorphoBlue.position(marketId, withdrawOnBehalf);
+    const onChainCollateral = position.collateral;
+    weiAmount = BigInt(onChainCollateral);
+    if (weiAmount === 0n) {
+      throw new Error(
+        `[${context}] No collateral available to withdraw for ${withdrawOnBehalf}`
+      );
+    }
+  } else {
+    weiAmount = ethers.parseUnits(amount.toString(), assetDecimals);
+  }
 
   console.log(`[${context}] Token decimals: ${assetDecimals}`);
   console.log(`[${context}] Input amount: ${amount}`);
@@ -172,6 +187,7 @@ export async function morphoWithdrawCollateral({
     );
     lastHash = withdrawReceipt.hash;
 
+    // usdValue can be NaN if amount == "max" but we good with this to keep the code clean
     const usdValue = (Number(amount) * Number(priceUsd)).toFixed(2);
     const msg = `[${context}] ${amount} ${tokenSymbol} ($${usdValue}) withdrawn as collateral`;
     console.log(msg);
@@ -245,7 +261,7 @@ export async function morphoRepay({
   signingMorphoBlue,
   signingRepayTokenContract,
   marketParams,
-  amount,
+  amount = "max",
   assetDecimals,
   priceUsd,
   tokenSymbol,
@@ -256,22 +272,58 @@ export async function morphoRepay({
   const params = validateMarketParams(marketParams, context);
   const signerAddress = ensureSignerAddress(signingMorphoBlue, context);
   const repayOnBehalf = onBehalfOf || signerAddress;
-  const weiAmount = ethers.parseUnits(amount.toString(), assetDecimals);
+  let assetsAmount = ZERO_ASSETS;
+  let sharesAmount = ZERO_SHARES;
+  let approvalAmount = ZERO_ASSETS;
+  let inputLabel = "";
+
+  if (amount === "max" || amount == null) {
+    const marketId = new MarketParams(params).id;
+    const position = await signingMorphoBlue.position(marketId, repayOnBehalf);
+    const borrowShares = position.borrowShares;
+    sharesAmount = BigInt(borrowShares);
+    if (sharesAmount === 0n) {
+      throw new Error(
+        `[${context}] No borrow shares to repay for ${repayOnBehalf}`
+      );
+    }
+
+    // Estimate assets needed to repay all shares for approval purposes.
+    try {
+      const market = await Market.fetch(marketId, baseClient);
+      const estimatedAssets = market.toBorrowAssets(sharesAmount);
+      // Add 1% buffer for accrued interest, between this check and repayment
+      approvalAmount = (estimatedAssets * 101n) / 100n;
+      inputLabel = `max (shares=${sharesAmount.toString()}, assets≈${approvalAmount.toString()})`;
+    } catch (err) {
+      throw new Error(
+        `[${context}] Unable to estimate assets needed for repay max: ${err}`
+      );
+    }
+  } else {
+    assetsAmount = ethers.parseUnits(amount.toString(), assetDecimals);
+    // Don't need to add buffer for approval amount if we are repaying exact assets instead of shares.
+    approvalAmount = assetsAmount;
+    inputLabel = `assets ${amount}`;
+  }
+
   const payload = ZERO_BYTES; // no callback payload for now
 
   console.log(`[${context}] Token decimals: ${assetDecimals}`);
-  console.log(`[${context}] Input amount: ${amount}`);
-  console.log(`[${context}] Amount in wei: ${weiAmount.toString()}`);
+  console.log(`[${context}] Input: ${inputLabel}`);
+  console.log(
+    `[${context}] Repay assets: ${assetsAmount.toString()} | shares: ${sharesAmount.toString()}`
+  );
   console.log(`[${context}] On behalf of: ${repayOnBehalf}`);
 
   let lastHash = "";
 
   try {
-    if (approve) {
+    if (approve && approvalAmount > 0n) {
       console.log(`[${context}] Approving repay token transfer...`);
       const approveTx = await signingRepayTokenContract.approve(
         signingMorphoBlue.target,
-        weiAmount
+        approvalAmount
       );
       console.log(`[${context}] Approval transaction sent: ${approveTx.hash}`);
       const approveReceipt = await approveTx.wait();
@@ -284,8 +336,8 @@ export async function morphoRepay({
     console.log(`[${context}] Repaying on Morpho Blue...`);
     const repayTx = await signingMorphoBlue.repay(
       params,
-      weiAmount,
-      ZERO_SHARES,
+      assetsAmount,
+      sharesAmount,
       repayOnBehalf,
       payload
     );
@@ -297,6 +349,7 @@ export async function morphoRepay({
     lastHash = repayReceipt.hash;
 
     const usdValue = (Number(amount) * Number(priceUsd)).toFixed(2);
+    // Can log $NaN if amount === "max", but we are good with that to keep the code clean.
     const msg = `[${context}] ${amount} ${tokenSymbol} ($${usdValue}) repaid`;
     console.log(msg);
     logTrade(msg);

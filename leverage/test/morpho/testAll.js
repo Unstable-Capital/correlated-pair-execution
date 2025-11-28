@@ -17,30 +17,22 @@ async function runFullMorphoFlow() {
   console.log("=== Morpho Blue: Comprehensive Flow Test ===\n");
   const context = await setupMorphoTestContext();
 
-  const supplyAmount = getAmountFromEnv("MORPHO_TEST_SUPPLY_AMOUNT", "0.001");
-  const borrowAmount = getAmountFromEnv("MORPHO_TEST_BORROW_AMOUNT", "0.0005");
+  const supplyAmount = getAmountFromEnv("MORPHO_TEST_SUPPLY_AMOUNT", "0.0003");
+  const borrowAmount = getAmountFromEnv("MORPHO_TEST_BORROW_AMOUNT", "0.0002");
   const repayPartialAmount = getAmountFromEnv(
     "MORPHO_TEST_REPAY_PARTIAL_AMOUNT",
-    "0.0002"
-  );
-  const repayFinalAmount = getAmountFromEnv(
-    "MORPHO_TEST_REPAY_FINAL_AMOUNT",
-    "0.0003"
+    "0.0001"
   );
   const withdrawPartialAmount = getAmountFromEnv(
     "MORPHO_TEST_WITHDRAW_AMOUNT",
-    "0.0004"
-  );
-  const withdrawFinalAmount = getAmountFromEnv(
-    "MORPHO_TEST_WITHDRAW_FINAL_AMOUNT",
-    "0.0006"
+    "0.0001"
   );
 
   try {
     console.log("--- Step 1: Supply collateral ---");
     await morphoSupplyCollateral({
       signingMorphoBlue: context.morphoContract,
-      signingCollateralTokenContract: context.collateralContract,
+      signingSupplyTokenContract: context.collateralContract,
       marketParams: context.marketParams,
       amount: supplyAmount,
       assetDecimals: context.collateralDecimals,
@@ -75,12 +67,12 @@ async function runFullMorphoFlow() {
 
     await sleep(5000);
 
-    console.log("\n--- Step 4: Repay (final) ---");
+    console.log("\n--- Step 4: Repay (final, max shares) ---");
     await morphoRepay({
       signingMorphoBlue: context.morphoContract,
       signingRepayTokenContract: context.loanContract,
       marketParams: context.marketParams,
-      amount: repayFinalAmount,
+      amount: "max",
       assetDecimals: context.loanDecimals,
       priceUsd: getLoanPriceUsd(),
       tokenSymbol: context.loanSymbol,
@@ -100,11 +92,11 @@ async function runFullMorphoFlow() {
 
     await sleep(5000);
 
-    console.log("\n--- Step 6: Withdraw collateral (final) ---");
+    console.log("\n--- Step 6: Withdraw collateral (final, max) ---");
     await morphoWithdrawCollateral({
       signingMorphoBlue: context.morphoContract,
       marketParams: context.marketParams,
-      amount: withdrawFinalAmount,
+      amount: "max",
       assetDecimals: context.collateralDecimals,
       priceUsd: getCollateralPriceUsd(),
       tokenSymbol: context.collateralSymbol,
