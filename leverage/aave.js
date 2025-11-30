@@ -6,6 +6,8 @@ import { executeSwap, TradeDirection } from "../aggregator/swapUtils.js";
 import { retry } from "../services/retry.js";
 import { logTrade } from "../services/logger.js";
 
+const RAY = 1e27;
+
 /**
  * Initialize Aave contracts for a given pool proxy address
  * @param {string} poolProxyAddress - Aave pool proxy address
@@ -63,6 +65,30 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token0
       onRetry: (err, attempt) => console.error(`[Aave Init] getReserveData(token1) retry ${attempt}:`, err?.message || err)
     });
 
+    const token0Supply = Number(
+      ethers.formatUnits(token0ReserveTotals.totalAToken, token0Res.decimals)
+    );
+    const token0Borrow = Number(
+      ethers.formatUnits(
+        token0ReserveTotals.totalVariableDebt,
+        token0Res.decimals
+      )
+    );
+    const token1Supply = Number(
+      ethers.formatUnits(token1ReserveTotals.totalAToken, token1Res.decimals)
+    );
+    const token1Borrow = Number(
+      ethers.formatUnits(
+        token1ReserveTotals.totalVariableDebt,
+        token1Res.decimals
+      )
+    );
+
+    const token0SupplyApy = Number(token0ReserveTotals.liquidityRate) / RAY;
+    const token1SupplyApy = Number(token1ReserveTotals.liquidityRate) / RAY;
+    const token0BorrowApy = Number(token0ReserveTotals.variableBorrowRate) / RAY;
+    const token1BorrowApy = Number(token1ReserveTotals.variableBorrowRate) / RAY;
+
     const tokenData = {
       token0: {
         address: token0Address,
@@ -71,12 +97,10 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token0
         // optimalUsageRatio is returned as a ray (1e27)
         optimalUsageRatio: Number(token0OptimalUsage) / 1e27,
         decimals: Number(token0Res.decimals),
-        totalSupply: Number(
-          ethers.formatUnits(token0ReserveTotals.totalAToken, token0Res.decimals)
-        ),
-        totalBorrow: Number(
-          ethers.formatUnits(token0ReserveTotals.totalVariableDebt, token0Res.decimals)
-        ),
+        totalSupply: token0Supply,
+        totalBorrow: token0Borrow,
+        supplyApy: token0SupplyApy,
+        borrowApy: token0BorrowApy,
       },
       token1: {
         address: token1Address,
@@ -85,12 +109,10 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token0
         // optimalUsageRatio is returned as a ray (1e27)
         optimalUsageRatio: Number(token1OptimalUsage) / 1e27,
         decimals: Number(token1Res.decimals),
-        totalSupply: Number(
-          ethers.formatUnits(token1ReserveTotals.totalAToken, token1Res.decimals)
-        ),
-        totalBorrow: Number(
-          ethers.formatUnits(token1ReserveTotals.totalVariableDebt, token1Res.decimals)
-        ),
+        totalSupply: token1Supply,
+        totalBorrow: token1Borrow,
+        supplyApy: token1SupplyApy,
+        borrowApy: token1BorrowApy,
       }
     };
 

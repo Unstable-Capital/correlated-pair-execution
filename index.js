@@ -551,6 +551,29 @@ async function main() {
         //     2
         //   )}`
         // );
+
+        // const bestEarning = cfg.lendingProviderManager.getBestEarningProviders({
+        //   positionData: cfg.positionData,
+        //   tokenContracts: cfg.tokenContracts,
+        // });
+        // const formattedEarning = Object.fromEntries(
+        //   Object.entries(bestEarning).map(([key, val]) => [
+        //     key,
+        //     {
+        //       providerId: val.providerId,
+        //       tvlUsd: val.tvlUsd,
+        //       tvlToken: val.tvlToken,
+        //       apy: val.apy,
+        //     },
+        //   ])
+        // );
+        // console.log(
+        //   `[Main] Best earning providers for current position:\n${JSON.stringify(
+        //     formattedEarning,
+        //     null,
+        //     2
+        //   )}`
+        // );
       } catch (error) {
         console.error('[Main] Failed to check initial position:', error);
         process.exit(1);

@@ -5,6 +5,7 @@ import { loadMorphoPools, fetchMarketPosition, morphoSupplyCollateral, morphoWit
 import { AaveQueryError } from "../errors.js";
 import { aaveSupply, aaveWithdraw, aaveBorrow, aaveRepay, initializeAaveContracts } from "./aave.js";
 import { calculateTargetLtv } from "./utils.js";
+import { loadMorphoVaults } from "./morpho.js";
 
 class BaseProvider {
   constructor({ id, protocol, chain }) {
@@ -457,7 +458,7 @@ class MorphoEarningProvider extends BaseProvider {
     chain,
     chainNumericId,
     market,
-    morphoContract,
+    assetSlot = null,
   }) {
     super({
       id,
@@ -466,12 +467,9 @@ class MorphoEarningProvider extends BaseProvider {
     });
     this.chainNumericId = chainNumericId;
     this.marketUniqueKey = market.id;
-    this.marketParams = market.marketParams;
-    this.collateralSymbol = market.collateralSymbol;
-    this.loanSymbol = market.loanSymbol;
-    this.collateralAddress = market.collateralAddress;
-    this.loanAddress = market.loanAddress;
-    this.morphoContract = morphoContract;
+    this.assetSymbol = market.assetSymbol;
+    this.assetAddress = market.assetAddress?.toLowerCase();
+    this.assetSlot = assetSlot;
   }
 
   async fetchProtocolPosition() {
@@ -664,7 +662,60 @@ async function createMorphoLendingProviders({ chain, tokenContracts, morphoContr
   return result;
 }
 
-async function buildLendingProviderList({
+function createMorphoEarningProvider({ chain, chainNumericId, vault, assetSlot }) {
+  const id = createProviderId("morpho", [chain, "vault", vault.address]);
+  return new MorphoEarningProvider({
+    id,
+    chain,
+    chainNumericId,
+    market: {
+      id: vault.address,
+      assetSymbol: vault.asset?.symbol,
+      assetAddress: vault.asset?.address,
+    },
+    assetSlot,
+  });
+}
+
+async function createMorphoEarningProviders({ chain, tokenContracts }) {
+  const result = [];
+  const chainNumericId = chainIds[chain];
+
+  const assets = [
+    { slot: "token0", address: tokenContracts.addresses.token0 },
+    { slot: "token1", address: tokenContracts.addresses.token1 },
+  ];
+
+  for (const { slot, address: assetAddress } of assets) {
+    try {
+      const vaults = await loadMorphoVaults(assetAddress, chain);
+      if (!vaults.length) {
+        console.log(`[Earning] No Morpho vaults for asset ${assetAddress} on ${chain}`);
+        continue;
+      }
+
+      for (const vault of vaults) {
+        const provider = createMorphoEarningProvider({
+          chain,
+          chainNumericId,
+          vault,
+          assetSlot: slot,
+        });
+        provider.state = vault.state;
+        provider.vault = vault;
+        result.push(provider);
+        console.log(`[Earning] Added Morpho vault provider ${vault.symbol || vault.address}`);
+      }
+    } catch (err) {
+      console.log(`[Earning] Failed to load Morpho vaults for asset ${assetAddress} on ${chain}`);
+      throw err;
+    }
+  }
+
+  return result;
+}
+
+async function buildProvidersList({
   chain,
   tokenContracts,
   signingWallet,
@@ -699,6 +750,15 @@ async function buildLendingProviderList({
     providerMap[provider.id] = provider;
   }
 
+  const morphoVaultProviders = await createMorphoEarningProviders({
+    chain,
+    tokenContracts,
+  });
+  for (const provider of morphoVaultProviders) {
+    providers.push(provider);
+    providerMap[provider.id] = provider;
+  }
+
   return {
     providers,
     providerMap,
@@ -723,7 +783,7 @@ export class LendingProviderManager {
     targetNumTrades,
   }) {
     const { providers, providerMap, defaultProviderId } =
-    await buildLendingProviderList({
+    await buildProvidersList({
       chain,
       tokenContracts,
       signingWallet,
@@ -756,7 +816,7 @@ export class LendingProviderManager {
     return provider.tokenTargetLTV;
   }
 
-  getBestProviders({ positionData }) {
+  getBestLendingProviders({ positionData }) {
     const netBalanceUsd = positionData.token0UsdNetBalance + positionData.token1UsdNetBalance;
     if (netBalanceUsd <= 0) {
       throw new Error("[Lending Provider] Cannot select best providers with non-positive USD net balance");
@@ -769,6 +829,9 @@ export class LendingProviderManager {
       const candidates = [];
 
       for (const provider of this.availableMarkets) {
+        if (provider instanceof MorphoEarningProvider) {
+          continue;
+        }
         if (provider.protocol === "morpho" && provider.loanSlot !== tokenKey) {
           continue; // Morpho markets are one sided
         }
@@ -816,6 +879,91 @@ export class LendingProviderManager {
           bestCandidate.fullyLeveragedLiquidityRequired,
         tradingLtv: bestCandidate.tradingLtv,
         targetLtv: bestCandidate.targetLtv,
+      };
+    }
+
+    return bestProviders;
+  }
+
+  getBestEarningProviders({ positionData }) {
+    const tokens = ["token0", "token1"];
+    const bestProviders = {};
+    const liquidityMultiplier = 10;
+    const netUsd = positionData.token0UsdNetBalance + positionData.token1UsdNetBalance;
+    if (netUsd == null || netUsd <= 0) {
+      throw new Error("[Earning Provider] Cannot select best providers with non-positive USD net balance");
+    }
+
+    for (const tokenKey of tokens) {
+      const candidates = [];
+
+      for (const provider of this.availableMarkets) {
+        const isAave = provider instanceof AaveProvider;
+        const isMorphoVault = provider instanceof MorphoEarningProvider;
+        if (!isAave && !isMorphoVault) continue;
+
+        let tvlToken = null;
+        let apy = null;
+
+        if (isAave) {
+          const tokenInfo = provider.tokenData?.[tokenKey];
+          if (!tokenInfo) continue;
+          // Aave totalSupply is already decimal adjusted
+          tvlToken = Number(tokenInfo.totalSupply);
+          apy = Number(tokenInfo.supplyApy ?? 0);
+        } else if (isMorphoVault) {
+          // Filter out vaults that don't match the token key
+          if (provider.assetSlot !== tokenKey) continue;
+          const vault = provider.vault || {};
+          const state = vault.state || {};
+          const decimals = Number(vault.asset?.decimals ?? 18);
+          const rawTotalAssets = state.totalAssets ?? state.totalSupply ?? "0";
+          try {
+            tvlToken = Number(ethers.formatUnits(BigInt(rawTotalAssets), decimals));
+          } catch {
+            tvlToken = null;
+          }
+          apy = Number(
+            state.weeklyNetApy ??
+              0
+          );
+        }
+
+        if (!Number.isFinite(tvlToken)) {
+          continue;
+        }
+
+        const tokenPrice = Number(positionData[`${tokenKey}UsdPrice`]);
+        if (!Number.isFinite(tokenPrice) || tokenPrice <= 0) {
+          continue;
+        }
+
+        const tvlUsd = tvlToken * tokenPrice;
+
+        if (!Number.isFinite(tvlUsd) || tvlUsd < netUsd * liquidityMultiplier) {
+          continue;
+        }
+
+        if (!Number.isFinite(apy)) {
+          apy = 0;
+        }
+
+        candidates.push({ provider, tvlToken, tvlUsd, apy });
+      }
+
+      if (!candidates.length) {
+        continue;
+      }
+
+      const maxApy = Math.max(...candidates.map((c) => c.apy));
+      const bestCandidate = candidates.find((c) => c.apy === maxApy);
+
+      bestProviders[tokenKey] = {
+        providerId: bestCandidate.provider.id,
+        provider: bestCandidate.provider,
+        tvlToken: bestCandidate.tvlToken,
+        tvlUsd: bestCandidate.tvlUsd,
+        apy: bestCandidate.apy,
       };
     }
 
