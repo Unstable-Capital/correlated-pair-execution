@@ -128,7 +128,7 @@ function determinePosition(positionData, token0TargetLTV, token1TargetLTV) {
       // Fully leveraged is defined as:
       // 1. No token in wallet (so it has to be either collateral or debt)
       // 2. Collateral and debt satisfy the target leverage
-      if (positionData.token0Balance <= 0 && positionData.token1Balance <= 0 && targetLeverage <= currLeverage) {
+      if (positionData.token0WalletBalance <= 0 && positionData.token1WalletBalance <= 0 && targetLeverage <= currLeverage) {
         console.log(`[Position] TOKEN1_FULLY_LEVERAGED (target: ${targetLeverage.toFixed(2)}x <= current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
         return Position.TOKEN1_FULLY_LEVERAGED;
       }
@@ -142,7 +142,7 @@ function determinePosition(positionData, token0TargetLTV, token1TargetLTV) {
       const targetLeverage = 1 / (1 - token0TargetLTV); // TODO: this can be cached in config
       const currLeverage = Math.abs(token0UsdValue) / (Math.abs(token0UsdValue) - Math.abs(token1UsdValue)); // leverage = asset / (asset - debt)
 
-      if (positionData.token0Balance <= 0 && positionData.token1Balance <= 0 && targetLeverage <= currLeverage) {
+      if (positionData.token0WalletBalance <= 0 && positionData.token1WalletBalance <= 0 && targetLeverage <= currLeverage) {
         console.log(`[Position] TOKEN0_FULLY_LEVERAGED (target: ${targetLeverage.toFixed(2)}x <= current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
         return Position.TOKEN0_FULLY_LEVERAGED;
       }

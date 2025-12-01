@@ -51,8 +51,8 @@ async function testLeverage() {
     console.log('[Test] Current position:', {
       wstethCollateral: positionData.token0CollateralBalance,
       wethDebt: positionData.token1DebtBalance,
-      wstethWallet: positionData.token0Balance,
-      wethWallet: positionData.token1Balance
+      wstethWallet: positionData.token0WalletBalance,
+      wethWallet: positionData.token1WalletBalance
     });
     
     // Test leverage with different scenarios

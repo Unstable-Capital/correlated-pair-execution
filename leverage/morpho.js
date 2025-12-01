@@ -742,7 +742,12 @@ export async function loadMorphoPools(collateralAddress, loanAddress, chain) {
   return marketsWithState;
 }
 
-export async function fetchMarketPosition(userAddress, marketUniqueKey, chainId) {
+const isNotFoundError = (err) =>
+  err?.response?.errors?.some((e) =>
+    (e.message || "").toLowerCase().includes("no results matching")
+  );
+
+export async function fetchMorphoPoolUserPosition(userAddress, marketUniqueKey, chainId) {
   try {
     const query = gql`
       query MarketPositionWithPrices(
@@ -787,9 +792,63 @@ export async function fetchMarketPosition(userAddress, marketUniqueKey, chainId)
 
     const variables = { chainId, marketUniqueKey, user: userAddress };
     const { marketPosition } = await request(BLUE_API_URL, query, variables);
-    return marketPosition;
+    return marketPosition || null;
   } catch (err) {
+    if (isNotFoundError(err)) {
+      return null;
+    }
     console.error(`[Morpho] Failed to fetch market position`);
+    throw err;
+  }
+}
+
+export async function fetchMorphoVaultUserPosition(chainId, vaultAddress, userAddress) {
+  try {
+    const query = gql`
+      query VaultPosition(
+        $chainId: Int!
+        $vaultAddress: String!
+        $user: String!
+      ) {
+        vaultPosition(
+          chainId: $chainId
+          vaultAddress: $vaultAddress
+          userAddress: $user
+        ) {
+          id
+          user { address }
+          vault {
+            address
+            symbol
+            asset {
+              address
+              symbol
+              decimals
+              priceUsd
+              oraclePriceUsd
+            }
+          }
+          state {
+            assets
+            assetsUsd
+            shares
+          }
+        }
+      }
+    `;
+
+    const variables = {
+      chainId,
+      vaultAddress: vaultAddress.toLowerCase(),
+      user: userAddress.toLowerCase(),
+    };
+    const { vaultPosition } = await request(BLUE_API_URL, query, variables);
+    return vaultPosition || null;
+  } catch (err) {
+    if (isNotFoundError(err)) {
+      return null;
+    }
+    console.error(`[Morpho] Failed to fetch vault user position`);
     throw err;
   }
 }

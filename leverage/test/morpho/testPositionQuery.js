@@ -1,4 +1,4 @@
-import { fetchMarketPosition } from "../../morpho.js";
+import { fetchMorphoPoolUserPosition } from "../../morpho.js";
 import { parseWalletsFromEnv } from "../../../services/wallets.js";
 import { chainId } from "../../../config/chainIdConfig.js";
 
@@ -8,7 +8,7 @@ const CHAIN_ID = chainId["base"]; // Example: using Base chain
 
 async function main() {
   try {
-    const position = await fetchMarketPosition(
+    const position = await fetchMorphoPoolUserPosition(
       USER_ADDRESS,
       MARKET_UNIQUE_KEY,
       CHAIN_ID,

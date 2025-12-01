@@ -22,7 +22,7 @@ import { LendingProviderManager } from "./leverage/providers.js";
 import { installConsoleIntercept, runWithLoggerContext, createFileStream } from './services/logger.js';
 import { parseWalletsFromEnv } from './services/wallets.js';
 import { poolAbi } from './config/websocketConfig.js';
-import { checkPosition } from "./services/utils.js";
+import { checkPosition, checkWalletPosition } from "./services/utils.js";
 
 // Format program start timestamp for outermost folder: YYYYMMDD_HHMMSS
 function formatStartTimestamp(d = new Date()) {
@@ -505,6 +505,17 @@ async function main() {
 
     // Single logger context with streams if provided
     await runWithLoggerContext({ prefix: pairPrefix, stream: mainLogStream, rpcStream, rpcErrStream, tradeStream }, async () => {
+      let walletPosition;
+      try {
+        walletPosition = await checkWalletPosition({
+          tokenContracts: cfg.tokenContracts,
+          userAddress: cfg.signer.address,
+        });
+      } catch (error) {
+        console.error('[Main] Failed to check wallet balances:', error);
+        process.exit(1);
+      }
+
       try {
         cfg.lendingProviderManager = await LendingProviderManager.build({
           chain: cfg.chain,
@@ -513,6 +524,8 @@ async function main() {
           safetyMarginPercent: cfg.safetyMarginPercent,
           roundingMarginPercent: cfg.roundingMarginPercent,
           targetNumTrades: cfg.targetNumTrades,
+          walletPosition,
+          userAddress: cfg.signer.address,
         });
         const availableProviders = cfg.lendingProviderManager.availableMarkets
           .map((p) => p.id)

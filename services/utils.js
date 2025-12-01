@@ -4,6 +4,41 @@ import { rpcUrl } from '../config/rpcConfig.js';
 import { logTrade } from './logger.js';
 import { parseWalletsFromEnv } from './wallets.js';
 
+export async function checkWalletPosition({ tokenContracts, userAddress }) {
+  const result = {
+    // Basic token info (from cached metadata)
+    token0Symbol: tokenContracts.token0Symbol,
+    token1Symbol: tokenContracts.token1Symbol,
+    token0Decimals: Number(tokenContracts.token0Decimals),
+    token1Decimals: Number(tokenContracts.token1Decimals),
+
+    // Wallet balances (human-readable strings)
+    token0WalletBalance: "0",
+    token1WalletBalance: "0",
+
+    // Contract addresses for reference
+    token0Address: tokenContracts.token0.target,
+    token1Address: tokenContracts.token1.target,
+  };
+
+  try {
+    const balance1 = await tokenContracts.token0.balanceOf(userAddress);
+    const balance2 = await tokenContracts.token1.balanceOf(userAddress);
+    result.token0WalletBalance = ethers.formatUnits(balance1, result.token0Decimals);
+    result.token1WalletBalance = ethers.formatUnits(balance2, result.token1Decimals);
+    return result;
+  } catch (err) {
+    throw new WalletBalanceError("[Position Check] Failed to fetch wallet balances", {
+      cause: err,
+      details: {
+        userAddress,
+        token0Address: result.token0Address,
+        token1Address: result.token1Address,
+      },
+    });
+  }
+}
+
 /**
  * Check current position by querying token balances including lending positions and oracle prices
  * @param {Object} params
@@ -14,106 +49,60 @@ import { parseWalletsFromEnv } from './wallets.js';
  */
 export async function checkPosition({ tokenContracts, userAddress, lendingProviderManager }) {
   try {
-    // Initialize result object upfront to allow incremental population
-    const result = {
-      // Basic token info (from cached metadata)
-      token0Symbol: tokenContracts.token0Symbol,
-      token1Symbol: tokenContracts.token1Symbol,
-      token0Decimals: Number(tokenContracts.token0Decimals),
-      token1Decimals: Number(tokenContracts.token1Decimals),
+    const result = await checkWalletPosition({ tokenContracts, userAddress });
 
-      // Wallet balances (human-readable strings)
-      token0Balance: '0',
-      token1Balance: '0',
-
-      // Aave positions (defaults)
-      token0CollateralBalance: '0',
-      token1CollateralBalance: '0',
-      token0DebtBalance: '0',
-      token1DebtBalance: '0',
-
-      // Net balances
-      token0NetBalance: '0',
-      token1NetBalance: '0',
-
-      // Oracle prices (USD, as strings)
-      token0UsdPrice: '0',
-      token1UsdPrice: '0',
-
-      // Usd net balances
-      token0UsdNetBalance: '0',
-      token1UsdNetBalance: '0',
-
-      // Contract addresses for reference
-      token0Address: tokenContracts.token0.target,
-      token1Address: tokenContracts.token1.target,
-
-      // Provider info
-      activeLendingProviderId: lendingProviderManager.activeMarketId,
-    };
-
-    // 1) Wallet balances
-    try {
-      const balance1 = await tokenContracts.token0.balanceOf(userAddress);
-      const balance2 = await tokenContracts.token1.balanceOf(userAddress);
-      result.token0Balance = ethers.formatUnits(balance1, result.token0Decimals);
-      result.token1Balance = ethers.formatUnits(balance2, result.token1Decimals);
-    } catch (err) {
-      throw new WalletBalanceError('[Position Check] Failed to fetch wallet balances', {
-        cause: err,
-        details: { userAddress, token0Address: result.token0Address, token1Address: result.token1Address }
-      });
-    }
-
-    // 2) Lending provider data
-    const providerResult = await lendingProviderManager.checkProtocolPosition({
+    const protocolData = await lendingProviderManager.checkProtocolPosition({
       tokenContracts,
       userAddress,
     });
-    const providerPosition = providerResult.position;
+    result.protocolPositionById = protocolData.positionsByProviderId;
 
-    result.token0CollateralBalance = providerPosition.token0.collateralBalance;
-    result.token1CollateralBalance = providerPosition.token1.collateralBalance;
-    result.token0DebtBalance = providerPosition.token0.debtBalance;
-    result.token1DebtBalance = providerPosition.token1.debtBalance;
-    result.token0UsdPrice = providerPosition.token0.usdPrice;
-    result.token1UsdPrice = providerPosition.token1.usdPrice;
+    const token0Totals = {
+      wallet: Number(result.token0WalletBalance),
+      collateral: Number(protocolData.token0.totalCollateral ?? 0),
+      debt: Number(protocolData.token0.totalDebt ?? 0),
+      asset: Number(protocolData.token0.totalAsset ?? 0),
+    };
+    const token1Totals = {
+      wallet: Number(result.token1WalletBalance),
+      collateral: Number(protocolData.token1.totalCollateral ?? 0),
+      debt: Number(protocolData.token1.totalDebt ?? 0),
+      asset: Number(protocolData.token1.totalAsset ?? 0),
+    };
 
-    // Compute USD breakdowns and net for pretty logging (use numbers for math, keep strings for display)
-    const p1 = Number(result.token0UsdPrice);
-    const w1 = Number(result.token0Balance);
-    const a1 = Number(result.token0CollateralBalance);
-    const d1 = Number(result.token0DebtBalance);
-    const net1 = w1 + a1 - d1;
-    const w1Usd = (w1 * p1).toFixed(2);
-    const a1Usd = (a1 * p1).toFixed(2);
-    const d1Usd = (d1 * p1).toFixed(2);
-    const net1Usd = net1 * p1;
-    const price1Usd = p1.toFixed(2);
+    result.token0CollateralBalance = (protocolData.token0.totalCollateral ?? 0).toString();
+    result.token1CollateralBalance = (protocolData.token1.totalCollateral ?? 0).toString();
+    result.token0DebtBalance = (protocolData.token0.totalDebt ?? 0).toString();
+    result.token1DebtBalance = (protocolData.token1.totalDebt ?? 0).toString();
+    result.token0AssetBalance = (protocolData.token0.totalAsset ?? 0).toString();
+    result.token1AssetBalance = (protocolData.token1.totalAsset ?? 0).toString();
+    result.token0UsdPrice = protocolData.token0.usdPrice?.toString() || "0";
+    result.token1UsdPrice = protocolData.token1.usdPrice?.toString() || "0";
 
-    const msg1 = `[Position Check] ${result.token0Symbol} NET: ${net1.toFixed(6)} ($${net1Usd.toFixed(2)}) | wallet: ${result.token0Balance} ($${w1Usd}), collateral: ${result.token0CollateralBalance} ($${a1Usd}), debt: ${result.token0DebtBalance} ($${d1Usd}), price: $${price1Usd}`;
+    const net0 = token0Totals.wallet + token0Totals.collateral + token0Totals.asset - token0Totals.debt;
+    const net1 = token1Totals.wallet + token1Totals.collateral + token1Totals.asset - token1Totals.debt;
+    result.token0NetBalance = net0;
+    result.token1NetBalance = net1;
+    const p0 = Number(result.token0UsdPrice) || 0;
+    const p1 = Number(result.token1UsdPrice) || 0;
+    result.token0UsdNetBalance = net0 * p0;
+    result.token1UsdNetBalance = net1 * p1;
+    
+    const msg1 = `[Position Check] ${result.token0Symbol} NET: ${net0.toFixed(6)} ($${result.token0UsdNetBalance.toFixed(
+      2
+    )}) | wallet: ${result.token0WalletBalance} | collateral: ${result.token0CollateralBalance} | asset: ${result.token0AssetBalance} | debt: ${result.token0DebtBalance}`;
     logTrade(msg1);
     console.log(msg1);
 
-    const p2 = Number(result.token1UsdPrice);
-    const w2 = Number(result.token1Balance);
-    const a2 = Number(result.token1CollateralBalance);
-    const d2 = Number(result.token1DebtBalance);
-    const net2 = w2 + a2 - d2;
-    const w2Usd = (w2 * p2).toFixed(2);
-    const a2Usd = (a2 * p2).toFixed(2);
-    const d2Usd = (d2 * p2).toFixed(2);
-    const net2Usd = net2 * p2;
-    const price2Usd = p2.toFixed(2);
-
-    const msg2 = `[Position Check] ${result.token1Symbol} NET: ${net2.toFixed(6)} ($${net2Usd.toFixed(2)}) | wallet: ${result.token1Balance} ($${w2Usd}), collateral: ${result.token1CollateralBalance} ($${a2Usd}), debt: ${result.token1DebtBalance} ($${d2Usd}), price: $${price2Usd}`;
+    const msg2 = `[Position Check] ${result.token1Symbol} NET: ${net1.toFixed(6)} ($${result.token1UsdNetBalance.toFixed(
+      2
+    )}) | wallet: ${result.token1WalletBalance} | collateral: ${result.token1CollateralBalance} | asset: ${result.token1AssetBalance} | debt: ${result.token1DebtBalance}`;
     logTrade(msg2);
     console.log(msg2);
-
-    result.token0NetBalance = net1;
-    result.token1NetBalance = net2;
-    result.token0UsdNetBalance = net1Usd;
-    result.token1UsdNetBalance = net2Usd;
+    result.tokenTotalUsdNetBalance = {
+      token0: result.token0UsdNetBalance,
+      token1: result.token1UsdNetBalance,
+    };
 
     return result;
   } catch (error) {
