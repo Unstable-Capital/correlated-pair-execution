@@ -1,11 +1,11 @@
 import { ethers } from "ethers";
 import { chainId as chainIds } from "../config/chainIdConfig.js";
 import { address } from "../config/addressConfig.js";
-import { loadMorphoPools, fetchMarketPosition, morphoSupplyCollateral, morphoWithdrawCollateral, morphoBorrow, morphoRepay, createMorphoBlueContract } from "./morpho.js";
+import { loadMorphoPools, loadMorphoVaults, fetchMarketPosition, morphoSupplyCollateral, morphoWithdrawCollateral, morphoBorrow, morphoRepay, createMorphoBlueContract } from "./morpho.js";
+import { metaMorphoAbi } from "@morpho-org/blue-sdk-viem";
 import { AaveQueryError } from "../errors.js";
 import { aaveSupply, aaveWithdraw, aaveBorrow, aaveRepay, initializeAaveContracts } from "./aave.js";
 import { calculateTargetLtv } from "./utils.js";
-import { loadMorphoVaults } from "./morpho.js";
 
 class BaseProvider {
   constructor({ id, protocol, chain }) {
@@ -459,6 +459,8 @@ class MorphoEarningProvider extends BaseProvider {
     chainNumericId,
     market,
     assetSlot = null,
+    signingVaultContract = null,
+    signingAssetContract = null,
   }) {
     super({
       id,
@@ -470,14 +472,50 @@ class MorphoEarningProvider extends BaseProvider {
     this.assetSymbol = market.assetSymbol;
     this.assetAddress = market.assetAddress?.toLowerCase();
     this.assetSlot = assetSlot;
+    this.signingVaultContract = signingVaultContract;
+    this.signingAssetContract = signingAssetContract;
   }
 
   async fetchProtocolPosition() {
-    throw new Error("fetchProtocolPosition must be implemented for MorphoEarningProvider");
+    if (!this.vault) {
+      throw new Error("[Morpho Earning] Vault metadata missing on provider");
+    }
+    if (!this.assetSlot) {
+      throw new Error("[Morpho Earning] assetSlot missing on provider");
+    }
+
+    const state = this.vault.state || {};
+    const asset = this.vault.asset || {};
+
+    const balance = state.totalAssets ?? "0";
+    const balanceNum = Number(ethers.formatUnits(BigInt(balance), asset.decimals));
+    const usdPrice = asset.oraclePriceUsd ?? asset.priceUsd ?? "0";
+
+    return {
+      [this.assetSlot]: {
+        usdPrice,
+        collateralBalance: "0",
+        debtBalance: "0",
+        assetBalance: balanceNum,
+      },
+    };
   }
 
-  async supply() {
-    // Intentionally blank; override if needed
+  async supply({ amount, assetDecimals, tokenSymbol, priceUsd, receiver = null, approve = true }) {
+    if (!this.signingVaultContract || !this.signingAssetContract) {
+      throw new Error("[Morpho Earning] Vault or asset contract missing on provider");
+    }
+
+    return morphoSupplyVault({
+      signingVaultContract: this.signingVaultContract,
+      signingAssetContract: this.signingAssetContract,
+      amount,
+      assetDecimals,
+      tokenSymbol,
+      priceUsd,
+      receiver,
+      approve,
+    });
   }
 }
 
@@ -662,8 +700,14 @@ async function createMorphoLendingProviders({ chain, tokenContracts, morphoContr
   return result;
 }
 
-function createMorphoEarningProvider({ chain, chainNumericId, vault, assetSlot }) {
+function createMorphoEarningProvider({ chain, chainNumericId, vault, assetSlot, assetContract }) {
   const id = createProviderId("morpho", [chain, "vault", vault.address]);
+  const signer = assetContract.runner;
+  if (!signer) {
+    throw new Error("[Earning] Asset contract missing signer/runner");
+  }
+  const signingVaultContract = new ethers.Contract(vault.address, metaMorphoAbi, signer);
+  const signingAssetContract = assetContract || null;
   return new MorphoEarningProvider({
     id,
     chain,
@@ -674,6 +718,8 @@ function createMorphoEarningProvider({ chain, chainNumericId, vault, assetSlot }
       assetAddress: vault.asset?.address,
     },
     assetSlot,
+    signingVaultContract,
+    signingAssetContract,
   });
 }
 
@@ -682,11 +728,11 @@ async function createMorphoEarningProviders({ chain, tokenContracts }) {
   const chainNumericId = chainIds[chain];
 
   const assets = [
-    { slot: "token0", address: tokenContracts.addresses.token0 },
-    { slot: "token1", address: tokenContracts.addresses.token1 },
+    { slot: "token0", address: tokenContracts.addresses.token0, contract: tokenContracts.token0 },
+    { slot: "token1", address: tokenContracts.addresses.token1, contract: tokenContracts.token1 },
   ];
 
-  for (const { slot, address: assetAddress } of assets) {
+  for (const { slot, address: assetAddress, contract: assetContract } of assets) {
     try {
       const vaults = await loadMorphoVaults(assetAddress, chain);
       if (!vaults.length) {
@@ -700,6 +746,7 @@ async function createMorphoEarningProviders({ chain, tokenContracts }) {
           chainNumericId,
           vault,
           assetSlot: slot,
+          assetContract,
         });
         provider.state = vault.state;
         provider.vault = vault;
@@ -917,7 +964,7 @@ export class LendingProviderManager {
           const vault = provider.vault || {};
           const state = vault.state || {};
           const decimals = Number(vault.asset?.decimals ?? 18);
-          const rawTotalAssets = state.totalAssets ?? state.totalSupply ?? "0";
+          const rawTotalAssets = state.totalAssets ?? "0";
           try {
             tvlToken = Number(ethers.formatUnits(BigInt(rawTotalAssets), decimals));
           } catch {
