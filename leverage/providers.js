@@ -1,7 +1,7 @@
 import { ethers } from "ethers";
 import { chainId as chainIds } from "../config/chainIdConfig.js";
 import { address } from "../config/addressConfig.js";
-import { loadMorphoPools, loadMorphoVaults, fetchMarketPosition, morphoSupplyCollateral, morphoWithdrawCollateral, morphoBorrow, morphoRepay, createMorphoBlueContract } from "./morpho.js";
+import { loadMorphoPools, loadMorphoVaults, fetchMarketPosition, morphoSupplyCollateral, morphoWithdrawCollateral, morphoBorrow, morphoRepay, morphoSupplyVault, morphoRedeemVault, createMorphoBlueContract } from "./morpho.js";
 import { metaMorphoAbi } from "@morpho-org/blue-sdk-viem";
 import { AaveQueryError } from "../errors.js";
 import { aaveSupply, aaveWithdraw, aaveBorrow, aaveRepay, initializeAaveContracts } from "./aave.js";
@@ -36,8 +36,8 @@ class LendingBehavior {
   }
 
   // Withdraw collateral
-  async withdraw() {
-    throw new Error("withdraw must be implemented");
+  async withdrawCollateral() {
+    throw new Error("withdrawCollateral must be implemented");
   }
 
   // Borrow asset
@@ -67,7 +67,11 @@ class LendingBehavior {
 class EarningBehavior {
   // Optional generic supply hook (non-collateral)
   async supply() {
-    // Intentionally blank; override if needed
+    throw new Error("supply must be implemented");
+  }
+
+  async withdraw() {
+    throw new Error("withdraw must be implemented");
   }
 }
 
@@ -178,7 +182,7 @@ class AaveProvider extends BaseProvider {
     });
   }
 
-  async withdraw({
+  async withdrawCollateral({
       withdrawTokenContract,
       amount,
       assetDecimals,
@@ -240,8 +244,45 @@ class AaveProvider extends BaseProvider {
     });
   }
 
-  async supply() {
-    // Intentionally blank; non-collateral supply not implemented for Aave
+  // This supply is for earnings, but in practice it's the same as supplyCollateral
+  async supply({
+    signingSupplyTokenContract,
+    amount,
+    assetDecimals,
+    priceUsd,
+    tokenSymbol,
+    approve,
+  }) {
+    return aaveSupply({
+      signingSupplyTokenContract,
+      signingAavePool: this.contracts.pool,
+      amount,
+      assetDecimals,
+      priceUsd,
+      tokenSymbol,
+      approve,
+      referralCode: 0,
+    });
+  }
+
+  // This withdraw is for earnings, but in practice it's the same as withdrawCollateral
+  async withdraw({
+    withdrawTokenContract,
+    amount,
+    assetDecimals,
+    priceUsd,
+    tokenSymbol,
+    to,
+  }) {
+    return aaveWithdraw({
+      withdrawTokenContract,
+      signingAavePool: this.contracts.pool,
+      amount,
+      assetDecimals,
+      priceUsd,
+      tokenSymbol,
+      to,
+    });
   }
 }
 
@@ -389,7 +430,7 @@ class MorphoLendingProvider extends BaseProvider {
     });
   }
 
-  async withdraw({
+  async withdrawCollateral({
       withdrawTokenContract,
       amount,
       assetDecimals,
@@ -515,6 +556,22 @@ class MorphoEarningProvider extends BaseProvider {
       priceUsd,
       receiver,
       approve,
+    });
+  }
+
+  async withdraw({ receiver = null, owner = null, sharesAmount = "max", assetDecimals, tokenSymbol, priceUsd }) {
+    if (!this.signingVaultContract) {
+      throw new Error("[Morpho Earning] Vault contract missing on provider");
+    }
+
+    return morphoRedeemVault({
+      signingVaultContract: this.signingVaultContract,
+      receiver,
+      owner,
+      sharesAmount,
+      assetDecimals,
+      tokenSymbol,
+      priceUsd,
     });
   }
 }
@@ -1035,9 +1092,9 @@ export class LendingProviderManager {
     return provider.supply(params);
   }
 
-  async withdraw(params) {
+  async withdrawCollateral(params) {
     const provider = this.getActiveMarket();
-    return provider.withdraw(params);
+    return provider.withdrawCollateral(params);
   }
 
   async borrow(params) {
