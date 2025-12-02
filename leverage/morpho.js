@@ -612,27 +612,75 @@ export async function loadMorphoVaults(assetAddress, chain) {
       return [];
     }
 
-    return vaults.map((vault) => ({
-      id: vault.id,
-      address: vault.address,
-      name: vault.name,
-      symbol: vault.symbol,
-      chainId: vault.chain.id,
-      chain: vault.chain.network,
-      asset: {
-        address: vault.asset.address,
-        symbol: vault.asset.symbol,
-        decimals: vault.asset.decimals,
-        priceUsd: vault.asset.priceUsd,
-        oraclePriceUsd: vault.asset.oraclePriceUsd,
-      },
-      state: {
-        apy: vault.state.apy,
-        netApy: vault.state.netApy,
-        totalAssets: formatBig(vault.state.totalAssets),
-        totalSupply: formatBig(vault.state.totalSupply),
-      },
-    }));
+    // Filter vault to at least $1000 TVL
+    const MIN_TVL_USD = 1000;
+    const filteredVaults = [];
+
+    for (const vault of vaults) {
+      const symbol = vault.symbol || vault.address;
+      const decimals = Number(vault.asset?.decimals ?? 18);
+      const rawTotalAssets = vault.state?.totalAssets ?? "0";
+      const priceUsd = Number(
+        vault.asset?.oraclePriceUsd ??
+          vault.asset?.priceUsd ??
+          0
+      );
+
+      let totalAssets = null;
+      try {
+        totalAssets = Number(
+          ethers.formatUnits(BigInt(rawTotalAssets), decimals)
+        );
+      } catch {
+        totalAssets = null;
+      }
+
+      const totalAssetsUsd =
+        Number.isFinite(totalAssets) && Number.isFinite(priceUsd)
+          ? totalAssets * priceUsd
+          : null;
+
+      if (!Number.isFinite(totalAssetsUsd) || totalAssetsUsd <= MIN_TVL_USD) {
+        console.log(
+          `[${context}] Filtering out vault ${symbol} with total assets USD: ${
+            Number.isFinite(totalAssetsUsd)
+              ? totalAssetsUsd.toFixed(2)
+              : "unknown"
+          }`
+        );
+        continue;
+      }
+
+      console.log(
+        `[${context}] Keeping vault ${symbol} with total assets USD: ${totalAssetsUsd.toFixed(
+          2
+        )}`
+      );
+
+      filteredVaults.push({
+        id: vault.id,
+        address: vault.address,
+        name: vault.name,
+        symbol: vault.symbol,
+        chainId: vault.chain.id,
+        chain: vault.chain.network,
+        asset: {
+          address: vault.asset.address,
+          symbol: vault.asset.symbol,
+          decimals: vault.asset.decimals,
+          priceUsd: vault.asset.priceUsd,
+          oraclePriceUsd: vault.asset.oraclePriceUsd,
+        },
+        state: {
+          apy: vault.state.apy,
+          netApy: vault.state.netApy,
+          totalAssets: formatBig(vault.state.totalAssets),
+          totalSupply: formatBig(vault.state.totalSupply),
+        },
+      });
+    }
+
+    return filteredVaults;
   } catch (err) {
     console.error(`[${context}] Failed to load Morpho vaults`, err);
     throw err;
