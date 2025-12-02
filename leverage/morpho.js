@@ -674,6 +674,9 @@ export async function loadMorphoVaults(assetAddress, chain) {
         state: {
           apy: vault.state.apy,
           netApy: vault.state.netApy,
+          dailyNetApy: vault.state.dailyNetApy,
+          weeklyNetApy: vault.state.weeklyNetApy,
+          biweeklyNetApy: vault.state.biweeklyNetApy,
           totalAssets: formatBig(vault.state.totalAssets),
           totalSupply: formatBig(vault.state.totalSupply),
         },

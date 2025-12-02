@@ -100,12 +100,14 @@ class AaveProvider extends BaseProvider {
     this.contracts = aaveContracts.contracts;
   }
 
-  calculateliquidityToTargetUsage(tokenKey) {
+  calculateliquidityToTargetUsage(tokenKey, tokenUsdPrice) {
     const tokenInfo = this.tokenData[tokenKey];
     const usageRatio = tokenInfo.optimalUsageRatio;
     const supply = tokenInfo.totalSupply;
     const borrow = tokenInfo.totalBorrow;
-    return supply * usageRatio - borrow;
+    const available = supply * usageRatio - borrow;
+    const price = Number(tokenUsdPrice);
+    return available * price;
   }
 
   getTargetLtv(tokenKey) {
@@ -479,7 +481,7 @@ class MorphoLendingProvider extends BaseProvider {
     };
   }
 
-  calculateliquidityToTargetUsage(tokenKey) {
+  calculateliquidityToTargetUsage(tokenKey, tokenUsdPrice) {
     if (this.loanSlot !== tokenKey) return null; // Morpho market is one way
     const supply = Number(
       ethers.formatUnits(this.marketMetrics.totalSupplyAssets, this.marketMetrics.loanDecimals)
@@ -488,7 +490,9 @@ class MorphoLendingProvider extends BaseProvider {
       ethers.formatUnits(this.marketMetrics.totalBorrowAssets, this.marketMetrics.loanDecimals)
     );
     const targetLtv = 0.9; // This is hardcoded as it's true for all vaults
-    return supply * targetLtv - borrow;
+    const available = supply * targetLtv - borrow;
+    const price = Number(tokenUsdPrice);
+    return available * price;
   }
 
   getTargetLtv(tokenKey) {
@@ -1046,8 +1050,8 @@ export class LendingProviderManager {
           ...walletPosition,
           token0UsdPrice: p0,
           token1UsdPrice: p1,
-          token0UsdNetBalance: net0 * p0,
-          token1UsdNetBalance: net1 * p1,
+          token0TotalUsdNetBalance: net0 * p0,
+          token1TotalUsdNetBalance: net1 * p1,
         };
 
         const bestLending = manager.getBestLendingProviders({
@@ -1065,6 +1069,8 @@ export class LendingProviderManager {
       } catch (err) {
         console.error("[Lending Provider] Failed to precompute best providers", err);
       }
+    } else {
+      throw new Error("[Lending Provider] Missing wallet position or user address for best provider computation");
     }
 
     return manager;
@@ -1095,7 +1101,7 @@ export class LendingProviderManager {
   }
 
   getBestLendingProviders({ positionData }) {
-    const netBalanceUsd = positionData.token0UsdNetBalance + positionData.token1UsdNetBalance;
+    const netBalanceUsd = positionData.token0TotalUsdNetBalance + positionData.token1TotalUsdNetBalance;
     if (netBalanceUsd <= 0) {
       throw new Error("[Lending Provider] Cannot select best providers with non-positive USD net balance");
     }
@@ -1105,19 +1111,22 @@ export class LendingProviderManager {
 
     for (const tokenKey of tokens) {
       const candidates = [];
+      const tokenUsdPrice = Number(positionData[`${tokenKey}UsdPrice`]);
 
       for (const provider of this.availableMarkets) {
         if (provider instanceof MorphoEarningProvider) {
+          console.log(`[Lending Provider] Skipping earning-only provider ${provider.id} for lending selection`);
           continue;
         }
         if (provider.protocol === "morpho" && provider.loanSlot !== tokenKey) {
+          console.log(`[Lending Provider] Skipping Morpho provider ${provider.id} for unsupported lending direction ${tokenKey}`);
           continue; // Morpho markets are one sided
         }
 
         const targetLtv = provider.getTargetLtv(tokenKey);
         const tradingLtv = provider.getTradingLtv(tokenKey);
 
-        const liquidityToTargetUsage = provider.calculateliquidityToTargetUsage(tokenKey);
+        const liquidityToTargetUsage = provider.calculateliquidityToTargetUsage(tokenKey, tokenUsdPrice);
 
         const leverageRatio = 1 / (1 - targetLtv);
         const fullyLeveragedLiquidityRequired =
@@ -1125,6 +1134,7 @@ export class LendingProviderManager {
 
         // Filter step 1: Only consider markets where available liquidty before reaching the kink in interest curve is greater than liquidity required
         if (liquidityToTargetUsage > fullyLeveragedLiquidityRequired) {
+          console.log(`[Lending Provider] Candidate market for ${tokenKey} on provider ${provider.id}: liquidityToTargetUsage=${liquidityToTargetUsage}, fullyLeveragedLiquidityRequired=${fullyLeveragedLiquidityRequired}, targetLtv=${targetLtv}, tradingLtv=${tradingLtv}`);
           candidates.push({
             provider,
             liquidityToTargetUsage,
@@ -1132,6 +1142,8 @@ export class LendingProviderManager {
             targetLtv,
             tradingLtv,
           });
+        } else {
+          console.log(`[Lending Provider] Rejected market for ${tokenKey} on provider ${provider.id}: insufficient liquidity (liquidityToTargetUsage=${liquidityToTargetUsage}, fullyLeveragedLiquidityRequired=${fullyLeveragedLiquidityRequired})`);
         }
       }
 
@@ -1140,6 +1152,10 @@ export class LendingProviderManager {
           `[Lending Provider] No pools left after liquidity filtering for ${tokenKey}`
         );
       }
+
+      candidates.forEach((c) => {
+        console.log(`[Lending Provider] Post-filter candidate for ${tokenKey} on provider ${c.provider.id}: liquidityToTargetUsage=${c.liquidityToTargetUsage}, fullyLeveragedLiquidityRequired=${c.fullyLeveragedLiquidityRequired}, targetLtv=${c.targetLtv}, tradingLtv=${c.tradingLtv}`);
+      });
 
       // Filter step 2: Select the market(s) with the highest trading LTV
       const maxLtv = Math.max(...candidates.map((c) => c.tradingLtv));
@@ -1169,9 +1185,9 @@ export class LendingProviderManager {
 
     console.log("[Earning Provider] Selecting best earning providers with position data:", positionData);
 
-    const netUsd = positionData.token0UsdNetBalance + positionData.token1UsdNetBalance;
+    const netUsd = positionData.token0TotalUsdNetBalance + positionData.token1TotalUsdNetBalance;
     if (netUsd == null || netUsd <= 0) {
-      throw new Error("[Earning Provider] Cannot select best providers with non-positive USD net balance");
+      throw new Error("[Earning Provider] Cannot select best providers with non-positive total USD net balance");
     }
 
     for (const tokenKey of tokens) {
@@ -1185,9 +1201,13 @@ export class LendingProviderManager {
         let tvlToken = null;
         let apy = null;
 
+        // Step 1: Fetch TVL and APY from all providers
         if (isAave) {
           const tokenInfo = provider.tokenData?.[tokenKey];
-          if (!tokenInfo) continue;
+          if (!tokenInfo) {
+            console.log("[Aave Earning] Missing token data for", tokenKey, "on provider", provider.id);
+            continue;
+          }
           // Aave totalSupply is already decimal adjusted
           tvlToken = Number(tokenInfo.totalSupply);
           apy = Number(tokenInfo.supplyApy ?? 0);
@@ -1210,17 +1230,20 @@ export class LendingProviderManager {
         }
 
         if (!Number.isFinite(tvlToken)) {
+          console.log("[Earning] Invalid TVL for provider", provider.id, "token", tokenKey, "TVL:", tvlToken, "APY:", apy);
           continue;
         }
 
         const tokenPrice = Number(positionData[`${tokenKey}UsdPrice`]);
         if (!Number.isFinite(tokenPrice) || tokenPrice <= 0) {
+          console.log("[Earning] Invalid token price for", tokenKey, "on provider", provider.id, "price:", tokenPrice);
           continue;
         }
 
         const tvlUsd = tvlToken * tokenPrice;
 
         if (!Number.isFinite(tvlUsd) || tvlUsd < netUsd * liquidityMultiplier) {
+          console.log("[Earning] Insufficient TVL USD for provider", provider.id, "token", tokenKey, "TVL USD:", tvlUsd);
           continue;
         }
 
@@ -1232,8 +1255,12 @@ export class LendingProviderManager {
       }
 
       if (!candidates.length) {
-        continue;
+        throw new Error("[Earning] No candidates found for " + tokenKey);
       }
+
+      candidates.forEach((c) => {
+        console.log(`[Earning Provider] Candidate for ${tokenKey} on provider ${c.provider.id}: TVL Token=${c.tvlToken}, TVL USD=${c.tvlUsd}, APY=${c.apy}`);
+      });
 
       const maxApy = Math.max(...candidates.map((c) => c.apy));
       const bestCandidate = candidates.find((c) => c.apy === maxApy);
@@ -1279,6 +1306,8 @@ export class LendingProviderManager {
           totals.token0.totalDebt += Number(position.token0.debtBalance ?? 0);
           totals.token0.totalAsset += Number(position.token0.assetBalance ?? 0);
           totals.token0.totalUsdNetBalance += Number(position.token0.usdNetBalance ?? 0);
+          // Use the first Usd price that appears.
+          // Warning: this is only used for calculating the initial net balance, and shouldn't be used for trading, because it depends on specific protocol's oracle.
           if (position.token0.usdPrice != null && totals.token0.usdPrice == null) {
             totals.token0.usdPrice = position.token0.usdPrice;
           }
@@ -1288,6 +1317,8 @@ export class LendingProviderManager {
           totals.token1.totalDebt += Number(position.token1.debtBalance ?? 0);
           totals.token1.totalAsset += Number(position.token1.assetBalance ?? 0);
           totals.token1.totalUsdNetBalance += Number(position.token1.usdNetBalance ?? 0);
+          // Use the first Usd price that appears.
+          // Warning: this is only used for calculating the initial net balance, and shouldn't be used for trading, because it depends on specific protocol's oracle.
           if (position.token1.usdPrice != null && totals.token1.usdPrice == null) {
             totals.token1.usdPrice = position.token1.usdPrice;
           }
@@ -1299,17 +1330,10 @@ export class LendingProviderManager {
       }
     }
 
-    const formatTotals = (tokenTotals) => ({
-      totalCollateral: tokenTotals.totalCollateral.toString(),
-      totalDebt: tokenTotals.totalDebt.toString(),
-      totalAsset: tokenTotals.totalAsset.toString(),
-      usdPrice: tokenTotals.usdPrice,
-    });
-
     return {
       positionsByProviderId,
-      token0: formatTotals(totals.token0),
-      token1: formatTotals(totals.token1),
+      token0: totals.token0,
+      token1: totals.token1,
     };
   }
 
