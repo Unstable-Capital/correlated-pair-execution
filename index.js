@@ -505,6 +505,7 @@ async function main() {
 
     // Single logger context with streams if provided
     await runWithLoggerContext({ prefix: pairPrefix, stream: mainLogStream, rpcStream, rpcErrStream, tradeStream }, async () => {
+      // Check user wallet positions first, which is required for `LendingProviderManager.build`
       let walletPosition;
       try {
         walletPosition = await checkWalletPosition({
@@ -517,6 +518,9 @@ async function main() {
       }
 
       try {
+        // `build` checks for all available markets and check user's positions in them
+        // because user position is needed to calculate the best lending/earning providers
+        // which `build` also selects.
         cfg.lendingProviderManager = await LendingProviderManager.build({
           chain: cfg.chain,
           tokenContracts: cfg.tokenContracts,
@@ -537,6 +541,7 @@ async function main() {
       }
 
       try {
+        // At this point, `checkPosition` will check user's position in the selected best markets only.
         cfg.positionData = await checkPosition({
           tokenContracts: cfg.tokenContracts,
           userAddress: cfg.signer.address,

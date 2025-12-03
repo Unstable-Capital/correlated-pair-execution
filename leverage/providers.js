@@ -829,8 +829,8 @@ function createMorphoLendingProvider({
 async function createMorphoLendingProviders({ chain, tokenContracts, morphoContract, safetyMarginPercent, targetNumTrades }) {
   const result = [];
   const chainNumericId = chainIds[chain];
-  if (!chainNumericId || chain !== "base") {
-    return result;
+  if (!chainNumericId) {
+    throw new Error(`[Lending] Unsupported chain for Morpho lending providers: ${chain}`);
   }
 
   const collateralSlots = ["token0", "token1"];
@@ -1008,6 +1008,12 @@ export class LendingProviderManager {
     walletPosition = null,
     userAddress = null,
   }) {
+    if (!walletPosition || !userAddress) {
+      throw new Error("[Lending Provider] Missing wallet position or user address for best provider computation");
+    }
+
+    // Here we return all available lending providers and all available earning providers.
+    // Only Morpho vault is filtered to at least $5000 TVL.
     const { providers, providerMap } =
       await buildProvidersList({
       chain,
@@ -1018,59 +1024,65 @@ export class LendingProviderManager {
       targetNumTrades,
     });
 
+    // At this point there's no best earning or lending providers selected.
     const manager = new LendingProviderManager({ providers, providerMap, tokenContracts });
 
-    if (walletPosition && userAddress) {
-      try {
-        const protocolSnapshot = await manager.checkProtocolPosition({
-          tokenContracts,
-          userAddress,
-        });
-        manager.positionMap = protocolSnapshot.positionsByProviderId;
+    try {
+      // Here we check the position of all available providers, because we need them to determine the best providers.
+      const protocolSnapshot = await manager.checkProtocolPosition({
+        tokenContracts,
+        userAddress,
+      });
+      // Position map will be updated as we execute trades
+      manager.positionMap = protocolSnapshot.positionsByProviderId;
 
-        const token0Totals = {
-          wallet: Number(walletPosition.token0WalletBalance ?? 0),
-          collateral: Number(protocolSnapshot.token0.totalCollateral ?? 0),
-          debt: Number(protocolSnapshot.token0.totalDebt ?? 0),
-          asset: Number(protocolSnapshot.token0.totalAsset ?? 0),
-        };
-        const token1Totals = {
-          wallet: Number(walletPosition.token1WalletBalance ?? 0),
-          collateral: Number(protocolSnapshot.token1.totalCollateral ?? 0),
-          debt: Number(protocolSnapshot.token1.totalDebt ?? 0),
-          asset: Number(protocolSnapshot.token1.totalAsset ?? 0),
-        };
-        console.log("[Lending Provider] Token totals:", { token0Totals, token1Totals });
-        const p0 = Number(protocolSnapshot.token0.usdPrice ?? 0);
-        const p1 = Number(protocolSnapshot.token1.usdPrice ?? 0);
-        console.log("[Lending Provider] Token prices:", { token0Usd: p0, token1Usd: p1 });
-        const net0 = token0Totals.wallet + token0Totals.collateral + token0Totals.asset - token0Totals.debt;
-        const net1 = token1Totals.wallet + token1Totals.collateral + token1Totals.asset - token1Totals.debt;
-        const positionData = {
-          ...walletPosition,
-          token0UsdPrice: p0,
-          token1UsdPrice: p1,
-          token0TotalUsdNetBalance: net0 * p0,
-          token1TotalUsdNetBalance: net1 * p1,
-        };
+      const token0Totals = {
+        wallet: Number(walletPosition.token0WalletBalance ?? 0),
+        collateral: Number(protocolSnapshot.token0.totalCollateral ?? 0),
+        debt: Number(protocolSnapshot.token0.totalDebt ?? 0),
+        asset: Number(protocolSnapshot.token0.totalAsset ?? 0),
+      };
+      const token1Totals = {
+        wallet: Number(walletPosition.token1WalletBalance ?? 0),
+        collateral: Number(protocolSnapshot.token1.totalCollateral ?? 0),
+        debt: Number(protocolSnapshot.token1.totalDebt ?? 0),
+        asset: Number(protocolSnapshot.token1.totalAsset ?? 0),
+      };
+      console.log("[Lending Provider] Token totals:", { token0Totals, token1Totals });
+      const p0 = Number(protocolSnapshot.token0.usdPrice ?? 0);
+      const p1 = Number(protocolSnapshot.token1.usdPrice ?? 0);
+      console.log("[Lending Provider] Token prices:", { token0Usd: p0, token1Usd: p1 });
+      const net0 = token0Totals.wallet + token0Totals.collateral + token0Totals.asset - token0Totals.debt;
+      const net1 = token1Totals.wallet + token1Totals.collateral + token1Totals.asset - token1Totals.debt;
+      const positionData = {
+        ...walletPosition,
+        token0UsdPrice: p0,
+        token1UsdPrice: p1,
+        token0TotalUsdNetBalance: net0 * p0,
+        token1TotalUsdNetBalance: net1 * p1,
+      };
 
-        const bestLending = manager.getBestLendingProviders({
-          positionData,
-        });
-        const bestEarning = manager.getBestEarningProviders({
-          positionData,
-        });
-        console.log("[Lending Provider] Best lending providers:", bestLending);
-        console.log("[Lending Provider] Best earning providers:", bestEarning);
-        manager.activeMarkets = {
-          bestLending,
-          bestEarning,
-        };
-      } catch (err) {
-        console.error("[Lending Provider] Failed to precompute best providers", err);
-      }
-    } else {
-      throw new Error("[Lending Provider] Missing wallet position or user address for best provider computation");
+      // Calculating best lending providers requires the following `positionData`:
+      // 1. Token USD price to calculate liquidity to target usage
+      // 2. User total USD net balance to calculate fully leveraged liquidity required
+      const bestLending = manager.getBestLendingProviders({
+        positionData,
+      });
+
+      // Calculating best earning providers requires the following `positionData`:
+      // 1. Token USD price to calculate TVL
+      // 2. User total USD net balance to calculate minimum required TVL (net balance times a multiplier)
+      const bestEarning = manager.getBestEarningProviders({
+        positionData,
+      });
+      console.log("[Lending Provider] Best lending providers:", bestLending);
+      console.log("[Lending Provider] Best earning providers:", bestEarning);
+      manager.activeMarkets = {
+        bestLending,
+        bestEarning,
+      };
+    } catch (err) {
+      console.error("[Lending Provider] Failed to precompute best providers", err);
     }
 
     return manager;
@@ -1284,10 +1296,10 @@ export class LendingProviderManager {
     };
 
     const ids = [
-      this.activeMarkets?.bestLending?.token0,
-      this.activeMarkets?.bestLending?.token1,
-      this.activeMarkets?.bestEarning?.token0,
-      this.activeMarkets?.bestEarning?.token1,
+      this.activeMarkets?.bestLending.token0,
+      this.activeMarkets?.bestLending.token1,
+      this.activeMarkets?.bestEarning.token0,
+      this.activeMarkets?.bestEarning.token1,
     ].filter(Boolean);
     // If activeMarkets is available, we only check the 4 active providers.
     // Otherwise check all available providers, which is the case when the program starts.
@@ -1302,6 +1314,7 @@ export class LendingProviderManager {
         console.log(`[Lending Provider] Fetched position for ${provider.id}:`, position);
 
         if (position.token0) {
+          // These need fallback to zero because some providers, e.g. Morpho vault, only have one token side.
           totals.token0.totalCollateral += Number(position.token0.collateralBalance ?? 0);
           totals.token0.totalDebt += Number(position.token0.debtBalance ?? 0);
           totals.token0.totalAsset += Number(position.token0.assetBalance ?? 0);
@@ -1309,10 +1322,11 @@ export class LendingProviderManager {
           // Use the first Usd price that appears.
           // Warning: this is only used for calculating the initial net balance, and shouldn't be used for trading, because it depends on specific protocol's oracle.
           if (position.token0.usdPrice != null && totals.token0.usdPrice == null) {
-            totals.token0.usdPrice = position.token0.usdPrice;
+            totals.token0.usdPrice = Number(position.token0.usdPrice);
           }
         }
         if (position.token1) {
+          // These need fallback to zero because some providers, e.g. Morpho vault, only have one token side.
           totals.token1.totalCollateral += Number(position.token1.collateralBalance ?? 0);
           totals.token1.totalDebt += Number(position.token1.debtBalance ?? 0);
           totals.token1.totalAsset += Number(position.token1.assetBalance ?? 0);
@@ -1320,7 +1334,7 @@ export class LendingProviderManager {
           // Use the first Usd price that appears.
           // Warning: this is only used for calculating the initial net balance, and shouldn't be used for trading, because it depends on specific protocol's oracle.
           if (position.token1.usdPrice != null && totals.token1.usdPrice == null) {
-            totals.token1.usdPrice = position.token1.usdPrice;
+            totals.token1.usdPrice = Number(position.token1.usdPrice);
           }
         }
 

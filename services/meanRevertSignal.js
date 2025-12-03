@@ -667,9 +667,8 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
     // If any action errors out, reset `config.positionData` so that next `executeMeanRevertSignal` call updates it
     config.positionData = null;
     // Just log error here because `executeMeanRevertSignal` is called in a loop
-    const msg = `[Mean Revert] Error in signal execution: ${error}`;
-    console.error(msg);
-    logTrade(msg);
+    console.error('[Mean Revert] Error in signal execution', error);
+    logTrade('[Mean Revert] Error in signal execution', error);
     return;
   }
 }

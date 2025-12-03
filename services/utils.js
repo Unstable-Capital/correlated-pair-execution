@@ -51,6 +51,10 @@ export async function checkPosition({ tokenContracts, userAddress, lendingProvid
   try {
     const result = await checkWalletPosition({ tokenContracts, userAddress });
 
+    // Do not use `protocolData.token[01].usdPrice` for calculating protocol balances, 
+    // because it's obtained from the first active provider's price, 
+    // which is only used at program start to estimate user total USD net balance, 
+    // and isn't suitable for our purpose of calculating protocol balance in `checkPosition`, when the program is already running.
     const protocolData = await lendingProviderManager.checkProtocolPosition({
       tokenContracts,
       userAddress,
@@ -59,50 +63,65 @@ export async function checkPosition({ tokenContracts, userAddress, lendingProvid
 
     const token0Totals = {
       wallet: Number(result.token0WalletBalance),
-      collateral: Number(protocolData.token0.totalCollateral ?? 0),
-      debt: Number(protocolData.token0.totalDebt ?? 0),
-      asset: Number(protocolData.token0.totalAsset ?? 0),
+      collateral: Number(protocolData.token0.totalCollateral),
+      debt: Number(protocolData.token0.totalDebt),
+      asset: Number(protocolData.token0.totalAsset),
+      net: 0,
+      usdNet: 0,
     };
     const token1Totals = {
       wallet: Number(result.token1WalletBalance),
-      collateral: Number(protocolData.token1.totalCollateral ?? 0),
-      debt: Number(protocolData.token1.totalDebt ?? 0),
-      asset: Number(protocolData.token1.totalAsset ?? 0),
+      collateral: Number(protocolData.token1.totalCollateral),
+      debt: Number(protocolData.token1.totalDebt),
+      asset: Number(protocolData.token1.totalAsset),
+      net: 0,
+      usdNet: 0,
     };
 
-    result.token0CollateralBalance = (protocolData.token0.totalCollateral ?? 0).toString();
-    result.token1CollateralBalance = (protocolData.token1.totalCollateral ?? 0).toString();
-    result.token0DebtBalance = (protocolData.token0.totalDebt ?? 0).toString();
-    result.token1DebtBalance = (protocolData.token1.totalDebt ?? 0).toString();
-    result.token0AssetBalance = (protocolData.token0.totalAsset ?? 0).toString();
-    result.token1AssetBalance = (protocolData.token1.totalAsset ?? 0).toString();
-    result.token0UsdPrice = protocolData.token0.usdPrice?.toString() || "0";
-    result.token1UsdPrice = protocolData.token1.usdPrice?.toString() || "0";
+    token0Totals.net = token0Totals.wallet + token0Totals.collateral + token0Totals.asset - token0Totals.debt;
+    token1Totals.net = token1Totals.wallet + token1Totals.collateral + token1Totals.asset - token1Totals.debt;
 
-    const net0 = token0Totals.wallet + token0Totals.collateral + token0Totals.asset - token0Totals.debt;
-    const net1 = token1Totals.wallet + token1Totals.collateral + token1Totals.asset - token1Totals.debt;
-    result.token0NetBalance = net0;
-    result.token1NetBalance = net1;
-    const p0 = Number(result.token0UsdPrice) || 0;
-    const p1 = Number(result.token1UsdPrice) || 0;
-    result.token0UsdNetBalance = net0 * p0;
-    result.token1UsdNetBalance = net1 * p1;
+    // `netUsd` contains:
+    // 1. protocol balance aggregated using different oracle prices of each provider
+    // 2. wallet balance converted to USD using the first active provider's oracle price (not ideal but acceptable for wallet balance)
+    token0Totals.usdNet = Number(protocolData.token0.totalUsdNetBalance) + token0Totals.wallet * Number(protocolData.token0.usdPrice);
+    token1Totals.usdNet = Number(protocolData.token1.totalUsdNetBalance) + token1Totals.wallet * Number(protocolData.token1.usdPrice);
     
-    const msg1 = `[Position Check] ${result.token0Symbol} NET: ${net0.toFixed(6)} ($${result.token0UsdNetBalance.toFixed(
+    const msg1 = `[Position Check] ${result.token0Symbol} NET: ${token0Totals.net.toFixed(6)} ($${token0Totals.usdNet.toFixed(
       2
-    )}) | wallet: ${result.token0WalletBalance} | collateral: ${result.token0CollateralBalance} | asset: ${result.token0AssetBalance} | debt: ${result.token0DebtBalance}`;
+    )}) | wallet: ${token0Totals.wallet} | collateral: ${token0Totals.collateral} | asset: ${token0Totals.asset} | debt: ${token0Totals.debt}`;
     logTrade(msg1);
     console.log(msg1);
 
-    const msg2 = `[Position Check] ${result.token1Symbol} NET: ${net1.toFixed(6)} ($${result.token1UsdNetBalance.toFixed(
+    const msg2 = `[Position Check] ${result.token1Symbol} NET: ${token1Totals.net.toFixed(6)} ($${token1Totals.usdNet.toFixed(
       2
-    )}) | wallet: ${result.token1WalletBalance} | collateral: ${result.token1CollateralBalance} | asset: ${result.token1AssetBalance} | debt: ${result.token1DebtBalance}`;
+    )}) | wallet: ${token1Totals.wallet} | collateral: ${token1Totals.collateral} | asset: ${token1Totals.asset} | debt: ${token1Totals.debt}`;
     logTrade(msg2);
     console.log(msg2);
-    result.tokenTotalUsdNetBalance = {
-      token0: result.token0UsdNetBalance,
-      token1: result.token1UsdNetBalance,
-    };
+
+    result.token0Totals = token0Totals;
+    result.token1Totals = token1Totals;
+
+    // Result layout:
+    // {
+    //   token0Symbol,
+    //   token1Symbol,
+    //   token0Decimals,
+    //   token1Decimals,
+    //   token0WalletBalance,
+    //   token1WalletBalance,
+    //   token0Address,
+    //   token1Address,
+    //   protocolPositionById: {
+    //     [activeProviderId]: {
+    //       token0: { usdPrice, collateral, debt, asset, net, usdNet },
+    //       token1: { usdPrice, collateral, debt, asset, net, usdNet },
+    //     },
+    //     ...
+    //   },
+    //   token0Totals: { wallet, collateral, debt, asset, net, usdNet },
+    //   token1Totals: { wallet, collateral, debt, asset, net, usdNet },
+    // }
 
     return result;
   } catch (error) {

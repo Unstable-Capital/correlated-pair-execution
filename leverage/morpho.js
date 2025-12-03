@@ -612,8 +612,8 @@ export async function loadMorphoVaults(assetAddress, chain) {
       return [];
     }
 
-    // Filter vault to at least $1000 TVL
-    const MIN_TVL_USD = 1000;
+    // Filter vault to at least $5000 TVL
+    const MIN_TVL_USD = 5000;
     const filteredVaults = [];
 
     for (const vault of vaults) {
