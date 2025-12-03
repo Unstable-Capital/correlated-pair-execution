@@ -6,34 +6,33 @@ import { parseWalletsFromEnv } from './wallets.js';
 
 export async function checkWalletPosition({ tokenContracts, userAddress }) {
   const result = {
-    // Basic token info (from cached metadata)
-    token0Symbol: tokenContracts.token0Symbol,
-    token1Symbol: tokenContracts.token1Symbol,
-    token0Decimals: Number(tokenContracts.token0Decimals),
-    token1Decimals: Number(tokenContracts.token1Decimals),
-
-    // Wallet balances (human-readable strings)
-    token0WalletBalance: "0",
-    token1WalletBalance: "0",
-
-    // Contract addresses for reference
-    token0Address: tokenContracts.token0.target,
-    token1Address: tokenContracts.token1.target,
+    token0: {
+      symbol: tokenContracts.token0Symbol,
+      decimals: Number(tokenContracts.token0Decimals),
+      address: tokenContracts.token0.target,
+      wallet: "0",
+    }, 
+    token1: {
+      symbol: tokenContracts.token1Symbol,
+      decimals: Number(tokenContracts.token1Decimals),
+      address: tokenContracts.token1.target,
+      wallet: "0",
+    },
   };
 
   try {
     const balance1 = await tokenContracts.token0.balanceOf(userAddress);
     const balance2 = await tokenContracts.token1.balanceOf(userAddress);
-    result.token0WalletBalance = ethers.formatUnits(balance1, result.token0Decimals);
-    result.token1WalletBalance = ethers.formatUnits(balance2, result.token1Decimals);
+    result.token0.wallet = Number(ethers.formatUnits(balance1, result.token0.decimals));
+    result.token1.wallet = Number(ethers.formatUnits(balance2, result.token1.decimals));
     return result;
   } catch (err) {
     throw new WalletBalanceError("[Position Check] Failed to fetch wallet balances", {
       cause: err,
       details: {
         userAddress,
-        token0Address: result.token0Address,
-        token1Address: result.token1Address,
+        token0Address: result.token0.address,
+        token1Address: result.token1.address,
       },
     });
   }
@@ -49,7 +48,7 @@ export async function checkWalletPosition({ tokenContracts, userAddress }) {
  */
 export async function checkPosition({ tokenContracts, userAddress, lendingProviderManager }) {
   try {
-    const result = await checkWalletPosition({ tokenContracts, userAddress });
+    const position = await checkWalletPosition({ tokenContracts, userAddress });
 
     // Do not use `protocolData.token[01].usdPrice` for calculating protocol balances, 
     // because it's obtained from the first active provider's price, 
@@ -59,71 +58,69 @@ export async function checkPosition({ tokenContracts, userAddress, lendingProvid
       tokenContracts,
       userAddress,
     });
-    result.protocolPositionById = protocolData.positionsByProviderId;
+    position.protocolPositionById = protocolData.positionsByProviderId;
 
-    const token0Totals = {
-      wallet: Number(result.token0WalletBalance),
-      collateral: Number(protocolData.total.token0.collateral),
-      debt: Number(protocolData.total.token0.debt),
-      asset: Number(protocolData.total.token0.asset),
-      net: 0,
-      usdNet: 0,
-    };
-    const token1Totals = {
-      wallet: Number(result.token1WalletBalance),
-      collateral: Number(protocolData.total.token1.collateral),
-      debt: Number(protocolData.total.token1.debt),
-      asset: Number(protocolData.total.token1.asset),
-      net: 0,
-      usdNet: 0,
-    };
-
-    token0Totals.net = token0Totals.wallet + token0Totals.collateral + token0Totals.asset - token0Totals.debt;
-    token1Totals.net = token1Totals.wallet + token1Totals.collateral + token1Totals.asset - token1Totals.debt;
-
-    // `netUsd` contains:
+    position.token0.collateral = Number(protocolData.total.token0.collateral);
+    position.token0.debt = Number(protocolData.total.token0.debt);
+    position.token0.asset = Number(protocolData.total.token0.asset);
+    position.token0.net = position.token0.wallet + position.token0.collateral + position.token0.asset - position.token0.debt;
+    // `usdNet` contains:
     // 1. protocol balance aggregated using different oracle prices of each provider
     // 2. wallet balance converted to USD using the first active provider's oracle price (not ideal but acceptable for wallet balance)
-    token0Totals.usdNet = Number(protocolData.total.token0.usdNet) + token0Totals.wallet * Number(protocolData.total.token0.usdPrice);
-    token1Totals.usdNet = Number(protocolData.total.token1.usdNet) + token1Totals.wallet * Number(protocolData.total.token1.usdPrice);
+    position.token0.usdNet = Number(protocolData.total.token0.usdNet) + position.token0.wallet * Number(protocolData.total.token0.usdPrice);
+
+    position.token1.collateral = Number(protocolData.total.token1.collateral);
+    position.token1.debt = Number(protocolData.total.token1.debt);
+    position.token1.asset = Number(protocolData.total.token1.asset);
+    position.token1.net = position.token1.wallet + position.token1.collateral + position.token1.asset - position.token1.debt;
+    position.token1.usdNet = Number(protocolData.total.token1.usdNet) + position.token1.wallet * Number(protocolData.total.token1.usdPrice);
     
-    const msg1 = `[Position Check] ${result.token0Symbol} NET: ${token0Totals.net.toFixed(6)} ($${token0Totals.usdNet.toFixed(
+    const msg1 = `[Position Check] ${position.token0.symbol} NET: ${position.token0.net.toFixed(6)} ($${position.token0.usdNet.toFixed(
       2
-    )}) | wallet: ${token0Totals.wallet} | collateral: ${token0Totals.collateral} | asset: ${token0Totals.asset} | debt: ${token0Totals.debt}`;
+    )}) | wallet: ${position.token0.wallet} | collateral: ${position.token0.collateral} | asset: ${position.token0.asset} | debt: ${position.token0.debt}`;
     logTrade(msg1);
     console.log(msg1);
 
-    const msg2 = `[Position Check] ${result.token1Symbol} NET: ${token1Totals.net.toFixed(6)} ($${token1Totals.usdNet.toFixed(
+    const msg2 = `[Position Check] ${position.token1.symbol} NET: ${position.token1.net.toFixed(6)} ($${position.token1.usdNet.toFixed(
       2
-    )}) | wallet: ${token1Totals.wallet} | collateral: ${token1Totals.collateral} | asset: ${token1Totals.asset} | debt: ${token1Totals.debt}`;
+    )}) | wallet: ${position.token1.wallet} | collateral: ${position.token1.collateral} | asset: ${position.token1.asset} | debt: ${position.token1.debt}`;
     logTrade(msg2);
     console.log(msg2);
 
-    result.token0Totals = token0Totals;
-    result.token1Totals = token1Totals;
-
-    // Result layout:
+    // position layout:
     // {
-    //   token0Symbol,
-    //   token1Symbol,
-    //   token0Decimals,
-    //   token1Decimals,
-    //   token0WalletBalance,
-    //   token1WalletBalance,
-    //   token0Address,
-    //   token1Address,
+    //   token0: {
+    //     symbol,
+    //     decimals,
+    //     address,
+    //     wallet,
+    //     collateral,
+    //     debt,
+    //     asset,
+    //     net,
+    //     usdNet
+    //   },
+    //   token1: {
+    //     symbol,
+    //     decimals,
+    //     address,
+    //     wallet,
+    //     collateral,
+    //     debt,
+    //     asset,
+    //     net,
+    //     usdNet
+    //   },
     //   protocolPositionById: {
     //     [activeProviderId]: {
     //       token0: { usdPrice, collateral, debt, asset, net, usdNet },
     //       token1: { usdPrice, collateral, debt, asset, net, usdNet },
     //     },
     //     ...
-    //   },
-    //   token0Totals: { wallet, collateral, debt, asset, net, usdNet },
-    //   token1Totals: { wallet, collateral, debt, asset, net, usdNet },
+    //   }
     // }
 
-    return result;
+    return position;
   } catch (error) {
     console.error('[Position Check] Error checking position');
     throw error;

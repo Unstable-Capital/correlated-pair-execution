@@ -1036,20 +1036,20 @@ export class LendingProviderManager {
       manager.positionMap = protocolSnapshot.positionsByProviderId;
 
       const token0Totals = {
-        wallet: Number(walletPosition.token0Wallet ?? 0),
-        collateral: Number(protocolSnapshot.total.token0.collateral ?? 0),
-        debt: Number(protocolSnapshot.total.token0.debt ?? 0),
-        asset: Number(protocolSnapshot.total.token0.asset ?? 0),
+        wallet: Number(walletPosition.token0.wallet),
+        collateral: Number(protocolSnapshot.total.token0.collateral),
+        debt: Number(protocolSnapshot.total.token0.debt),
+        asset: Number(protocolSnapshot.total.token0.asset),
       };
       const token1Totals = {
-        wallet: Number(walletPosition.token1Wallet ?? 0),
-        collateral: Number(protocolSnapshot.total.token1.collateral ?? 0),
-        debt: Number(protocolSnapshot.total.token1.debt ?? 0),
-        asset: Number(protocolSnapshot.total.token1.asset ?? 0),
+        wallet: Number(walletPosition.token1.wallet),
+        collateral: Number(protocolSnapshot.total.token1.collateral),
+        debt: Number(protocolSnapshot.total.token1.debt),
+        asset: Number(protocolSnapshot.total.token1.asset),
       };
       console.log("[Lending Provider] Token totals:", { token0Totals, token1Totals });
-      const p0 = Number(protocolSnapshot.total.token0.usdPrice ?? 0);
-      const p1 = Number(protocolSnapshot.total.token1.usdPrice ?? 0);
+      const p0 = Number(protocolSnapshot.total.token0.usdPrice);
+      const p1 = Number(protocolSnapshot.total.token1.usdPrice);
       console.log("[Lending Provider] Token prices:", { token0Usd: p0, token1Usd: p1 });
       const net0 = token0Totals.wallet + token0Totals.collateral + token0Totals.asset - token0Totals.debt;
       const net1 = token1Totals.wallet + token1Totals.collateral + token1Totals.asset - token1Totals.debt;
