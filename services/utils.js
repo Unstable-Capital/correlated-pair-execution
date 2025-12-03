@@ -63,17 +63,17 @@ export async function checkPosition({ tokenContracts, userAddress, lendingProvid
 
     const token0Totals = {
       wallet: Number(result.token0WalletBalance),
-      collateral: Number(protocolData.token0.totalCollateral),
-      debt: Number(protocolData.token0.totalDebt),
-      asset: Number(protocolData.token0.totalAsset),
+      collateral: Number(protocolData.total.token0.collateral),
+      debt: Number(protocolData.total.token0.debt),
+      asset: Number(protocolData.total.token0.asset),
       net: 0,
       usdNet: 0,
     };
     const token1Totals = {
       wallet: Number(result.token1WalletBalance),
-      collateral: Number(protocolData.token1.totalCollateral),
-      debt: Number(protocolData.token1.totalDebt),
-      asset: Number(protocolData.token1.totalAsset),
+      collateral: Number(protocolData.total.token1.collateral),
+      debt: Number(protocolData.total.token1.debt),
+      asset: Number(protocolData.total.token1.asset),
       net: 0,
       usdNet: 0,
     };
@@ -84,8 +84,8 @@ export async function checkPosition({ tokenContracts, userAddress, lendingProvid
     // `netUsd` contains:
     // 1. protocol balance aggregated using different oracle prices of each provider
     // 2. wallet balance converted to USD using the first active provider's oracle price (not ideal but acceptable for wallet balance)
-    token0Totals.usdNet = Number(protocolData.token0.totalUsdNetBalance) + token0Totals.wallet * Number(protocolData.token0.usdPrice);
-    token1Totals.usdNet = Number(protocolData.token1.totalUsdNetBalance) + token1Totals.wallet * Number(protocolData.token1.usdPrice);
+    token0Totals.usdNet = Number(protocolData.total.token0.usdNet) + token0Totals.wallet * Number(protocolData.total.token0.usdPrice);
+    token1Totals.usdNet = Number(protocolData.total.token1.usdNet) + token1Totals.wallet * Number(protocolData.total.token1.usdPrice);
     
     const msg1 = `[Position Check] ${result.token0Symbol} NET: ${token0Totals.net.toFixed(6)} ($${token0Totals.usdNet.toFixed(
       2

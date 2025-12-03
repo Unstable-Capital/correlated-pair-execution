@@ -183,19 +183,19 @@ class AaveProvider extends BaseProvider {
       return {
         token0: {
           usdPrice: token0Usd,
-          collateralBalance: token0Collateral,
-          debtBalance: token0Debt,
-          assetBalance: "0",
-          netBalance: token0Net,
-          usdNetBalance: token0UsdNet,
+          collateral: token0Collateral,
+          debt: token0Debt,
+          asset: "0",
+          net: token0Net,
+          usdNet: token0UsdNet,
         },
         token1: {
           usdPrice: token1Usd,
-          collateralBalance: token1Collateral,
-          debtBalance: token1Debt,
-          assetBalance: "0",
-          netBalance: token1Net,
-          usdNetBalance: token1UsdNet,
+          collateral: token1Collateral,
+          debt: token1Debt,
+          asset: "0",
+          net: token1Net,
+          usdNet: token1UsdNet,
         },
       };
     } catch (err) {
@@ -393,19 +393,19 @@ class MorphoLendingProvider extends BaseProvider {
       return {
         token0: {
           usdPrice: "0",
-          collateralBalance: "0",
-          debtBalance: "0",
-          assetBalance: "0",
-          netBalance: "0",
-          usdNetBalance: "0",
+          collateral: "0",
+          debt: "0",
+          asset: "0",
+          net: "0",
+          usdNet: "0",
         },
         token1: {
           usdPrice: "0",
-          collateralBalance: "0",
-          debtBalance: "0",
-          assetBalance: "0",
-          netBalance: "0",
-          usdNetBalance: "0",
+          collateral: "0",
+          debt: "0",
+          asset: "0",
+          net: "0",
+          usdNet: "0",
         },
       };
     }
@@ -464,19 +464,19 @@ class MorphoLendingProvider extends BaseProvider {
     return {
       token0: {
         usdPrice: token0Usd,
-        collateralBalance: token0Collateral,
-        debtBalance: token0Debt,
-        assetBalance: "0",
-        netBalance: token0Net,
-        usdNetBalance: token0UsdNet,
+        collateral: token0Collateral,
+        debt: token0Debt,
+        asset: "0",
+        net: token0Net,
+        usdNet: token0UsdNet,
       },
       token1: {
         usdPrice: token1Usd,
-        collateralBalance: token1Collateral,
-        debtBalance: token1Debt,
-        assetBalance: "0",
-        netBalance: token1Net,
-        usdNetBalance: token1UsdNet,
+        collateral: token1Collateral,
+        debt: token1Debt,
+        asset: "0",
+        net: token1Net,
+        usdNet: token1UsdNet,
       },
     };
   }
@@ -624,36 +624,35 @@ class MorphoEarningProvider extends BaseProvider {
       throw new Error("[Morpho Earning] assetSlot missing on provider");
     }
 
-    const asset = this.vault.asset || {};
+    const assetInfo = this.vault.asset || {};
     const userPosition = await fetchMorphoVaultUserPosition(
       this.chainNumericId,
       this.vault.address,
       userAddress
     );
     const rawAssets = userPosition?.state?.assets ?? "0";
-    const decimals = asset.decimals ?? 18;
-    const assetBalance = Number(ethers.formatUnits(BigInt(rawAssets), decimals));
-    const usdPrice = asset.oraclePriceUsd ?? asset.priceUsd ?? "0";
-    const netBalance = assetBalance.toString();
-    const usdNetBalance = (assetBalance * Number(usdPrice)).toString();
-    const symbol = asset.symbol || this.assetSymbol || this.assetSlot;
-
+    const decimals = assetInfo.decimals ?? 18;
+    const asset = Number(ethers.formatUnits(BigInt(rawAssets), decimals));
+    const usdPrice = assetInfo.oraclePriceUsd ?? assetInfo.priceUsd ?? "0";
+    const net = asset.toString();
+    const usdNet = (asset * Number(usdPrice)).toString();
+    const symbol = assetInfo.symbol || this.assetSymbol || this.assetSlot;
     logProviderTokenPosition(this.id, symbol, {
       wallet: "0",
       collateral: "0",
-      asset: assetBalance.toString(),
+      asset: asset.toString(),
       debt: "0",
-      net: netBalance,
-      usdNet: usdNetBalance,
+      net: net,
+      usdNet: usdNet,
     });
 
     return {
       [this.assetSlot]: {
-        collateralBalance: "0",
-        debtBalance: "0",
-        assetBalance: assetBalance.toString(),
-        netBalance,
-        usdNetBalance,
+        collateral: "0",
+        debt: "0",
+        asset: asset.toString(),
+        net,
+        usdNet,
         usdPrice,
       },
     };
@@ -1037,20 +1036,20 @@ export class LendingProviderManager {
       manager.positionMap = protocolSnapshot.positionsByProviderId;
 
       const token0Totals = {
-        wallet: Number(walletPosition.token0WalletBalance ?? 0),
-        collateral: Number(protocolSnapshot.token0.totalCollateral ?? 0),
-        debt: Number(protocolSnapshot.token0.totalDebt ?? 0),
-        asset: Number(protocolSnapshot.token0.totalAsset ?? 0),
+        wallet: Number(walletPosition.token0Wallet ?? 0),
+        collateral: Number(protocolSnapshot.total.token0.collateral ?? 0),
+        debt: Number(protocolSnapshot.total.token0.debt ?? 0),
+        asset: Number(protocolSnapshot.total.token0.asset ?? 0),
       };
       const token1Totals = {
-        wallet: Number(walletPosition.token1WalletBalance ?? 0),
-        collateral: Number(protocolSnapshot.token1.totalCollateral ?? 0),
-        debt: Number(protocolSnapshot.token1.totalDebt ?? 0),
-        asset: Number(protocolSnapshot.token1.totalAsset ?? 0),
+        wallet: Number(walletPosition.token1Wallet ?? 0),
+        collateral: Number(protocolSnapshot.total.token1.collateral ?? 0),
+        debt: Number(protocolSnapshot.total.token1.debt ?? 0),
+        asset: Number(protocolSnapshot.total.token1.asset ?? 0),
       };
       console.log("[Lending Provider] Token totals:", { token0Totals, token1Totals });
-      const p0 = Number(protocolSnapshot.token0.usdPrice ?? 0);
-      const p1 = Number(protocolSnapshot.token1.usdPrice ?? 0);
+      const p0 = Number(protocolSnapshot.total.token0.usdPrice ?? 0);
+      const p1 = Number(protocolSnapshot.total.token1.usdPrice ?? 0);
       console.log("[Lending Provider] Token prices:", { token0Usd: p0, token1Usd: p1 });
       const net0 = token0Totals.wallet + token0Totals.collateral + token0Totals.asset - token0Totals.debt;
       const net1 = token1Totals.wallet + token1Totals.collateral + token1Totals.asset - token1Totals.debt;
@@ -1058,8 +1057,8 @@ export class LendingProviderManager {
         ...walletPosition,
         token0UsdPrice: p0,
         token1UsdPrice: p1,
-        token0TotalUsdNetBalance: net0 * p0,
-        token1TotalUsdNetBalance: net1 * p1,
+        token0TotalUsdNet: net0 * p0,
+        token1TotalUsdNet: net1 * p1,
       };
 
       // Calculating best lending providers requires the following `positionData`:
@@ -1113,8 +1112,8 @@ export class LendingProviderManager {
   }
 
   getBestLendingProviders({ positionData }) {
-    const netBalanceUsd = positionData.token0TotalUsdNetBalance + positionData.token1TotalUsdNetBalance;
-    if (netBalanceUsd <= 0) {
+    const netUsd = positionData.token0TotalUsdNet + positionData.token1TotalUsdNet;
+    if (netUsd <= 0) {
       throw new Error("[Lending Provider] Cannot select best providers with non-positive USD net balance");
     }
 
@@ -1142,7 +1141,7 @@ export class LendingProviderManager {
 
         const leverageRatio = 1 / (1 - targetLtv);
         const fullyLeveragedLiquidityRequired =
-          netBalanceUsd * leverageRatio;
+          netUsd * leverageRatio;
 
         // Filter step 1: Only consider markets where available liquidty before reaching the kink in interest curve is greater than liquidity required
         if (liquidityToTargetUsage > fullyLeveragedLiquidityRequired) {
@@ -1197,7 +1196,7 @@ export class LendingProviderManager {
 
     console.log("[Earning Provider] Selecting best earning providers with position data:", positionData);
 
-    const netUsd = positionData.token0TotalUsdNetBalance + positionData.token1TotalUsdNetBalance;
+    const netUsd = positionData.token0TotalUsdNet + positionData.token1TotalUsdNet;
     if (netUsd == null || netUsd <= 0) {
       throw new Error("[Earning Provider] Cannot select best providers with non-positive total USD net balance");
     }
@@ -1290,9 +1289,9 @@ export class LendingProviderManager {
 
   async checkProtocolPosition({ tokenContracts, userAddress }) {
     const positionsByProviderId = {};
-    const totals = {
-      token0: { totalCollateral: 0, totalDebt: 0, totalAsset: 0, totalUsdNetBalance: 0, usdPrice: null },
-      token1: { totalCollateral: 0, totalDebt: 0, totalAsset: 0, totalUsdNetBalance: 0, usdPrice: null },
+    const total = {
+      token0: { collateral: 0, debt: 0, asset: 0, usdNet: 0, usdPrice: null },
+      token1: { collateral: 0, debt: 0, asset: 0, usdNet: 0, usdPrice: null },
     };
 
     const ids = [
@@ -1315,30 +1314,30 @@ export class LendingProviderManager {
 
         if (position.token0) {
           // These need fallback to zero because some providers, e.g. Morpho vault, only have one token side.
-          totals.token0.totalCollateral += Number(position.token0.collateralBalance ?? 0);
-          totals.token0.totalDebt += Number(position.token0.debtBalance ?? 0);
-          totals.token0.totalAsset += Number(position.token0.assetBalance ?? 0);
-          totals.token0.totalUsdNetBalance += Number(position.token0.usdNetBalance ?? 0);
+          total.token0.collateral += Number(position.token0.collateral ?? 0);
+          total.token0.debt += Number(position.token0.debt ?? 0);
+          total.token0.asset += Number(position.token0.asset ?? 0);
+          total.token0.usdNet += Number(position.token0.usdNet ?? 0);
           // Use the first Usd price that appears.
           // Warning: this is only used for calculating the initial net balance, and shouldn't be used for trading, because it depends on specific protocol's oracle.
-          if (position.token0.usdPrice != null && totals.token0.usdPrice == null) {
-            totals.token0.usdPrice = Number(position.token0.usdPrice);
+          if (position.token0.usdPrice != null && total.token0.usdPrice == null) {
+            total.token0.usdPrice = Number(position.token0.usdPrice);
           }
         }
         if (position.token1) {
           // These need fallback to zero because some providers, e.g. Morpho vault, only have one token side.
-          totals.token1.totalCollateral += Number(position.token1.collateralBalance ?? 0);
-          totals.token1.totalDebt += Number(position.token1.debtBalance ?? 0);
-          totals.token1.totalAsset += Number(position.token1.assetBalance ?? 0);
-          totals.token1.totalUsdNetBalance += Number(position.token1.usdNetBalance ?? 0);
+          total.token1.collateral += Number(position.token1.collateral ?? 0);
+          total.token1.debt += Number(position.token1.debt ?? 0);
+          total.token1.asset += Number(position.token1.asset ?? 0);
+          total.token1.usdNet += Number(position.token1.usdNet ?? 0);
           // Use the first Usd price that appears.
           // Warning: this is only used for calculating the initial net balance, and shouldn't be used for trading, because it depends on specific protocol's oracle.
-          if (position.token1.usdPrice != null && totals.token1.usdPrice == null) {
-            totals.token1.usdPrice = Number(position.token1.usdPrice);
+          if (position.token1.usdPrice != null && total.token1.usdPrice == null) {
+            total.token1.usdPrice = Number(position.token1.usdPrice);
           }
         }
 
-        console.log(`[Lending Provider] Updated totals after ${provider.id}:`, totals);
+        console.log(`[Lending Provider] Updated totals after ${provider.id}:`, total);
       } catch (err) {
         console.error(`[Lending Provider] Failed to fetch position for ${provider.id}`, err);
       }
@@ -1346,8 +1345,7 @@ export class LendingProviderManager {
 
     return {
       positionsByProviderId,
-      token0: totals.token0,
-      token1: totals.token1,
+      total,
     };
   }
 
