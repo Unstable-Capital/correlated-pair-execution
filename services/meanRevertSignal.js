@@ -4,19 +4,15 @@ import fs from 'fs';
 import { leverage, deleverage } from '../leverage/common.js';
 import { checkPosition } from './utils.js';
 import { logTrade } from './logger.js';
+import { LendingProviderManager } from '../leverage/providers.js';
 
 // Enums for type safety and consistency
 export const Position = {
-  // Valid positions
-  TOKEN0: 'TOKEN0',
-  TOKEN0_FULLY_LEVERAGED: 'TOKEN0_FULLY_LEVERAGED',
-  TOKEN0_SUPPLY: 'TOKEN0_SUPPLY',
-  TOKEN1: 'TOKEN1', 
-  TOKEN1_FULLY_LEVERAGED: 'TOKEN1_FULLY_LEVERAGED',
-  TOKEN1_SUPPLY: 'TOKEN1_SUPPLY',
-  NEUTRAL: 'NEUTRAL',
+  // Multi market error position to correct back to valid ones
+  MULTI_MARKET: 'MULTI_MARKET',
 
-  // Error positions to correct back to valid ones
+  // Single market error positions to correct back to valid ones
+  // Should be returned after we check for multi markets
   BOTH_DEBT_BOTH_COLLATERAL: 'BOTH_DEBT_BOTH_COLLATERAL',
   BOTH_DEBT_TOKEN0_COLLATERAL: 'BOTH_DEBT_TOKEN0_COLLATERAL',
   BOTH_DEBT_TOKEN1_COLLATERAL: 'BOTH_DEBT_TOKEN1_COLLATERAL',
@@ -28,6 +24,16 @@ export const Position = {
 
   TOKEN0_COLLATERAL_AND_DEBT: 'TOKEN0_COLLATERAL_AND_DEBT',
   TOKEN1_COLLATERAL_AND_DEBT: 'TOKEN1_COLLATERAL_AND_DEBT',
+
+  // Valid positions
+  // Should be returned after we check for single market error positions
+  TOKEN0: 'TOKEN0',
+  TOKEN0_FULLY_LEVERAGED: 'TOKEN0_FULLY_LEVERAGED',
+  TOKEN0_SUPPLY: 'TOKEN0_SUPPLY',
+  TOKEN1: 'TOKEN1', 
+  TOKEN1_FULLY_LEVERAGED: 'TOKEN1_FULLY_LEVERAGED',
+  TOKEN1_SUPPLY: 'TOKEN1_SUPPLY',
+  NEUTRAL: 'NEUTRAL',
 };
 
 export const Signal = {
@@ -53,14 +59,33 @@ let entryRatio = null; // ratio at entry (for Lido mode) or price at entry (for 
 /**
  * Determine position based on net token balances (wallet + collateral - debt) in USD value
  * @param {Object} positionData - Object containing token balances, Aave data, and oracle prices
- * @param {number} token0TargetLTV - Target LTV for token0 position
- * @param {number} token1TargetLTV - Target LTV for token1 position
+ * @param {number} token0TargetLTV - Target LTV for token0 position for the active lending market
+ * @param {number} token1TargetLTV - Target LTV for token1 position for the active lending market
+ * @param {LendingProviderManager} lendingProviderManager - Lending provider instance and metadata
  * @returns {string} - Position enum value
  * @throws {Error} - If unable to determine position due to invalid data
  */
-function determinePosition(positionData, token0TargetLTV, token1TargetLTV) {
+function determinePosition(positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager) {
   try {
-    // ERROR SCENARIOS
+    // MULTI MARKET ERROR SCENARIOS
+    const multiMarketPosition = lendingProviderManager.getMultiMarketPosition();
+    console.log(`[Position] Multi-market position check: ${multiMarketPosition}`);
+
+    // const providerMap = lendingProviderManager.providerMap;
+    // const bestMarkets = lendingProviderManager.bestMarkets;
+    // Assign 4 active market positions by looking up their provider ids
+    // position.protocolPositionById = positionsByProviderId;
+    // position.token0.earningPosition = providerMap[bestMarkets.bestEarning.token0.id].position;
+    // position.token0.lendingPosition = providerMap[bestMarkets.bestLending.token0.id].position;
+    // position.token1.earningPosition = providerMap[bestMarkets.bestEarning.token1.id].position;
+    // position.token1.lendingPosition = providerMap[bestMarkets.bestLending.token1.id].position;
+    // if (!position.token0.earningPosition || !position.token0.lendingPosition || !position.token1.earningPosition || !position.token1.lendingPosition) {
+    //   throw new Error('[Position Check] Missing at least one of four active market positions in protocol data');
+    // }
+
+    // Need to account for Aave with both lending supply and earning positions on the same market and the same amount
+
+    // SINGLE MARKET ERROR SCENARIOS
     // Net balances: wallet + collateral - debt
     const token0NetBalance = positionData.token0NetBalance;
     const token1NetBalance = positionData.token1NetBalance;
@@ -496,7 +521,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         lendingProviderManager,
       });
     }
-    position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
+    position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
     const signal = determineSignal(thresholdHigh, thresholdLow, mu, currentValue);
     const action = determineAction(position, signal);
 
@@ -535,7 +560,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
             userAddress: signer.address,
             lendingProviderManager,
           });
-          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
+          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
           
           console.log(`[Mean Revert] Position after token0 leverage: ${position}`);
         } catch (error) {
@@ -570,7 +595,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
             userAddress: signer.address,
             lendingProviderManager,
           });
-          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
+          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
           
           console.log(`[Mean Revert] Position after token1 leverage: ${position}`);
         } catch (error) {
@@ -606,7 +631,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
             userAddress: signer.address,
             lendingProviderManager,
           });
-          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
+          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
           
           console.log(`[Mean Revert] Position after token0 deleverage: ${position}`);
         } catch (error) {
@@ -642,7 +667,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
             userAddress: signer.address,
             lendingProviderManager,
           });
-          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV);
+          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
           
           console.log(`[Mean Revert] Position after token1 deleverage: ${position}`);
         } catch (error) {

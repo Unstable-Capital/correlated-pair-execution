@@ -531,9 +531,9 @@ async function main() {
           walletPosition,
           userAddress: cfg.signer.address,
         });
-        const availableProviders = cfg.lendingProviderManager.availableMarkets
-          .map((p) => p.id)
-          .join(', ');
+          const availableProviders = Object.values(cfg.lendingProviderManager.providerMap)
+            .map((p) => p.id)
+            .join(', ');
         console.log(`[Main] Lending providers available: ${availableProviders || 'none'}`);
       } catch (error) {
         console.error('[Main] Failed to initialize lending providers:', error);

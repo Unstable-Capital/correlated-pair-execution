@@ -3,6 +3,7 @@ import { ethers, JsonRpcProvider, Wallet } from 'ethers';
 import { rpcUrl } from '../config/rpcConfig.js';
 import { logTrade } from './logger.js';
 import { parseWalletsFromEnv } from './wallets.js';
+import { LendingProviderManager } from '../leverage/providers.js';
 
 export async function checkWalletPosition({ tokenContracts, userAddress }) {
   const result = {
@@ -43,37 +44,86 @@ export async function checkWalletPosition({ tokenContracts, userAddress }) {
  * @param {Object} params
  * @param {Object} params.tokenContracts - Object containing token contracts and metadata
  * @param {string} params.userAddress - User address to check
- * @param {Object} params.lendingProviderManager - Lending provider instance and metadata
- * @returns {Promise<Object>} Position data with balances, Aave data, and oracle prices
+ * @param {LendingProviderManager} params.lendingProviderManager - Lending provider instance and metadata
+ * @returns {Promise<{
+ *   token0: {
+ *     symbol: string,
+ *     decimals: number,
+ *     address: string,
+ *     wallet: number,
+ *     collateral: number,
+ *     debt: number,
+ *     asset: number,
+ *     net: number,
+ *     usdNet: number,
+ *     earningPosition: {
+ *       token0: { usdPrice: string, collateral: string, debt: string, asset: string, net: string, usdNet: string },
+ *     },
+ *     lendingPosition: {
+ *       token0: { usdPrice: string, collateral: string, debt: string, asset: string, net: string, usdNet: string },
+ *       token1: { usdPrice: string, collateral: string, debt: string, asset: string, net: string, usdNet: string }
+ *     },
+ *   },
+ *   token1: {
+ *     symbol: string,
+ *     decimals: number,
+ *     address: string,
+ *     wallet: number,
+ *     collateral: number,
+ *     debt: number,
+ *     asset: number,
+ *     net: number,
+ *     usdNet: number,
+ *     earningPosition: {
+ *       token1: { usdPrice: string, collateral: string, debt: string, asset: string, net: string, usdNet: string }
+ *     },
+ *     lendingPosition: {
+ *       token0: { usdPrice: string, collateral: string, debt: string, asset: string, net: string, usdNet: string },
+ *       token1: { usdPrice: string, collateral: string, debt: string, asset: string, net: string, usdNet: string }
+ *     },
+ *   },
+ * }>} Position data with balances, provider snapshots, and USD valuations.
  */
 export async function checkPosition({ tokenContracts, userAddress, lendingProviderManager }) {
   try {
+    // LendingProviderManager should already selected the best markets at this point,
+    // so this function should be called with 4 and only 4 active providers.
+    if (!lendingProviderManager.bestMarkets?.bestLending?.token0?.id || 
+        !lendingProviderManager.bestMarkets?.bestLending?.token1?.id ||
+        !lendingProviderManager.bestMarkets?.bestEarning?.token0?.id ||
+        !lendingProviderManager.bestMarkets?.bestEarning?.token1?.id
+    ) {
+      throw new Error('[Position Check] missing at least one of four active markets in LendingProviderManager');
+    }
+
     const position = await checkWalletPosition({ tokenContracts, userAddress });
 
-    // Do not use `protocolData.token[01].usdPrice` for calculating protocol balances, 
+    // Do not use `total.token[01].usdPrice` for calculating protocol balances, 
     // because it's obtained from the first active provider's price, 
     // which is only used at program start to estimate user total USD net balance, 
     // and isn't suitable for our purpose of calculating protocol balance in `checkPosition`, when the program is already running.
-    const protocolData = await lendingProviderManager.checkProtocolPosition({
+    await lendingProviderManager.checkProtocolPosition({
       tokenContracts,
       userAddress,
     });
-    position.protocolPositionById = protocolData.positionsByProviderId;
 
-    position.token0.collateral = Number(protocolData.total.token0.collateral);
-    position.token0.debt = Number(protocolData.total.token0.debt);
-    position.token0.asset = Number(protocolData.total.token0.asset);
+    // Aggregate provider and wallet positions
+    // Position by provider is stored in the `lendingProviderManager.providerMap`
+    const total = lendingProviderManager.totalPosition;
+    position.token0.collateral = Number(total.token0.collateral);
+    position.token0.debt = Number(total.token0.debt);
+    position.token0.asset = Number(total.token0.asset);
     position.token0.net = position.token0.wallet + position.token0.collateral + position.token0.asset - position.token0.debt;
     // `usdNet` contains:
     // 1. protocol balance aggregated using different oracle prices of each provider
     // 2. wallet balance converted to USD using the first active provider's oracle price (not ideal but acceptable for wallet balance)
-    position.token0.usdNet = Number(protocolData.total.token0.usdNet) + position.token0.wallet * Number(protocolData.total.token0.usdPrice);
+    position.token0.usdNet = Number(total.token0.usdNet) + position.token0.wallet * Number(total.token0.usdPrice);
 
-    position.token1.collateral = Number(protocolData.total.token1.collateral);
-    position.token1.debt = Number(protocolData.total.token1.debt);
-    position.token1.asset = Number(protocolData.total.token1.asset);
+    position.token1.collateral = Number(total.token1.collateral);
+    position.token1.debt = Number(total.token1.debt);
+    position.token1.asset = Number(total.token1.asset);
     position.token1.net = position.token1.wallet + position.token1.collateral + position.token1.asset - position.token1.debt;
-    position.token1.usdNet = Number(protocolData.total.token1.usdNet) + position.token1.wallet * Number(protocolData.total.token1.usdPrice);
+    position.token1.usdNet = Number(total.token1.usdNet) + position.token1.wallet * Number(total.token1.usdPrice);
     
     const msg1 = `[Position Check] ${position.token0.symbol} NET: ${position.token0.net.toFixed(6)} ($${position.token0.usdNet.toFixed(
       2
@@ -86,39 +136,6 @@ export async function checkPosition({ tokenContracts, userAddress, lendingProvid
     )}) | wallet: ${position.token1.wallet} | collateral: ${position.token1.collateral} | asset: ${position.token1.asset} | debt: ${position.token1.debt}`;
     logTrade(msg2);
     console.log(msg2);
-
-    // position layout:
-    // {
-    //   token0: {
-    //     symbol,
-    //     decimals,
-    //     address,
-    //     wallet,
-    //     collateral,
-    //     debt,
-    //     asset,
-    //     net,
-    //     usdNet
-    //   },
-    //   token1: {
-    //     symbol,
-    //     decimals,
-    //     address,
-    //     wallet,
-    //     collateral,
-    //     debt,
-    //     asset,
-    //     net,
-    //     usdNet
-    //   },
-    //   protocolPositionById: {
-    //     [activeProviderId]: {
-    //       token0: { usdPrice, collateral, debt, asset, net, usdNet },
-    //       token1: { usdPrice, collateral, debt, asset, net, usdNet },
-    //     },
-    //     ...
-    //   }
-    // }
 
     return position;
   } catch (error) {

@@ -25,6 +25,26 @@ class BaseProvider {
   async fetchProtocolPosition() {
     throw new Error("fetchProtocolPosition must be implemented");
   }
+
+  hasNonZeroPosition() {
+    if (!this.position) {
+      throw new Error("Provider position not fetched yet");
+    }
+    const hasNonZero = (value, key = null) => {
+      if (key === "usdPrice") {
+        return false;
+      }
+      if (value == null) {
+        return false;
+      }
+      if (typeof value === "object") {
+        return Object.entries(value).some(([childKey, childValue]) => hasNonZero(childValue, childKey));
+      }
+      const numeric = Number(value);
+      return Number.isFinite(numeric) && numeric !== 0;
+    };
+    return hasNonZero(this.position);
+  }
 }
 
 function logProviderTokenPosition(providerId, tokenSymbol, { wallet = "0", collateral = "0", asset = "0", debt = "0", net, usdNet }) {
@@ -632,28 +652,27 @@ class MorphoEarningProvider extends BaseProvider {
     );
     const rawAssets = userPosition?.state?.assets ?? "0";
     const decimals = assetInfo.decimals ?? 18;
-    const asset = Number(ethers.formatUnits(BigInt(rawAssets), decimals));
+    const asset = ethers.formatUnits(BigInt(rawAssets), decimals);
     const usdPrice = assetInfo.oraclePriceUsd ?? assetInfo.priceUsd ?? "0";
-    const net = asset.toString();
-    const usdNet = (asset * Number(usdPrice)).toString();
+    const usdNet = (Number(asset) * Number(usdPrice)).toString();
     const symbol = assetInfo.symbol || this.assetSymbol || this.assetSlot;
     logProviderTokenPosition(this.id, symbol, {
-      wallet: "0",
+      usdPrice,
       collateral: "0",
-      asset: asset.toString(),
       debt: "0",
-      net: net,
-      usdNet: usdNet,
+      asset,
+      net: asset,
+      usdNet,
     });
 
     return {
       [this.assetSlot]: {
+        usdPrice,
         collateral: "0",
         debt: "0",
-        asset: asset.toString(),
-        net,
+        asset,
+        net: asset,
         usdNet,
-        usdPrice,
       },
     };
   }
@@ -943,7 +962,6 @@ async function buildProvidersList({
   roundingMarginPercent,
   targetNumTrades,
 }) {
-  const providers = [];
   const providerMap = {};
 
   const aaveProvider = await createAaveProvider({
@@ -954,7 +972,6 @@ async function buildProvidersList({
     roundingMarginPercent,
     targetNumTrades,
   });
-  providers.push(aaveProvider);
   providerMap[aaveProvider.id] = aaveProvider;
 
   const morphoContract = createMorphoBlueContract(chain, signingWallet);
@@ -966,7 +983,6 @@ async function buildProvidersList({
     targetNumTrades,
   });
   for (const provider of morphoProviders) {
-    providers.push(provider);
     providerMap[provider.id] = provider;
   }
 
@@ -975,25 +991,31 @@ async function buildProvidersList({
     tokenContracts,
   });
   for (const provider of morphoVaultProviders) {
-    providers.push(provider);
     providerMap[provider.id] = provider;
   }
 
-  return {
-    providers,
-    providerMap,
-  };
+  return providerMap;
 }
 
+// Enum returned along side `Position.MULTI_MARKET` to indicate which markets have position
+// Returned as a vector of unique `Market` enums by `determinePosition`
+export const MultiMarketPosition = {
+  TOKEN0_LEND: 'TOKEN0_LEND',
+  TOKEN1_LEND: 'TOKEN1_LEND',
+  TOKEN0_EARN: 'TOKEN0_EARN',
+  TOKEN1_EARN: 'TOKEN1_EARN',
+};
+
 export class LendingProviderManager {
-  constructor({ providers, providerMap, bestLending = {}, bestEarning = {}, tokenContracts }) {
-    this.availableMarkets = providers;
+  constructor({ providerMap, bestLending = {}, bestEarning = {}, tokenContracts }) {
     this.providerMap = providerMap;
-    this.activeMarkets = {
+    this.bestMarkets = {
       bestLending,
       bestEarning,
     };
+    this.nonZeroMarketIds = [];
     this.tokenContracts = tokenContracts;
+    this.totalPosition = {};
   }
 
   // Need `build` as the de factor "constructor", which can't be async
@@ -1013,8 +1035,7 @@ export class LendingProviderManager {
 
     // Here we return all available lending providers and all available earning providers.
     // Only Morpho vault is filtered to at least $5000 TVL.
-    const { providers, providerMap } =
-      await buildProvidersList({
+    const providerMap = await buildProvidersList({
       chain,
       tokenContracts,
       signingWallet,
@@ -1024,37 +1045,34 @@ export class LendingProviderManager {
     });
 
     // At this point there's no best earning or lending providers selected.
-    const manager = new LendingProviderManager({ providers, providerMap, tokenContracts });
+    const manager = new LendingProviderManager({ providerMap, tokenContracts });
 
     try {
       // Here we check the position of all available providers, because we need them to determine the best providers.
-      const protocolSnapshot = await manager.checkProtocolPosition({
+      await manager.checkProtocolPosition({
         tokenContracts,
         userAddress,
       });
-      // Position map will be updated as we execute trades
-      manager.positionMap = protocolSnapshot.positionsByProviderId;
 
       const token0Totals = {
         wallet: Number(walletPosition.token0.wallet),
-        collateral: Number(protocolSnapshot.total.token0.collateral),
-        debt: Number(protocolSnapshot.total.token0.debt),
-        asset: Number(protocolSnapshot.total.token0.asset),
+        collateral: Number(manager.totalPosition.token0.collateral),
+        debt: Number(manager.totalPosition.token0.debt),
+        asset: Number(manager.totalPosition.token0.asset),
       };
       const token1Totals = {
         wallet: Number(walletPosition.token1.wallet),
-        collateral: Number(protocolSnapshot.total.token1.collateral),
-        debt: Number(protocolSnapshot.total.token1.debt),
-        asset: Number(protocolSnapshot.total.token1.asset),
+        collateral: Number(manager.totalPosition.token1.collateral),
+        debt: Number(manager.totalPosition.token1.debt),
+        asset: Number(manager.totalPosition.token1.asset),
       };
       console.log("[Lending Provider] Token totals:", { token0Totals, token1Totals });
-      const p0 = Number(protocolSnapshot.total.token0.usdPrice);
-      const p1 = Number(protocolSnapshot.total.token1.usdPrice);
+      const p0 = Number(manager.totalPosition.token0.usdPrice);
+      const p1 = Number(manager.totalPosition.token1.usdPrice);
       console.log("[Lending Provider] Token prices:", { token0Usd: p0, token1Usd: p1 });
       const net0 = token0Totals.wallet + token0Totals.collateral + token0Totals.asset - token0Totals.debt;
       const net1 = token1Totals.wallet + token1Totals.collateral + token1Totals.asset - token1Totals.debt;
       const positionData = {
-        ...walletPosition,
         token0UsdPrice: p0,
         token1UsdPrice: p1,
         token0TotalUsdNet: net0 * p0,
@@ -1076,7 +1094,7 @@ export class LendingProviderManager {
       });
       console.log("[Lending Provider] Best lending providers:", bestLending);
       console.log("[Lending Provider] Best earning providers:", bestEarning);
-      manager.activeMarkets = {
+      manager.bestMarkets = {
         bestLending,
         bestEarning,
       };
@@ -1084,30 +1102,86 @@ export class LendingProviderManager {
       console.error("[Lending Provider] Failed to precompute best providers", err);
     }
 
-    return manager;
-  } 
+    // Check that non-zero markets are included in best markets, which are just set
+    manager.validateNonZeroMarkets();
 
-  getActiveMarkets() {
-    const ids = [
-      this.activeMarkets?.bestLending?.token0,
-      this.activeMarkets?.bestLending?.token1,
-      this.activeMarkets?.bestEarning?.token0,
-      this.activeMarkets?.bestEarning?.token1,
-    ].filter(Boolean);
-    return ids.map((id) => this.providerMap[id]).filter(Boolean);
+    return manager;
+  }
+
+  getBestMarketIds() {
+    const entries = [
+      [this.bestMarkets?.bestLending?.token0?.id, MultiMarketPosition.TOKEN0_LEND],
+      [this.bestMarkets?.bestLending?.token1?.id, MultiMarketPosition.TOKEN1_LEND],
+      [this.bestMarkets?.bestEarning?.token0?.id, MultiMarketPosition.TOKEN0_EARN],
+      [this.bestMarkets?.bestEarning?.token1?.id, MultiMarketPosition.TOKEN1_EARN],
+    ].filter(([id]) => Boolean(id)); // Destructure to the first element and filter to non-null
+
+    if (entries.length !== 0 && entries.length !== 4) {
+      throw new Error("[Lending Provider] Incomplete best markets id");
+    }
+
+    return Object.fromEntries(entries); // plain object map id -> enum
+  }
+
+  getBestMarkets() {
+    const ids = Object.keys(this.getBestMarketIds());
+    const markets = ids.map((id) => this.providerMap[id]).filter(Boolean);
+    if (markets.length !== ids.length) {
+      throw new Error("[Lending Provider] Some best markets not found in provider map");
+    }
+    return markets;
+  }
+
+  // Return a vector of `MultiMarketPosition` enums indicating which markets have non-zero position
+  getMultiMarketPosition() {
+    const multiMarketPosition = [];
+    const bestMarketIds = this.getBestMarketIds();
+    for (const nonZeroId of this.nonZeroMarketIds) {
+      const positionEnum = bestMarketIds[nonZeroId];
+      if (positionEnum) {
+        multiMarketPosition.push(positionEnum);
+      } else {
+        throw new Error(
+          `[Lending Provider] Non-zero position market ${nonZeroId} not included in best markets`
+        );
+      }
+    }
+    // This should be unique, as `nonZeroMarketIds` is already validated in `checkPosition`
+    return multiMarketPosition;
+  }
+
+  validateNonZeroMarkets() {
+    const bestMarketIds = Object.keys(this.getBestMarketIds());
+    // Check for inclusion in bestMarketIds if set
+    if (bestMarketIds.length > 0) {
+      for (const nonZeroId of this.nonZeroMarketIds) {
+        if (!bestMarketIds.includes(nonZeroId)) {
+          throw new Error(
+            `[Lending Provider] Non-zero position market ${nonZeroId} not included in best markets ${bestMarketIds.join(
+              ", "
+            )}`
+          );
+        }
+      }
+    }
+    // Check for duplicates
+    const uniqueIds = new Set(this.nonZeroMarketIds);
+    if (uniqueIds.size !== this.nonZeroMarketIds.length) {
+      throw new Error("[Lending Provider] Duplicate non-zero position market IDs found");
+    }
   }
 
   getActiveMarketTradingLtv() {
     return {
-      token0: this.activeMarkets.bestLending?.token0?.tradingLtv || null,
-      token1: this.activeMarkets.bestLending?.token1?.tradingLtv || null,
+      token0: this.bestMarkets.bestLending?.token0?.tradingLtv || null,
+      token1: this.bestMarkets.bestLending?.token1?.tradingLtv || null,
     };
   }
 
   getActiveMarketTargetLtv() {
     return {
-      token0: this.activeMarkets.bestLending?.token0?.targetLtv || null,
-      token1: this.activeMarkets.bestLending?.token1?.targetLtv || null,
+      token0: this.bestMarkets.bestLending?.token0?.targetLtv || null,
+      token1: this.bestMarkets.bestLending?.token1?.targetLtv || null,
     };
   }
 
@@ -1124,7 +1198,7 @@ export class LendingProviderManager {
       const candidates = [];
       const tokenUsdPrice = Number(positionData[`${tokenKey}UsdPrice`]);
 
-      for (const provider of this.availableMarkets) {
+      for (const provider of Object.values(this.providerMap)) {
         if (provider instanceof MorphoEarningProvider) {
           console.log(`[Lending Provider] Skipping earning-only provider ${provider.id} for lending selection`);
           continue;
@@ -1177,7 +1251,7 @@ export class LendingProviderManager {
       const bestCandidate = topByLtv.find((c) => c.liquidityToTargetUsage === maxLiquidity);
 
       bestProviders[tokenKey] = {
-        providerId: bestCandidate.provider.id,
+        id: bestCandidate.provider.id,
         liquidityToTargetUsage: bestCandidate.liquidityToTargetUsage,
         fullyLeveragedLiquidityRequired:
           bestCandidate.fullyLeveragedLiquidityRequired,
@@ -1204,7 +1278,7 @@ export class LendingProviderManager {
     for (const tokenKey of tokens) {
       const candidates = [];
 
-      for (const provider of this.availableMarkets) {
+      for (const provider of Object.values(this.providerMap)) {
         const isAave = provider instanceof AaveProvider;
         const isMorphoVault = provider instanceof MorphoEarningProvider;
         if (!isAave && !isMorphoVault) continue;
@@ -1277,7 +1351,7 @@ export class LendingProviderManager {
       const bestCandidate = candidates.find((c) => c.apy === maxApy);
 
       bestProviders[tokenKey] = {
-        providerId: bestCandidate.provider.id,
+        id: bestCandidate.provider.id,
         tvlToken: bestCandidate.tvlToken,
         tvlUsd: bestCandidate.tvlUsd,
         apy: bestCandidate.apy,
@@ -1288,29 +1362,34 @@ export class LendingProviderManager {
   }
 
   async checkProtocolPosition({ tokenContracts, userAddress }) {
-    const positionsByProviderId = {};
     const total = {
       token0: { collateral: 0, debt: 0, asset: 0, usdNet: 0, usdPrice: null },
       token1: { collateral: 0, debt: 0, asset: 0, usdNet: 0, usdPrice: null },
     };
 
-    const ids = [
-      this.activeMarkets?.bestLending.token0,
-      this.activeMarkets?.bestLending.token1,
-      this.activeMarkets?.bestEarning.token0,
-      this.activeMarkets?.bestEarning.token1,
-    ].filter(Boolean);
-    // If activeMarkets is available, we only check the 4 active providers.
+    // If bestMarkets is available, we only check the 4 active providers.
     // Otherwise check all available providers, which is the case when the program starts.
+    const bestMarkets = this.getBestMarkets();
     const providers =
-      ids.length > 0 ? ids.map((id) => this.providerMap[id]).filter(Boolean) : this.availableMarkets;
+      bestMarkets.length > 0 ? bestMarkets : Object.values(this.providerMap);
 
     for (const provider of providers) {
       try {
+        // Position is also stored in provider instance as a class variable
         const position = await provider.fetchPosition({ tokenContracts, userAddress });
-        positionsByProviderId[provider.id] = position;
-
         console.log(`[Lending Provider] Fetched position for ${provider.id}:`, position);
+
+        // Keep nonZeroMarketIds up to date
+        if (provider.hasNonZeroPosition()) {
+          if (!this.nonZeroMarketIds.includes(provider.id)) {
+            this.nonZeroMarketIds.push(provider.id);
+          }
+        } else {
+          const idx = this.nonZeroMarketIds.indexOf(provider.id);
+          if (idx !== -1) {
+            this.nonZeroMarketIds.splice(idx, 1);
+          }
+        }
 
         if (position.token0) {
           // These need fallback to zero because some providers, e.g. Morpho vault, only have one token side.
@@ -1343,15 +1422,21 @@ export class LendingProviderManager {
       }
     }
 
-    return {
-      positionsByProviderId,
-      total,
-    };
+    // Store total position to provider manager
+    this.totalPosition = total;
+
+    this.nonZeroMarketIds.forEach((id) => {
+      console.log(`[Lending Provider] Non-zero position market: ${id}`);
+      console.log(`[Lending Provider] Non-zero position details:`, this.providerMap[id].position);
+    });
+
+    // Validate that the non-zero markets are included in best markets if set
+    this.validateNonZeroMarkets();
   }
 
   async supplyCollateral(market, params) {
     const key = market || "token0";
-    const providerId = this.activeMarkets?.bestLending?.[key];
+    const providerId = this.bestMarkets?.bestLending?.[key];
     if (!providerId) throw new Error("[Lending Provider] No active lending market set for supplyCollateral");
     const provider = this.providerMap[providerId];
     return provider.supplyCollateral(params);
@@ -1359,7 +1444,7 @@ export class LendingProviderManager {
 
   async supply(market, params) {
     const key = market || "token0";
-    const providerId = this.activeMarkets?.bestEarning?.[key];
+    const providerId = this.bestMarkets?.bestEarning?.[key];
     if (!providerId) throw new Error("[Lending Provider] No active earning market set for supply");
     const provider = this.providerMap[providerId];
     return provider.supply(params);
@@ -1367,7 +1452,7 @@ export class LendingProviderManager {
 
   async withdrawCollateral(market, params) {
     const key = market || "token0";
-    const providerId = this.activeMarkets?.bestLending?.[key];
+    const providerId = this.bestMarkets?.bestLending?.[key];
     if (!providerId) throw new Error("[Lending Provider] No active lending market set for withdrawCollateral");
     const provider = this.providerMap[providerId];
     return provider.withdrawCollateral(params);
@@ -1375,7 +1460,7 @@ export class LendingProviderManager {
 
   async borrow(market, params) {
     const key = market || "token0";
-    const providerId = this.activeMarkets?.bestLending?.[key];
+    const providerId = this.bestMarkets?.bestLending?.[key];
     if (!providerId) throw new Error("[Lending Provider] No active lending market set for borrow");
     const provider = this.providerMap[providerId];
     return provider.borrow(params);
@@ -1383,7 +1468,7 @@ export class LendingProviderManager {
 
   async repay(market, params) {
     const key = market || "token0";
-    const providerId = this.activeMarkets?.bestLending?.[key];
+    const providerId = this.bestMarkets?.bestLending?.[key];
     if (!providerId) throw new Error("[Lending Provider] No active lending market set for repay");
     const provider = this.providerMap[providerId];
     return provider.repay(params);
