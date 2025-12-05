@@ -1108,6 +1108,9 @@ export class LendingProviderManager {
     return manager;
   }
 
+  // Return a map from provider id to array of `MultiMarketPosition` enums
+  // Value is an array because one market id can correspond to multiple positions (lend and earn)
+  // This is especially true for Aave, which supports both lending and earning on the same market
   getBestMarketIds() {
     const entries = [
       [this.bestMarkets?.bestLending?.token0?.id, MultiMarketPosition.TOKEN0_LEND],
@@ -1120,7 +1123,14 @@ export class LendingProviderManager {
       throw new Error("[Lending Provider] Incomplete best markets id");
     }
 
-    return Object.fromEntries(entries); // plain object map id -> enum
+    const map = {};
+    for (const [id, positionType] of entries) {
+      if (!map[id]) {
+        map[id] = [];
+      }
+      map[id].push(positionType);
+    }
+    return map; // plain object map id -> [enum]
   }
 
   getBestMarkets() {
