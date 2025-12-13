@@ -9,11 +9,16 @@ import { calculateTargetLtv } from "./utils.js";
 import { logTrade } from "../services/logger.js";
 
 class BaseProvider {
-  constructor({ id, protocol, chain }) {
+  constructor({ id, protocol, chain, marketType }) {
     this.id = id;
     this.protocol = protocol;
     this.chain = chain;
+    this.marketType = marketType; // 'earning', 'lending', or 'both' (for Aave)
     this.position = null;
+
+    if (!marketType || !['earning', 'lending', 'both'].includes(marketType)) {
+      throw new Error(`[Provider] marketType must be 'earning', 'lending', or 'both', got: ${marketType}`);
+    }
   }
 
   async fetchPosition(context) {
@@ -110,6 +115,7 @@ class AaveProvider extends BaseProvider {
       id,
       protocol: "aave",
       chain,
+      marketType: "both", // Aave supports both lending and earning on same market
     });
     this.tokenTradingLTV = tokenTradingLTV; // two-sided for token0 and token1 in Aave
     this.tokenTargetLTV = tokenTargetLTV; // two-sided for token0 and token1 in Aave
@@ -364,6 +370,7 @@ class MorphoLendingProvider extends BaseProvider {
       id,
       protocol: "morpho",
       chain,
+      marketType: "lending",
     });
 
     this.tokenTradingLTV = tradingLtv; // one-sided in Morpho
@@ -626,6 +633,7 @@ class MorphoEarningProvider extends BaseProvider {
       id,
       protocol: "morpho",
       chain,
+      marketType: "earning",
     });
     this.chainNumericId = chainNumericId;
     this.marketUniqueKey = market.id;

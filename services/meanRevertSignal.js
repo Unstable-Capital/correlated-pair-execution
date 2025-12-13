@@ -4,7 +4,7 @@ import fs from 'fs';
 import { leverage, deleverage } from '../leverage/common.js';
 import { checkPosition } from './utils.js';
 import { logTrade } from './logger.js';
-import { LendingProviderManager } from '../leverage/providers.js';
+import { LendingProviderManager, MultiMarketPosition } from '../leverage/providers.js';
 
 // Enums for type safety and consistency
 export const Position = {
@@ -50,6 +50,8 @@ export const Action = {
   TOKEN1_DELEVERAGE: 'TOKEN1_DELEVERAGE',
   TOKEN0_SUPPLY: 'TOKEN0_SUPPLY',
   TOKEN1_SUPPLY: 'TOKEN1_SUPPLY',
+  TOKEN0_WITHDRAW: 'TOKEN0_WITHDRAW',
+  TOKEN1_WITHDRAW: 'TOKEN1_WITHDRAW',
   NO_ACTION: 'NO_ACTION'
 };
 
@@ -62,28 +64,28 @@ let entryRatio = null; // ratio at entry (for Lido mode) or price at entry (for 
  * @param {number} token0TargetLTV - Target LTV for token0 position for the active lending market
  * @param {number} token1TargetLTV - Target LTV for token1 position for the active lending market
  * @param {LendingProviderManager} lendingProviderManager - Lending provider instance and metadata
- * @returns {string} - Position enum value
+ * @returns {{position: string, multiMarketPositions: string[]}} - Position enum value and array of MultiMarketPosition enums (kept for future, currently unused)
  * @throws {Error} - If unable to determine position due to invalid data
  */
 function determinePosition(positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager) {
   try {
     // MULTI MARKET ERROR SCENARIOS
-    const multiMarketPosition = lendingProviderManager.getMultiMarketPosition();
-    console.log(`[Position] Multi-market position check: ${multiMarketPosition}`);
+    // Check if we have multiple distinct market IDs with non-zero positions
+    // Note: Aave can have both lend and earn on the same market ID, which is NOT a multi-market error
+    const uniqueMarketIds = new Set(lendingProviderManager.nonZeroMarketIds);
 
-    // const providerMap = lendingProviderManager.providerMap;
-    // const bestMarkets = lendingProviderManager.bestMarkets;
-    // Assign 4 active market positions by looking up their provider ids
-    // position.protocolPositionById = positionsByProviderId;
-    // position.token0.earningPosition = providerMap[bestMarkets.bestEarning.token0.id].position;
-    // position.token0.lendingPosition = providerMap[bestMarkets.bestLending.token0.id].position;
-    // position.token1.earningPosition = providerMap[bestMarkets.bestEarning.token1.id].position;
-    // position.token1.lendingPosition = providerMap[bestMarkets.bestLending.token1.id].position;
-    // if (!position.token0.earningPosition || !position.token0.lendingPosition || !position.token1.earningPosition || !position.token1.lendingPosition) {
-    //   throw new Error('[Position Check] Missing at least one of four active market positions in protocol data');
-    // }
+    if (uniqueMarketIds.size > 1) {
+      // Multiple distinct markets - this is a MULTI_MARKET error scenario
+      // Compute which specific positions we're in (e.g., [TOKEN0_LEND, TOKEN1_EARN])
+      // const multiMarketPositions = lendingProviderManager.getMultiMarketPosition();
+      // console.log(`[Position] MULTI_MARKET detected: ${uniqueMarketIds.size} distinct markets (${Array.from(uniqueMarketIds).join(', ')}) with positions: ${multiMarketPositions.join(', ')}`);
 
-    // Need to account for Aave with both lending supply and earning positions on the same market and the same amount
+      // return {
+        // position: Position.MULTI_MARKET;
+      //   multiMarketPositions: multiMarketPositions
+      // };
+      return Position.MULTI_MARKET;
+    }
 
     // SINGLE MARKET ERROR SCENARIOS
     // Net balances: wallet + collateral - debt
@@ -249,12 +251,166 @@ function determineSignal(thresholdHigh, thresholdLow, mu, currentValue) {
 }
 
 /**
+ * Select which market to unwind from based on ease of withdrawal
+ * Priority:
+ * 1. Morpho earning positions (easiest - no debt)
+ * 2. Morpho lending positions with lowest leverage (highest safety margin)
+ * 3. Error if only Aave markets (shouldn't happen - Aave is singleton per chain)
+ *
+ * Leverage = (collateral_usd + wallet_usd_for_collateral_token) / debt_usd
+ *
+ * @param {LendingProviderManager} lendingProviderManager - Provider manager
+ * @param {Object} walletPosition - Wallet balances {token0: {wallet}, token1: {wallet}}
+ * @returns {{marketId: string, token: string}} - Market ID and token to withdraw
+ * @throws {Error} - If unable to determine market to unwind
+ */
+function selectMarketToUnwind(lendingProviderManager, walletPosition) {
+  const nonZeroMarketIds = lendingProviderManager.nonZeroMarketIds;
+
+  if (nonZeroMarketIds.length === 0) {
+    throw new Error('[Multi-Market Unwind] No non-zero markets found');
+  }
+
+  const earningMarkets = [];
+  const lendingMarkets = [];
+  const bothMarkets = [];
+
+  // Categorize markets by marketType
+  for (const marketId of nonZeroMarketIds) {
+    const provider = lendingProviderManager.providerMap[marketId];
+    if (!provider) {
+      throw new Error(`[Multi-Market Unwind] Provider not found for market ${marketId}`);
+    }
+
+    if (provider.marketType === 'earning') {
+      // For earning markets, determine token from assetSlot (MorphoEarningProvider)
+      const token = provider.assetSlot || (provider.position?.token0 ? 'token0' : 'token1');
+      earningMarkets.push({ marketId, provider, token });
+    } else if (provider.marketType === 'lending') {
+      // For lending markets (Morpho), determine token from collateralSlot
+      const token = provider.collateralSlot;
+      if (!token) {
+        throw new Error(`[Multi-Market Unwind] Lending provider ${marketId} missing collateralSlot`);
+      }
+      lendingMarkets.push({ marketId, provider, token });
+    } else if (provider.marketType === 'both') {
+      // Aave - supports both
+      bothMarkets.push({ marketId, provider });
+    } else {
+      throw new Error(`[Multi-Market Unwind] Unknown marketType ${provider.marketType} for provider ${marketId}`);
+    }
+  }
+
+  // Priority 1: Unwind earning positions first (no debt, easiest)
+  if (earningMarkets.length > 0) {
+    const { marketId, token } = earningMarkets[0];
+    console.log(`[Multi-Market Unwind] Priority 1: Earning ${token} in market ${marketId}`);
+    return { marketId, token, marketType: 'earning' };
+  }
+
+  // Priority 2: Unwind lending positions (pick lowest leverage = safest)
+  if (lendingMarkets.length > 0) {
+    let lowestLeverageMarket = null;
+    let lowestLeverage = Infinity;
+
+    for (const { marketId, provider, token } of lendingMarkets) {
+      const collateralSlot = token; // Already determined from provider.collateralSlot
+      const loanSlot = collateralSlot === 'token0' ? 'token1' : 'token0';
+
+      const collateralPos = provider.position[collateralSlot];
+      const loanPos = provider.position[loanSlot];
+
+      if (!collateralPos || !loanPos) {
+        throw new Error(`[Multi-Market Unwind] Missing position data for market ${marketId}`);
+      }
+
+      // Get collateral and debt in USD
+      const collateralUsd = Number(collateralPos.usdNet || 0);
+      const debtUsd = Math.abs(Number(loanPos.usdNet || 0)); // Debt is typically negative in usdNet
+
+      // Add wallet balance of collateral token to collateral side
+      const walletBalance = Number(walletPosition[collateralSlot]?.wallet || 0);
+      const collateralUsdPrice = Number(collateralPos.usdPrice || 0);
+      const walletUsd = walletBalance * collateralUsdPrice;
+
+      const totalCollateralUsd = collateralUsd + walletUsd;
+
+      // Calculate leverage
+      if (debtUsd === 0) {
+        // No debt - this is like a supply position, very safe
+        console.log(`[Multi-Market Unwind] Market ${marketId} (${collateralSlot} collateral): no debt, selecting immediately`);
+        return { marketId, token: collateralSlot, marketType: 'lending' };
+      }
+
+      const leverage = totalCollateralUsd / debtUsd;
+
+      console.log(`[Multi-Market Unwind] Market ${marketId} (${collateralSlot} collateral): collateral=${totalCollateralUsd.toFixed(2)} USD, debt=${debtUsd.toFixed(2)} USD, leverage=${leverage.toFixed(2)}`);
+
+      if (leverage < lowestLeverage) {
+        lowestLeverage = leverage;
+        lowestLeverageMarket = { marketId, token: collateralSlot, leverage };
+      }
+    }
+
+    if (!lowestLeverageMarket) {
+      throw new Error('[Multi-Market Unwind] No valid lending market found to unwind');
+    }
+
+    console.log(`[Multi-Market Unwind] Priority 2: Lending ${lowestLeverageMarket.token} in market ${lowestLeverageMarket.marketId} (leverage: ${lowestLeverageMarket.leverage.toFixed(2)})`);
+    return { marketId: lowestLeverageMarket.marketId, token: lowestLeverageMarket.token, marketType: 'lending' };
+  }
+
+  // Priority 3: If we only have 'both' markets (Aave), this is an error
+  if (bothMarkets.length > 0) {
+    throw new Error(`[Multi-Market Unwind] Only 'both' type markets found in multi-market scenario - this should not happen (Aave is singleton per chain). Markets: ${bothMarkets.map(m => m.marketId).join(', ')}`);
+  }
+
+  // Should never reach here - all cases should be handled above
+  throw new Error('[Multi-Market Unwind] Unable to determine market to unwind - no valid markets found');
+}
+
+/**
  * Determine trading action based on current position and signal
  * @param {string} newPosition - Current position enum value
  * @param {string} newSignal - Trading signal enum value
+ * @param {LendingProviderManager} lendingProviderManager - Provider manager for multi-market unwinding
+ * @param {Object} walletPosition - Wallet balances for leverage calculation
  * @returns {string} - Action enum value
  */
-function determineAction(newPosition, newSignal) {
+function determineAction(newPosition, newSignal, lendingProviderManager = null, walletPosition = null) {
+  // multiMarketPositions parameter kept for potential future use but currently unused
+  // MULTI-MARKET ERROR SCENARIO - unwind from easiest market
+  if (newPosition === Position.MULTI_MARKET) {
+    if (!lendingProviderManager || !walletPosition) {
+      throw new Error('[Action] MULTI_MARKET requires lendingProviderManager and walletPosition');
+    }
+
+    const marketToUnwind = selectMarketToUnwind(lendingProviderManager, walletPosition);
+
+    // Use WITHDRAW for earning markets, DELEVERAGE for lending markets
+    if (marketToUnwind.marketType === 'earning') {
+      // Earning markets: use WITHDRAW action
+      if (marketToUnwind.token === 'token0') {
+        console.log(`[Action] Unwind token0 from earning market ${marketToUnwind.marketId} -> TOKEN0_WITHDRAW`);
+        return Action.TOKEN0_WITHDRAW;
+      } else {
+        console.log(`[Action] Unwind token1 from earning market ${marketToUnwind.marketId} -> TOKEN1_WITHDRAW`);
+        return Action.TOKEN1_WITHDRAW;
+      }
+    } else if (marketToUnwind.marketType === 'lending') {
+      // Lending markets: use DELEVERAGE action
+      if (marketToUnwind.token === 'token0') {
+        console.log(`[Action] Unwind token0 from lending market ${marketToUnwind.marketId} -> TOKEN0_DELEVERAGE`);
+        return Action.TOKEN0_DELEVERAGE;
+      } else {
+        console.log(`[Action] Unwind token1 from lending market ${marketToUnwind.marketId} -> TOKEN1_DELEVERAGE`);
+        return Action.TOKEN1_DELEVERAGE;
+      }
+    } else {
+      throw new Error(`[Action] Unknown marketType ${marketToUnwind.marketType} for unwinding`);
+    }
+  }
+
   // ERROR SCENARIOS PART I - correct both debt scenario by repaying one debt
   if (newPosition === Position.BOTH_DEBT_BOTH_COLLATERAL) {
     // Repay one debt and eventually reduce to both collateral scenario
@@ -521,9 +677,18 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         lendingProviderManager,
       });
     }
-    position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
+    const positionResult = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
+    position = positionResult.position;
+    // const multiMarketPositions = positionResult.multiMarketPositions; // Kept for potential future use
     const signal = determineSignal(thresholdHigh, thresholdLow, mu, currentValue);
-    const action = determineAction(position, signal);
+
+    // Prepare walletPosition for determineAction
+    const walletPosition = {
+      token0: { wallet: config.positionData.token0WalletBalance || 0 },
+      token1: { wallet: config.positionData.token1WalletBalance || 0 }
+    };
+
+    const action = determineAction(position, signal, [], lendingProviderManager, walletPosition);
 
     // Log if not NO_ACTION
     if (action !== Action.NO_ACTION) {
