@@ -1,5 +1,7 @@
 import { sendTx } from '../utils/sendTx.js';
 import { getTxs } from '../utils/getTxs.js';
+import { extractSettledAmount } from '../utils/extractSettledAmount.js';
+import axios from 'axios';
 
 // https://api.odos.xyz/info/chains
 export const chainToId = {
@@ -62,41 +64,39 @@ export function approvalAddress(chain) {
  * @param {Partial<ExtraData>} extra
  */
 export async function getQuote(chain, from, to, amount, extra) {
-	const quote = await fetch(`https://api.odos.xyz/sor/quote/v2`, {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({
-			chainId: chainToId[chain],
-			inputTokens: [
-				{
-					tokenAddress: from,
-					amount: amount
-				}
-			],
-			outputTokens: [
-				{
-					tokenAddress: to,
-					proportion: 1
-				}
-			],
-			userAddr: extra.userAddress, // checksummed user address
-			slippageLimitPercent: extra.slippage, // set your slippage limit percentage (1 = 1%),
-			referralCode,
-			// optional:
-			disableRFQs: true,
-			compact: true
-		})
-	}).then((res) => res.json());
+	const quoteResponse = await axios.post(`https://api.odos.xyz/sor/quote/v2`, {
+		chainId: chainToId[chain],
+		inputTokens: [
+			{
+				tokenAddress: from,
+				amount: amount
+			}
+		],
+		outputTokens: [
+			{
+				tokenAddress: to,
+				proportion: 1
+			}
+		],
+		userAddr: extra.userAddress, // checksummed user address
+		slippageLimitPercent: Number(extra.slippage), // set your slippage limit percentage (1 = 1%),
+		referralCode,
+		// optional:
+		disableRFQs: true,
+		compact: true
+	}, {
+		headers: { 'Content-Type': 'application/json' }
+	});
+	const quote = quoteResponse.data;
 
-	const swapData = await fetch('https://api.odos.xyz/sor/assemble', {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({
-			userAddr: extra.userAddress, // the checksummed address used to generate the quote
-			pathId: quote.pathId // Replace with the pathId from quote response in step 1
-			//simulate: true // this can be set to true if the user isn't doing their own estimate gas call for the transaction
-		})
-	}).then((res) => res.json());
+	const swapDataResponse = await axios.post('https://api.odos.xyz/sor/assemble', {
+		userAddr: extra.userAddress, // the checksummed address used to generate the quote
+		pathId: quote.pathId // Replace with the pathId from quote response in step 1
+		//simulate: true // this can be set to true if the user isn't doing their own estimate gas call for the transaction
+	}, {
+		headers: { 'Content-Type': 'application/json' }
+	});
+	const swapData = swapDataResponse.data;
 
 	if (swapData.transaction.to.toLowerCase() !== routers[chain].toLowerCase()) {
 		throw new Error(`Router address does not match`);
@@ -110,7 +110,7 @@ export async function getQuote(chain, from, to, amount, extra) {
 	};
 }
 
-export async function swap({ tokens, fromAmount, rawQuote, eip5792, chain }) {
+export async function swap({ signingWallet, tokens, fromAmount, from, rawQuote, eip5792, chain }) {
 	const txs = getTxs({
 		fromAddress: rawQuote.transaction.from,
 		routerAddress: rawQuote.transaction.to,
@@ -122,9 +122,20 @@ export async function swap({ tokens, fromAmount, rawQuote, eip5792, chain }) {
 		tokenApprovalAddress: routers[chain]
 	});
 
-	const tx = await sendTx(txs, chain);
+	let settledAmount = null;
+	const txHash = await sendTx(txs, signingWallet, {
+		onReceipt: (receipt) => {
+			const value = extractSettledAmount(receipt, tokens?.toToken?.address, signingWallet.address);
+			if (value != null) {
+				settledAmount = value;
+			}
+		}
+	});
 
-	return tx;
+	return {
+		txHash,
+		settledAmount: settledAmount != null ? settledAmount.toString() : null
+	};
 }
 
 export const getTxData = ({ rawQuote }) => rawQuote?.transaction.data;

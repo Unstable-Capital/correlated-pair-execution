@@ -4,6 +4,7 @@ import { sendTx } from '../utils/sendTx.js';
 // import { defillamaReferrerAddress } from '../constants';
 import { zeroAddress } from 'viem';
 import { getTxs } from '../utils/getTxs.js';
+import { extractSettledAmount } from '../utils/extractSettledAmount.js';
 
 // api docs have an outdated chain list, need to check https://app.paraswap.io/# to find supported networks
 export const chainToId = {
@@ -55,8 +56,11 @@ export async function getQuote(
 	const tokenTo = to === zeroAddress ? nativeToken : to;
 	const side = amountOut && amountOut !== '0' ? 'BUY' : 'SELL';
 	const finalAmount = side === 'BUY' ? amountOut : amount;
+	// Default to 18 decimals if not provided (most common for ERC20 tokens)
+	const srcDecimals = fromToken?.decimals ?? 18;
+	const destDecimals = toToken?.decimals ?? 18;
 	const data = await fetch(
-		`https://apiv5.paraswap.io/prices/?srcToken=${tokenFrom}&destToken=${tokenTo}&amount=${finalAmount}&srcDecimals=${fromToken?.decimals}&destDecimals=${toToken?.decimals}&partner=${partner}&side=${side}&network=${chainToId[chain]}&excludeDEXS=ParaSwapPool,ParaSwapLimitOrders&version=6.2`
+		`https://apiv5.paraswap.io/prices/?srcToken=${tokenFrom}&destToken=${tokenTo}&amount=${finalAmount}&srcDecimals=${srcDecimals}&destDecimals=${destDecimals}&partner=${partner}&side=${side}&network=${chainToId[chain]}&excludeDEXS=ParaSwapPool,ParaSwapLimitOrders&version=6.2`
 	).then((r) => r.json());
 
 	const dataSwap =
@@ -103,7 +107,7 @@ export async function getQuote(
 	};
 }
 
-export async function swap({ tokens, fromAmount, rawQuote, eip5792, chain }) {
+export async function swap({ signingWallet, tokens, fromAmount, from, rawQuote, eip5792, chain }) {
 	const txs = getTxs({
 		fromAddress: rawQuote.from,
 		routerAddress: rawQuote.to,
@@ -115,9 +119,20 @@ export async function swap({ tokens, fromAmount, rawQuote, eip5792, chain }) {
 		tokenApprovalAddress: rawQuote.tokenApprovalAddress,
 	});
 
-	const tx = await sendTx(txs, chain);
+	let settledAmount = null;
+	const txHash = await sendTx(txs, signingWallet, {
+		onReceipt: (receipt) => {
+			const value = extractSettledAmount(receipt, tokens?.toToken?.address, signingWallet.address);
+			if (value != null) {
+				settledAmount = value;
+			}
+		}
+	});
 
-	return tx;
+	return {
+		txHash,
+		settledAmount: settledAmount != null ? settledAmount.toString() : null
+	};
 }
 
 export const getTxData = ({ rawQuote }) => rawQuote?.data;

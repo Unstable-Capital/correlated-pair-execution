@@ -15,6 +15,7 @@
     "@morpho-org/blue-sdk-viem": "^4.1.0",
     "@morpho-org/liquidation-sdk-viem": "^2.14.1",
     "@morpho-org/morpho-ts": "^2.4.5",
+    "axios": "^1.13.2",
     "commander": "^11.0.0",
     "dotenv": "^16.5.0",
     "ethers": "^6.14.1",
