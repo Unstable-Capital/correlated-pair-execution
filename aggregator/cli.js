@@ -8,8 +8,32 @@ import { buildSigningWallet } from '../services/utils.js';
 const program = new Command();
 program.name('llamaswap').description('LlamaSwap CLI').version('0.1.0');
 
-// sample usage: 
+// ====== Sample Usage ======
+//
+// QUOTE Examples:
 // node aggregator/cli.js quote -p kyberswap -c ethereum -f 0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2 -t 0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0 -a 1e18 -u [0xuseraddress] -s 1
+// node aggregator/cli.js quote -p paraswap -c base -f 0x4200000000000000000000000000000000000006 -t 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 -a 1e18 -u 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045 -s 0.5
+// node aggregator/cli.js quote -p odos -c base -f 0x4200000000000000000000000000000000000006 -t 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 -a 1e18 -u 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045 -s 0.5
+//
+// SWAP Examples (Tested & Working ✅):
+//
+// KyberSwap: Swap 0.0002 WETH to wstETH on Base
+// node aggregator/cli.js swap -p kyberswap -c base -f 0x4200000000000000000000000000000000000006 -t 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 -a 2e14 -w 1 -s 0.5 --approve-token
+//
+// ParaSwap: Swap 0.0002 WETH to wstETH on Base
+// node aggregator/cli.js swap -p paraswap -c base -f 0x4200000000000000000000000000000000000006 -t 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 -a 2e14 -w 1 -s 0.5 --approve-token
+//
+// Odos: Swap 0.0002 WETH to wstETH on Base
+// node aggregator/cli.js swap -p odos -c base -f 0x4200000000000000000000000000000000000006 -t 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 -a 2e14 -w 1 -s 0.5 --approve-token
+//
+// ParaSwap: Swap 0.0002 wstETH to WETH on Base
+// node aggregator/cli.js swap -p paraswap -c base -f 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 -t 0x4200000000000000000000000000000000000006 -a 2e14 -w 1 -s 0.5 --approve-token
+//
+// Odos: Swap 0.0002 wstETH to WETH on Base
+// node aggregator/cli.js swap -p odos -c base -f 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 -t 0x4200000000000000000000000000000000000006 -a 2e14 -w 1 -s 0.5 --approve-token
+//
+// ====== Commands ======
+
 program.command('quote')
   .description('Fetch quote from an aggregator')
   .requiredOption('-p, --protocol <name>', 'Aggregator name')
