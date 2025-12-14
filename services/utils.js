@@ -114,6 +114,7 @@ export async function checkPosition({ tokenContracts, userAddress, lendingProvid
     position.token0.debt = Number(total.token0.debt);
     position.token0.asset = Number(total.token0.asset);
     position.token0.net = position.token0.wallet + position.token0.collateral + position.token0.asset - position.token0.debt;
+    position.token0.usdPrice = Number(total.token0.usdPrice);
     // `usdNet` contains:
     // 1. protocol balance aggregated using different oracle prices of each provider
     // 2. wallet balance converted to USD using the first active provider's oracle price (not ideal but acceptable for wallet balance)
@@ -123,6 +124,7 @@ export async function checkPosition({ tokenContracts, userAddress, lendingProvid
     position.token1.debt = Number(total.token1.debt);
     position.token1.asset = Number(total.token1.asset);
     position.token1.net = position.token1.wallet + position.token1.collateral + position.token1.asset - position.token1.debt;
+    position.token1.usdPrice = Number(total.token1.usdPrice);
     position.token1.usdNet = Number(total.token1.usdNet) + position.token1.wallet * Number(total.token1.usdPrice);
     
     const msg1 = `[Position Check] ${position.token0.symbol} NET: ${position.token0.net.toFixed(6)} ($${position.token0.usdNet.toFixed(

@@ -1,7 +1,7 @@
 import jStat from 'jstat';
 import { ethers } from 'ethers';
 import fs from 'fs';
-import { leverage, deleverage } from '../leverage/common.js';
+import { leverage, deleverage, Market } from '../leverage/common.js';
 import { checkPosition } from './utils.js';
 import { logTrade } from './logger.js';
 import { LendingProviderManager, MultiMarketPosition } from '../leverage/providers.js';
@@ -88,54 +88,54 @@ function determinePosition(positionData, token0TargetLTV, token1TargetLTV, lendi
     }
 
     // SINGLE MARKET ERROR SCENARIOS
-    // Net balances: wallet + collateral - debt
-    const token0NetBalance = positionData.token0NetBalance;
-    const token1NetBalance = positionData.token1NetBalance;
-    
+    // Net balances: wallet + collateral + asset - debt
+    const token0NetBalance = positionData.token0.net;
+    const token1NetBalance = positionData.token1.net;
+
     // Net USD values
-    const token0UsdValue = positionData.token0UsdNetBalance;
-    const token1UsdValue = positionData.token1UsdNetBalance;
-    
-    const baseMsg = `${positionData.token0Symbol} net: ${token0NetBalance.toFixed(6)} (~$${token0UsdValue.toFixed(2)}), ${positionData.token1Symbol} net: ${token1NetBalance.toFixed(6)} (~$${token1UsdValue.toFixed(2)})`;
+    const token0UsdValue = positionData.token0.usdNet;
+    const token1UsdValue = positionData.token1.usdNet;
+
+    const baseMsg = `${positionData.token0.symbol} net: ${token0NetBalance.toFixed(6)} (~$${token0UsdValue.toFixed(2)}), ${positionData.token1.symbol} net: ${token1NetBalance.toFixed(6)} (~$${token1UsdValue.toFixed(2)})`;
     
     // All scenarios with debt on both tokens
-    if (positionData.token0DebtBalance > 0 && positionData.token1DebtBalance > 0) {
-      if (positionData.token0CollateralBalance > 0) {
-        if (positionData.token1CollateralBalance > 0) {
+    if (positionData.token0.debt > 0 && positionData.token1.debt > 0) {
+      if (positionData.token0.collateral > 0) {
+        if (positionData.token1.collateral > 0) {
           console.log(`[Position] BOTH_DEBT_BOTH_COLLATERAL, ${baseMsg}`);
           return Position.BOTH_DEBT_BOTH_COLLATERAL;
         }
         console.log(`[Position] BOTH_DEBT_TOKEN0_COLLATERAL, ${baseMsg}`);
         return Position.BOTH_DEBT_TOKEN0_COLLATERAL;
-      } 
-      if (positionData.token1CollateralBalance > 0) {
+      }
+      if (positionData.token1.collateral > 0) {
         console.log(`[Position] BOTH_DEBT_TOKEN1_COLLATERAL, ${baseMsg}`);
         return Position.BOTH_DEBT_TOKEN1_COLLATERAL;
-      } 
+      }
       console.log(`[Position] BOTH_DEBT_NO_COLLATERAL, ${baseMsg}`);
       return Position.BOTH_DEBT_NO_COLLATERAL;
-    } 
-    
+    }
+
     // All scenarios with collateral on both tokens (except both debt both collateral, which is already covered)
-    if (positionData.token0CollateralBalance > 0 && positionData.token1CollateralBalance > 0) {
-      if (positionData.token0DebtBalance > 0) {
+    if (positionData.token0.collateral > 0 && positionData.token1.collateral > 0) {
+      if (positionData.token0.debt > 0) {
         console.log(`[Position] BOTH_COLLATERAL_TOKEN0_DEBT, ${baseMsg}`);
         return Position.BOTH_COLLATERAL_TOKEN0_DEBT;
-      } 
-      if (positionData.token1DebtBalance > 0) {
+      }
+      if (positionData.token1.debt > 0) {
         console.log(`[Position] BOTH_COLLATERAL_TOKEN1_DEBT, ${baseMsg}`);
         return Position.BOTH_COLLATERAL_TOKEN1_DEBT;
-      } 
+      }
       console.log(`[Position] BOTH_COLLATERAL_NO_DEBT, ${baseMsg}`);
       return Position.BOTH_COLLATERAL_NO_DEBT;
     }
-    
+
     // All scenarios with one debt and one collateral on the same token
-    if (positionData.token0CollateralBalance > 0 && positionData.token0DebtBalance > 0) {
+    if (positionData.token0.collateral > 0 && positionData.token0.debt > 0) {
       console.log(`[Position] TOKEN0_COLLATERAL_AND_DEBT, ${baseMsg}`);
       return Position.TOKEN0_COLLATERAL_AND_DEBT;
     }
-    if (positionData.token1CollateralBalance > 0 && positionData.token1DebtBalance > 0) {
+    if (positionData.token1.collateral > 0 && positionData.token1.debt > 0) {
       console.log(`[Position] TOKEN1_COLLATERAL_AND_DEBT, ${baseMsg}`);
       return Position.TOKEN1_COLLATERAL_AND_DEBT;
     }
@@ -149,31 +149,31 @@ function determinePosition(positionData, token0TargetLTV, token1TargetLTV, lendi
     // Having debt means its a leveraged position, though not necessarily fully leveraged
     // This implies there has to be collateral on the other token (or we can't take out debt)
     // There can be wallet balance or not
-    if (positionData.token0DebtBalance > 0) {
+    if (positionData.token0.debt > 0) {
       const targetLeverage = 1 / (1 - token1TargetLTV); // TODO: this can be cached in config
       const currLeverage = Math.abs(token1UsdValue) / (Math.abs(token1UsdValue) - Math.abs(token0UsdValue)); // leverage = asset / (asset - debt)
       // Fully leveraged is defined as:
       // 1. No token in wallet (so it has to be either collateral or debt)
       // 2. Collateral and debt satisfy the target leverage
-      if (positionData.token0WalletBalance <= 0 && positionData.token1WalletBalance <= 0 && targetLeverage <= currLeverage) {
+      if (positionData.token0.wallet <= 0 && positionData.token1.wallet <= 0 && targetLeverage <= currLeverage) {
         console.log(`[Position] TOKEN1_FULLY_LEVERAGED (target: ${targetLeverage.toFixed(2)}x <= current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
         return Position.TOKEN1_FULLY_LEVERAGED;
       }
-      // If leveraged but not fully leveraged, it's just a TOKEN0 position
+      // If leveraged but not fully leveraged, it's just a TOKEN1 position
       console.log(`[Position] TOKEN1 (can leverage more: ${targetLeverage.toFixed(2)}x > current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
       return Position.TOKEN1;
     }
-    
+
     // Similar logic for token1 debt
-    if (positionData.token1DebtBalance > 0) {
+    if (positionData.token1.debt > 0) {
       const targetLeverage = 1 / (1 - token0TargetLTV); // TODO: this can be cached in config
       const currLeverage = Math.abs(token0UsdValue) / (Math.abs(token0UsdValue) - Math.abs(token1UsdValue)); // leverage = asset / (asset - debt)
 
-      if (positionData.token0WalletBalance <= 0 && positionData.token1WalletBalance <= 0 && targetLeverage <= currLeverage) {
+      if (positionData.token0.wallet <= 0 && positionData.token1.wallet <= 0 && targetLeverage <= currLeverage) {
         console.log(`[Position] TOKEN0_FULLY_LEVERAGED (target: ${targetLeverage.toFixed(2)}x <= current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
         return Position.TOKEN0_FULLY_LEVERAGED;
       }
-      
+
       console.log(`[Position] TOKEN0 (can leverage more: ${targetLeverage.toFixed(2)}x > current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
       return Position.TOKEN0;
     }
@@ -181,12 +181,12 @@ function determinePosition(positionData, token0TargetLTV, token1TargetLTV, lendi
     // Reaching here means we have no debt position on either token
     // Having collateral means it's a SUPPLY position and can only happen for one token (because we ruled out the both collateral scenario above)
     // There can be wallet balance or not
-    if (positionData.token0CollateralBalance > 0) {
+    if (positionData.token0.collateral > 0) {
       console.log(`[Position] TOKEN0_SUPPLY, ${baseMsg}`);
       return Position.TOKEN0_SUPPLY;
     }
 
-    if (positionData.token1CollateralBalance > 0) {
+    if (positionData.token1.collateral > 0) {
       console.log(`[Position] TOKEN1_SUPPLY, ${baseMsg}`);
       return Position.TOKEN1_SUPPLY;
     }
@@ -389,8 +389,8 @@ function determineAction(newPosition, newSignal, lendingProviderManager = null, 
 
     // Use WITHDRAW for earning markets, DELEVERAGE for lending markets
     if (marketToUnwind.marketType === 'earning') {
-      // Earning markets: use WITHDRAW action
-      if (marketToUnwind.token === 'token0') {
+      // Earning markets: use WITHDRAW action (for now it can only be Morpho)
+      if (marketToUnwind.assetSlot === 'token0') {
         console.log(`[Action] Unwind token0 from earning market ${marketToUnwind.marketId} -> TOKEN0_WITHDRAW`);
         return Action.TOKEN0_WITHDRAW;
       } else {
@@ -398,8 +398,8 @@ function determineAction(newPosition, newSignal, lendingProviderManager = null, 
         return Action.TOKEN1_WITHDRAW;
       }
     } else if (marketToUnwind.marketType === 'lending') {
-      // Lending markets: use DELEVERAGE action
-      if (marketToUnwind.token === 'token0') {
+      // Lending markets: use DELEVERAGE action (for now it can only be Morpho)
+      if (marketToUnwind.collateralSlot === 'token0') {
         console.log(`[Action] Unwind token0 from lending market ${marketToUnwind.marketId} -> TOKEN0_DELEVERAGE`);
         return Action.TOKEN0_DELEVERAGE;
       } else {
@@ -407,6 +407,7 @@ function determineAction(newPosition, newSignal, lendingProviderManager = null, 
         return Action.TOKEN1_DELEVERAGE;
       }
     } else {
+      // "both" markets (Aave) should not be selected for unwinding in selectMarketToUnwind
       throw new Error(`[Action] Unknown marketType ${marketToUnwind.marketType} for unwinding`);
     }
   }
@@ -684,8 +685,8 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
 
     // Prepare walletPosition for determineAction
     const walletPosition = {
-      token0: { wallet: config.positionData.token0WalletBalance || 0 },
-      token1: { wallet: config.positionData.token1WalletBalance || 0 }
+      token0: { wallet: config.positionData.token0.wallet || 0 },
+      token1: { wallet: config.positionData.token1.wallet || 0 }
     };
 
     const action = determineAction(position, signal, [], lendingProviderManager, walletPosition);
@@ -841,12 +842,158 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         }
         break;
       case Action.TOKEN0_SUPPLY:
-        console.log(`🛑 Supply token0`);
-        // TODO: need to implement supply in providers
+        actionDesc = requireLido ? 'Supply token0 (wstETH to earning market)' : 'Supply token0 to earning market';
+        console.log(`➡️ ${actionDesc}`);
+
+        try {
+          // Get wallet balance for token0
+          const token0WalletBalance = config.positionData.token0.wallet;
+
+          if (parseFloat(token0WalletBalance) === 0) {
+            throw new Error('[Mean Revert] No token0 wallet balance to supply - position detection may be incorrect');
+          }
+
+          // Supply wallet balance to earning market
+          const supplyHash = await lendingProviderManager.supply(
+            Market.TOKEN0,
+            {
+              amount: token0WalletBalance,
+              assetDecimals: config.positionData.token0.decimals,
+              tokenSymbol: config.positionData.token0.symbol,
+              priceUsd: Number(config.positionData.token0.usdPrice),
+              receiver: signer.address,
+              approve: config.approveToken === true
+            }
+          );
+
+          lastHash = supplyHash;
+          console.log(`[Mean Revert] Supplied ${token0WalletBalance} token0 to earning market`);
+
+          // Check and cache updated position if supply successful
+          config.positionData = await checkPosition({
+            tokenContracts,
+            userAddress: signer.address,
+            lendingProviderManager,
+          });
+          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
+
+          console.log(`[Mean Revert] Position after token0 supply: ${position}`);
+        } catch (error) {
+          console.error('[Mean Revert] Failed to execute token0 supply');
+          throw error;
+        }
         break;
       case Action.TOKEN1_SUPPLY:
-        console.log(`🛑 Supply token1`);
-        // TODO: need to implement supply in providers
+        actionDesc = requireLido ? 'Supply token1 (ETH to earning market)' : 'Supply token1 to earning market';
+        console.log(`➡️ ${actionDesc}`);
+
+        try {
+          // Get wallet balance for token1
+          const token1WalletBalance = config.positionData.token1.wallet;
+
+          if (parseFloat(token1WalletBalance) === 0) {
+            throw new Error('[Mean Revert] No token1 wallet balance to supply - position detection may be incorrect');
+          }
+
+          // Supply wallet balance to earning market
+          const supplyHash = await lendingProviderManager.supply(
+            Market.TOKEN1,
+            {
+              amount: token1WalletBalance,
+              assetDecimals: config.positionData.token1.decimals,
+              tokenSymbol: config.positionData.token1.symbol,
+              priceUsd: Number(config.positionData.token1.usdPrice),
+              receiver: signer.address,
+              approve: config.approveToken === true
+            }
+          );
+
+          lastHash = supplyHash;
+          console.log(`[Mean Revert] Supplied ${token1WalletBalance} token1 to earning market`);
+
+          // Check and cache updated position if supply successful
+          config.positionData = await checkPosition({
+            tokenContracts,
+            userAddress: signer.address,
+            lendingProviderManager,
+          });
+          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
+
+          console.log(`[Mean Revert] Position after token1 supply: ${position}`);
+        } catch (error) {
+          console.error('[Mean Revert] Failed to execute token1 supply');
+          throw error;
+        }
+        break;
+      case Action.TOKEN0_WITHDRAW:
+        actionDesc = requireLido ? 'Withdraw token0 (wstETH from earning market)' : 'Withdraw token0 from earning market';
+        console.log(`🛑 ${actionDesc}`);
+
+        try {
+          // Withdraw all shares from earning market
+          const withdrawHash = await lendingProviderManager.withdraw(
+            Market.TOKEN0,
+            {
+              receiver: signer.address,
+              owner: signer.address,
+              sharesAmount: "max",
+              assetDecimals: config.positionData.token0.decimals,
+              tokenSymbol: config.positionData.token0.symbol,
+              priceUsd: Number(config.positionData.token0.usdPrice)
+            }
+          );
+
+          lastHash = withdrawHash;
+          console.log(`[Mean Revert] Withdrew all token0 from earning market`);
+
+          // Check and cache updated position if withdraw successful
+          config.positionData = await checkPosition({
+            tokenContracts,
+            userAddress: signer.address,
+            lendingProviderManager,
+          });
+          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
+
+          console.log(`[Mean Revert] Position after token0 withdraw: ${position}`);
+        } catch (error) {
+          console.error('[Mean Revert] Failed to execute token0 withdraw');
+          throw error;
+        }
+        break;
+      case Action.TOKEN1_WITHDRAW:
+        actionDesc = requireLido ? 'Withdraw token1 (ETH from earning market)' : 'Withdraw token1 from earning market';
+        console.log(`🛑 ${actionDesc}`);
+
+        try {
+          // Withdraw all shares from earning market
+          const withdrawHash = await lendingProviderManager.withdraw(
+            Market.TOKEN1,
+            {
+              receiver: signer.address,
+              owner: signer.address,
+              sharesAmount: "max",
+              assetDecimals: config.positionData.token1.decimals,
+              tokenSymbol: config.positionData.token1.symbol,
+              priceUsd: Number(config.positionData.token1.usdPrice)
+            }
+          );
+
+          lastHash = withdrawHash;
+          console.log(`[Mean Revert] Withdrew all token1 from earning market`);
+
+          // Check and cache updated position if withdraw successful
+          config.positionData = await checkPosition({
+            tokenContracts,
+            userAddress: signer.address,
+            lendingProviderManager,
+          });
+          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
+
+          console.log(`[Mean Revert] Position after token1 withdraw: ${position}`);
+        } catch (error) {
+          console.error('[Mean Revert] Failed to execute token1 withdraw');
+          throw error;
+        }
         break;
       default:
           // NO_ACTION or unrecognized action

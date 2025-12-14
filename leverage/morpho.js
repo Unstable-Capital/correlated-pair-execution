@@ -437,7 +437,7 @@ export async function morphoRedeemVault({
   signingVaultContract,
   receiver = null,
   owner = null,
-  sharesAmount = "max",
+  sharesAmount = "pl",
   assetDecimals = null,
   tokenSymbol,
   priceUsd,

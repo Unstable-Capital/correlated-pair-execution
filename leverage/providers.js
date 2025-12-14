@@ -1468,6 +1468,14 @@ export class LendingProviderManager {
     return provider.supply(params);
   }
 
+  async withdraw(market, params) {
+    const key = market || "token0";
+    const providerId = this.bestMarkets?.bestEarning?.[key];
+    if (!providerId) throw new Error("[Lending Provider] No active earning market set for withdraw");
+    const provider = this.providerMap[providerId];
+    return provider.withdraw(params);
+  }
+
   async withdrawCollateral(market, params) {
     const key = market || "token0";
     const providerId = this.bestMarkets?.bestLending?.[key];
