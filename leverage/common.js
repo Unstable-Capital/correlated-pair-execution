@@ -39,46 +39,55 @@ export async function leverage({
 }) {
   // Determine which token is target and which is borrow
   const isToken0Target = targetToken === 'token0';
-  const targetTokenAddress = isToken0Target ? positionData.token0Address : positionData.token1Address;
-  const borrowTokenAddress = isToken0Target ? positionData.token1Address : positionData.token0Address;
+  const targetTokenAddress = isToken0Target ? positionData.token0.address : positionData.token1.address;
+  const borrowTokenAddress = isToken0Target ? positionData.token1.address : positionData.token0.address;
 
   const targetTokenContract = isToken0Target ? signingTokenContracts.token0 : signingTokenContracts.token1;
   const borrowTokenContract = isToken0Target ? signingTokenContracts.token1 : signingTokenContracts.token0;
-  
-  const targetSymbol = isToken0Target ? positionData.token0Symbol : positionData.token1Symbol;
-  const borrowSymbol = isToken0Target ? positionData.token1Symbol : positionData.token0Symbol;
-  const targetDecimals = isToken0Target ? positionData.token0Decimals : positionData.token1Decimals;
-  const borrowDecimals = isToken0Target ? positionData.token1Decimals : positionData.token0Decimals;
+
+  const targetSymbol = isToken0Target ? positionData.token0.symbol : positionData.token1.symbol;
+  const borrowSymbol = isToken0Target ? positionData.token1.symbol : positionData.token0.symbol;
+  const targetDecimals = isToken0Target ? positionData.token0.decimals : positionData.token1.decimals;
+  const borrowDecimals = isToken0Target ? positionData.token1.decimals : positionData.token0.decimals;
 
   const swapDirection = isToken0Target ? TradeDirection.TOKEN1_TO_TOKEN0 : TradeDirection.TOKEN0_TO_TOKEN1;
 
+  // Get provider-specific position data instead of using aggregated totals
+  // When leveraging token0, we borrow token1, so we need the lending market for token1
+  // When leveraging token1, we borrow token0, so we need the lending market for token0
+  const borrowToken = isToken0Target ? 'token1' : 'token0';
+  const providerData = lendingProviderManager.getLendingProviderPositionData(borrowToken);
+  const providerPosition = providerData.position;
+  const providerTradingLtv = providerData.tradingLtv;
+
   console.log(`[Leverage] Starting leverage operation for ${targetSymbol} against ${borrowSymbol}`);
-  console.log(`[Leverage] Trading LTV: ${(tradingLtv * 100).toFixed(1)}%`);
-  
+  console.log(`[Leverage] Using provider: ${providerData.providerId}`);
+  console.log(`[Leverage] Provider trading LTV: ${(providerTradingLtv * 100).toFixed(1)}%`);
+
   let lastHash = '';
 
   try {
-    // Use existing position data instead of making new RPC calls
-    const currentCollateral = isToken0Target ? positionData.token0CollateralBalance : positionData.token1CollateralBalance;
-    const currentDebt = isToken0Target ? positionData.token1DebtBalance : positionData.token0DebtBalance;
-    const targetPriceUsd = isToken0Target ? positionData.token0UsdPrice : positionData.token1UsdPrice;
-    const borrowPriceUsd = isToken0Target ? positionData.token1UsdPrice : positionData.token0UsdPrice;
+    // Use provider-specific position data for collateral and debt
+    const currentCollateral = isToken0Target ? providerPosition.token0.collateral : providerPosition.token1.collateral;
+    const currentDebt = isToken0Target ? providerPosition.token1.debt : providerPosition.token0.debt;
+    const targetPriceUsd = isToken0Target ? providerPosition.token0.usdPrice : providerPosition.token1.usdPrice;
+    const borrowPriceUsd = isToken0Target ? providerPosition.token1.usdPrice : providerPosition.token0.usdPrice;
 
     console.log(`[Leverage] Current ${targetSymbol} collateral: ${currentCollateral} (~$${(parseFloat(currentCollateral) * parseFloat(targetPriceUsd)).toFixed(2)})`);
     console.log(`[Leverage] Current ${borrowSymbol} debt: ${currentDebt} (~$${(parseFloat(currentDebt) * parseFloat(borrowPriceUsd)).toFixed(2)})`);
 
-    // Calculate how much more we can borrow
+    // Calculate how much more we can borrow using provider's trading LTV
     const collateralValueUsd = parseFloat(currentCollateral) * parseFloat(targetPriceUsd);
     const currentDebtValueUsd = parseFloat(currentDebt) * parseFloat(borrowPriceUsd);
-    const maxBorrowValueUsd = collateralValueUsd * tradingLtv;
+    const maxBorrowValueUsd = collateralValueUsd * providerTradingLtv;
     const additionalBorrowValueUsd = maxBorrowValueUsd - currentDebtValueUsd;
     
     if (additionalBorrowValueUsd <= 0.01) {
       console.log(`[Leverage] Already at or above trading LTV (${((currentDebtValueUsd / collateralValueUsd) * 100).toFixed(1)}%). No additional borrowing needed.`);
 
       // Swap any borrow tokens in wallet to target (collateral) token
-      const borrowWalletBalanceHuman = isToken0Target ? positionData.token1WalletBalance : positionData.token0WalletBalance; // already human-readable
-      const borrowWalletBalanceWei = ethers.parseUnits(borrowWalletBalanceHuman, borrowDecimals);
+      const borrowWalletBalanceHuman = isToken0Target ? positionData.token1.wallet : positionData.token0.wallet; // already human-readable
+      const borrowWalletBalanceWei = ethers.parseUnits(String(borrowWalletBalanceHuman), borrowDecimals);
       if (borrowWalletBalanceWei > 0n) {
         console.log(`[Leverage] Found ${borrowWalletBalanceHuman} ${borrowSymbol} in wallet. Swapping to ${targetSymbol}...`);
         await executeSwap(
@@ -112,7 +121,7 @@ export async function leverage({
         console.log(`[Leverage] Found ${walletBalanceHuman} ${targetSymbol} in wallet. Supplying as additional collateral...`);
         
         const supplyHash = await lendingProviderManager.supplyCollateral(
-          isToken0Target ? Market.TOKEN0 : Market.TOKEN1,
+          borrowToken,
           {
             signingSupplyTokenContract: targetTokenContract,
             amount: walletBalanceHuman,
@@ -136,7 +145,7 @@ export async function leverage({
     // Step 1: Borrow additional tokens
     console.log(`[Leverage] Borrowing ${additionalBorrowAmount.toFixed(6)} ${borrowSymbol}...`);
     const borrowHash = await lendingProviderManager.borrow(
-      isToken0Target ? Market.TOKEN1 : Market.TOKEN0,
+      borrowToken,
       {
         borrowTokenContract: borrowTokenContract,
         amount: additionalBorrowAmount.toFixed(6),
@@ -186,9 +195,9 @@ export async function leverage({
     if (walletBalance > 0n) {
       const walletBalanceHuman = ethers.formatUnits(walletBalance, targetDecimals);
       console.log(`[Leverage] Supplying ${walletBalanceHuman} ${targetSymbol} to Aave as collateral...`);
-      
+
       const supplyHash = await lendingProviderManager.supplyCollateral(
-        isToken0Target ? Market.TOKEN0 : Market.TOKEN1,
+        borrowToken,
         {
           signingSupplyTokenContract: targetTokenContract,
           amount: walletBalanceHuman,
@@ -240,7 +249,7 @@ export async function deleverage({
   signingWallet,
   tradingLtv,
   otherTradingLtv,
-  chain, 
+  chain,
   aggregator = 'kyberswap',
   slippage = '1.0',
   approveToken = false,
@@ -248,35 +257,44 @@ export async function deleverage({
 }) {
   // Determine which token is collateral and which is debt
   const isToken0Collateral = collateralToken === 'token0';
-  const collateralTokenAddress = isToken0Collateral ? positionData.token0Address : positionData.token1Address;
-  const debtTokenAddress = isToken0Collateral ? positionData.token1Address : positionData.token0Address;
+  const collateralTokenAddress = isToken0Collateral ? positionData.token0.address : positionData.token1.address;
+  const debtTokenAddress = isToken0Collateral ? positionData.token1.address : positionData.token0.address;
 
   const collateralTokenContract = isToken0Collateral ? signingTokenContracts.token0 : signingTokenContracts.token1;
   const debtTokenContract = isToken0Collateral ? signingTokenContracts.token1 : signingTokenContracts.token0;
-  
-  const collateralSymbol = isToken0Collateral ? positionData.token0Symbol : positionData.token1Symbol;
-  const debtSymbol = isToken0Collateral ? positionData.token1Symbol : positionData.token0Symbol;
-  const collateralDecimals = isToken0Collateral ? positionData.token0Decimals : positionData.token1Decimals;
-  const debtDecimals = isToken0Collateral ? positionData.token1Decimals : positionData.token0Decimals;
+
+  const collateralSymbol = isToken0Collateral ? positionData.token0.symbol : positionData.token1.symbol;
+  const debtSymbol = isToken0Collateral ? positionData.token1.symbol : positionData.token0.symbol;
+  const collateralDecimals = isToken0Collateral ? positionData.token0.decimals : positionData.token1.decimals;
+  const debtDecimals = isToken0Collateral ? positionData.token1.decimals : positionData.token0.decimals;
 
   const swapDirection = isToken0Collateral ? TradeDirection.TOKEN0_TO_TOKEN1 : TradeDirection.TOKEN1_TO_TOKEN0;
 
+  // Get provider-specific position data instead of using aggregated totals
+  // When deleveraging token0 collateral, we have token1 debt, so we need the lending market for token1
+  // When deleveraging token1 collateral, we have token0 debt, so we need the lending market for token0
+  const debtToken = isToken0Collateral ? 'token1' : 'token0';
+  const providerData = lendingProviderManager.getLendingProviderPositionData(debtToken);
+  const providerPosition = providerData.position;
+  const providerTradingLtv = providerData.tradingLtv;
+
   console.log(`[Deleverage] Starting deleverage operation for ${collateralSymbol} collateral`);
-  console.log(`[Deleverage] Trading LTV: ${(tradingLtv * 100).toFixed(1)}%`);
-  
+  console.log(`[Deleverage] Using provider: ${providerData.providerId}`);
+  console.log(`[Deleverage] Provider trading LTV: ${(providerTradingLtv * 100).toFixed(1)}%`);
+
   let lastHash = '';
 
   try {
-    // Use existing position data instead of making new RPC calls
-    const currentCollateral = isToken0Collateral ? positionData.token0CollateralBalance : positionData.token1CollateralBalance;
-    const currentDebt = isToken0Collateral ? positionData.token1DebtBalance : positionData.token0DebtBalance;
-    const collateralPriceUsd = isToken0Collateral ? positionData.token0UsdPrice : positionData.token1UsdPrice;
-    const debtPriceUsd = isToken0Collateral ? positionData.token1UsdPrice : positionData.token0UsdPrice;
-    
+    // Use provider-specific position data for collateral and debt
+    const currentCollateral = isToken0Collateral ? providerPosition.token0.collateral : providerPosition.token1.collateral;
+    const currentDebt = isToken0Collateral ? providerPosition.token1.debt : providerPosition.token0.debt;
+    const collateralPriceUsd = isToken0Collateral ? providerPosition.token0.usdPrice : providerPosition.token1.usdPrice;
+    const debtPriceUsd = isToken0Collateral ? providerPosition.token1.usdPrice : providerPosition.token0.usdPrice;
+
     // ERROR SCENARIO NOTE: otherCollateral and otherDebt are only non-zero in an error scenario
     // Because we might have more than one token debt or collateral
-    const otherCollateral = isToken0Collateral ? positionData.token1CollateralBalance : positionData.token0CollateralBalance;
-    const otherDebt = isToken0Collateral ? positionData.token0DebtBalance : positionData.token1DebtBalance;
+    const otherCollateral = isToken0Collateral ? positionData.token1.collateral : positionData.token0.collateral;
+    const otherDebt = isToken0Collateral ? positionData.token0.debt : positionData.token1.debt;
 
     console.log(`[Deleverage] Current ${collateralSymbol} collateral: ${currentCollateral} (~$${(parseFloat(currentCollateral) * parseFloat(collateralPriceUsd)).toFixed(2)})`);
     console.log(`[Deleverage] Current ${debtSymbol} debt: ${currentDebt} (~$${(parseFloat(currentDebt) * parseFloat(debtPriceUsd)).toFixed(2)})`);
@@ -285,10 +303,10 @@ export async function deleverage({
     // ERROR SCENARIO NOTE: in case of BOTH_COLLATERAL_NO_DEBT, this will withdraw max amount of one collateral and become a valid scenario
     if (parseFloat(currentDebt) === 0) {
       console.log(`[Deleverage] No debt found. Withdrawing all collateral...`);
-      
+
       if (parseFloat(currentCollateral) > 0) {
         const withdrawHash = await lendingProviderManager.withdrawCollateral(
-          isToken0Collateral ? Market.TOKEN0 : Market.TOKEN1,
+          debtToken,
           {
             withdrawTokenContract: collateralTokenContract,
             amount: "max", // Withdraw everything
@@ -315,22 +333,22 @@ export async function deleverage({
     const otherCollateralValueUsd = parseFloat(otherCollateral) * parseFloat(debtPriceUsd);
     const otherDebtValueUsd = parseFloat(otherDebt) * parseFloat(collateralPriceUsd);
 
-    // After withdrawing collateral amount `w`, the following equation must hold: 
-    // (collateralValueUsd - w) * tradingLtv + otherCollateralValueUsd * otherTradingLtv >= debtValueUsd + otherDebtValueUsd
-    // Solve for `w`: w <= (collateralValueUsd * tradingLtv + otherCollateralValueUsd * otherTradingLtv - debtValueUsd - otherDebtValueUsd) / tradingLtv
-    const numerator = collateralValueUsd * tradingLtv + otherCollateralValueUsd * otherTradingLtv - debtValueUsd - otherDebtValueUsd;
-    // This value can be negative (when we are above tradingLtv, potentially due to price fluctuations)
+    // After withdrawing collateral amount `w`, the following equation must hold:
+    // (collateralValueUsd - w) * providerTradingLtv + otherCollateralValueUsd * otherTradingLtv >= debtValueUsd + otherDebtValueUsd
+    // Solve for `w`: w <= (collateralValueUsd * providerTradingLtv + otherCollateralValueUsd * otherTradingLtv - debtValueUsd - otherDebtValueUsd) / providerTradingLtv
+    const numerator = collateralValueUsd * providerTradingLtv + otherCollateralValueUsd * otherTradingLtv - debtValueUsd - otherDebtValueUsd;
+    // This value can be negative (when we are above providerTradingLtv, potentially due to price fluctuations)
     // OR greater than collateralValueUsd (when we can withdraw all collateral)
     // These conditions are checked below
-    const excessCollateralValueUsd = numerator / tradingLtv; 
+    const excessCollateralValueUsd = numerator / providerTradingLtv; 
     
     if (excessCollateralValueUsd <= 0.01) {
       console.log(`[Deleverage] Already at or below trading LTV. No collateral can be withdrawn.`);
       console.log(`[Deleverage] Checking wallet for debt tokens to repay...`);
       
       // Swap any collateral tokens in wallet to debt token
-      const collateralWalletBalanceHuman = isToken0Collateral ? positionData.token0WalletBalance : positionData.token1WalletBalance; // already human-readable
-      const collateralWalletBalanceWei = ethers.parseUnits(collateralWalletBalanceHuman, collateralDecimals);
+      const collateralWalletBalanceHuman = isToken0Collateral ? positionData.token0.wallet : positionData.token1.wallet; // already human-readable
+      const collateralWalletBalanceWei = ethers.parseUnits(String(collateralWalletBalanceHuman), collateralDecimals);
       if (collateralWalletBalanceWei > 0n) {
         console.log(`[Deleverage] Found ${collateralWalletBalanceHuman} ${collateralSymbol} in wallet. Swapping to ${debtSymbol}...`);
         await executeSwap(
@@ -369,9 +387,9 @@ export async function deleverage({
         // Check if wallet balance is greater than or equal to total debt
         if (walletBalanceAmount >= currentDebtAmount) {
           console.log(`[Deleverage] Wallet balance (${walletBalanceHuman}) >= debt (${currentDebt}). Repaying max debt...`);
-          
+
           const repayHash = await lendingProviderManager.repay(
-            isToken0Collateral ? Market.TOKEN1 : Market.TOKEN0,
+            debtToken,
             {
               signingRepayTokenContract: debtTokenContract,
               amount: "max", // Repay all debt
@@ -386,9 +404,9 @@ export async function deleverage({
           console.log(`[Deleverage] Repaid all ${debtSymbol} debt`);
         } else {
           console.log(`[Deleverage] Repaying ${walletBalanceHuman} ${debtSymbol} debt (partial repayment)...`);
-          
+
           const repayHash = await lendingProviderManager.repay(
-            isToken0Collateral ? Market.TOKEN1 : Market.TOKEN0,
+            debtToken,
             {
               signingRepayTokenContract: debtTokenContract,
               amount: walletBalanceHuman,
@@ -412,7 +430,7 @@ export async function deleverage({
     if (excessCollateralValueUsd >= collateralValueUsd) {
       console.log(`[Deleverage] Excess collateral value (${excessCollateralValueUsd.toFixed(2)} USD) > collateral value (${collateralValueUsd.toFixed(2)} USD). Withdrawing max collateral...`);
       const withdrawHash = await lendingProviderManager.withdrawCollateral(
-        isToken0Collateral ? Market.TOKEN0 : Market.TOKEN1,
+        debtToken,
         {
           withdrawTokenContract: collateralTokenContract,
           amount: "max", // Withdraw everything
@@ -429,7 +447,7 @@ export async function deleverage({
       const withdrawAmount = Math.min(excessCollateralValueUsd / parseFloat(collateralPriceUsd), parseFloat(currentCollateral));
       console.log(`[Deleverage] Withdrawing ${withdrawAmount.toFixed(6)} ${collateralSymbol} (~$${(withdrawAmount * parseFloat(collateralPriceUsd)).toFixed(2)}) from Aave...`);
       const withdrawHash = await lendingProviderManager.withdrawCollateral(
-        isToken0Collateral ? Market.TOKEN0 : Market.TOKEN1,
+        debtToken,
         {
           withdrawTokenContract: collateralTokenContract,
           amount: withdrawAmount.toFixed(6),
@@ -485,9 +503,9 @@ export async function deleverage({
       // Check if wallet balance is greater than or equal to total debt
       if (walletBalanceAmount >= currentDebtAmount) {
         console.log(`[Deleverage] Wallet balance (${walletBalanceHuman}) >= debt (${currentDebt}). Repaying max debt...`);
-        
+
         const repayHash = await lendingProviderManager.repay(
-          isToken0Collateral ? Market.TOKEN1 : Market.TOKEN0,
+          debtToken,
           {
             signingRepayTokenContract: debtTokenContract,
             amount: "max", // Repay all debt
@@ -502,9 +520,9 @@ export async function deleverage({
         console.log(`[Deleverage] Repaid all ${debtSymbol} debt`);
       } else {
         console.log(`[Deleverage] Repaying ${walletBalanceHuman} ${debtSymbol} debt (partial repayment)...`);
-        
+
         const repayHash = await lendingProviderManager.repay(
-          isToken0Collateral ? Market.TOKEN1 : Market.TOKEN0,
+          debtToken,
           {
             signingRepayTokenContract: debtTokenContract,
             amount: walletBalanceHuman,

@@ -678,9 +678,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
         lendingProviderManager,
       });
     }
-    const positionResult = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
-    position = positionResult.position;
-    // const multiMarketPositions = positionResult.multiMarketPositions; // Kept for potential future use
+    position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
     const signal = determineSignal(thresholdHigh, thresholdLow, mu, currentValue);
 
     // Prepare walletPosition for determineAction
