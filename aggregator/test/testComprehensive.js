@@ -9,9 +9,10 @@ import { parseWalletsFromEnv } from '../../services/wallets.js';
  *
  * Tests:
  * 1. Quote-only (read-only, no gas required)
- * 2. All adapters (Odos, ParaSwap, KyberSwap)
+ * 2. Individual adapters (Odos, ParaSwap, KyberSwap)
  * 3. Smart approval checking (skips when not needed)
  * 4. Multiple token pairs
+ * 5. All protocols comparison (compares all quotes, selects best after accounting for gas costs)
  *
  * USAGE:
  *   cd ./
@@ -178,6 +179,43 @@ async function runSwapTests() {
   } catch (error) {
     console.error(`❌ Failed: ${error.message.substring(0, 100)}`);
     results.push({ test: 'Approval reuse', status: 'failed', error: error.message });
+  }
+
+  // Test 4: Compare all protocols and use best quote
+  console.log('\n\nPart 4: All Protocols Comparison Test\n');
+  console.log('--- Using ALL protocols: WETH → USDC (compares quotes, selects best, gas accounting via Chainlink) ---');
+
+  try {
+    const result = await executeSwap(
+      chain,
+      address.base.weth,
+      address.base.usdc,
+      ethers.parseUnits('0.00003', 18).toString(),
+      signingWallet,
+      null, // null = use all available protocols
+      '0.5',
+      false,
+      true,
+      {
+        fromSymbol: 'WETH',
+        toSymbol: 'USDC',
+        fromDecimals: 18,
+        toDecimals: 6,
+        fromPriceUsd: 3087,
+        toPriceUsd: 1,
+        // nativeTokenPriceUsd will be fetched from Chainlink automatically
+      }
+    );
+
+    console.log(`\n✅ Success - Tx: ${result.txHash}`);
+    console.log(`   Protocol used: ${result.protocol}`);
+    console.log(`   Output: ${ethers.formatUnits(result.settledAmount, 6)} USDC`);
+    results.push({ test: 'All protocols comparison', status: 'passed', tx: result.txHash, protocol: result.protocol });
+
+    await new Promise(resolve => setTimeout(resolve, 5000));
+  } catch (error) {
+    console.error(`❌ Failed: ${error.message.substring(0, 100)}`);
+    results.push({ test: 'All protocols comparison', status: 'failed', error: error.message });
   }
 
   return results;

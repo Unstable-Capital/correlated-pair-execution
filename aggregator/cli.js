@@ -26,11 +26,11 @@ program.name('llamaswap').description('LlamaSwap CLI').version('0.1.0');
 // Odos: Swap 0.0002 WETH to wstETH on Base
 // node aggregator/cli.js swap -p odos -c base -f 0x4200000000000000000000000000000000000006 -t 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 -a 2e14 -w 1 -s 0.5 --approve-token
 //
-// ParaSwap: Swap 0.0002 wstETH to WETH on Base
-// node aggregator/cli.js swap -p paraswap -c base -f 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 -t 0x4200000000000000000000000000000000000006 -a 2e14 -w 1 -s 0.5 --approve-token
+// Multiple protocols (compares quotes, uses best): Swap 0.0002 WETH to wstETH on Base
+// node aggregator/cli.js swap -p odos,paraswap -c base -f 0x4200000000000000000000000000000000000006 -t 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 -a 2e14 -w 1 -s 0.5 --approve-token
 //
-// Odos: Swap 0.0002 wstETH to WETH on Base
-// node aggregator/cli.js swap -p odos -c base -f 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 -t 0x4200000000000000000000000000000000000006 -a 2e14 -w 1 -s 0.5 --approve-token
+// All protocols (compares all, uses best): Swap 0.0002 wstETH to WETH on Base
+// node aggregator/cli.js swap -c base -f 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 -t 0x4200000000000000000000000000000000000006 -a 2e14 -w 1 -s 0.5 --approve-token
 //
 // ====== Commands ======
 
@@ -63,7 +63,7 @@ program.command('quote')
 
 program.command('swap')
   .description('Prepare swap payload and rawTx')
-  .requiredOption('-p, --protocol <name>', 'Aggregator name')
+  .option('-p, --protocol <name>', 'Aggregator name (or comma-separated list, or omit for all)')
   .requiredOption('-c, --chain <chain>', 'Blockchain to use')
   .requiredOption('-f, --from <address>', 'Source token address')
   .requiredOption('-t, --to <address>', 'Destination token address')
@@ -75,13 +75,22 @@ program.command('swap')
   .action(async (opts) => {
     try {
       const signingWallet = buildSigningWallet(opts.chain, opts.walletIndex);
+
+      // Parse protocol(s) - can be single, comma-separated, or null for all
+      let protocols = null;
+      if (opts.protocol) {
+        protocols = opts.protocol.includes(',')
+          ? opts.protocol.split(',').map(p => p.trim())
+          : opts.protocol;
+      }
+
       const swapTx = await executeSwap(
         opts.chain,
         opts.from,
         opts.to,
         opts.amount,
         signingWallet,
-        opts.protocol,
+        protocols,
         opts.slippage,
         opts.removeApproval || false,
         opts.approveToken || false

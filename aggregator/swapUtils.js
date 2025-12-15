@@ -1,109 +1,280 @@
 import { getQuote, swap } from './aggregatorFunctions.js';
+import { adapters } from './list.js';
 import { ethers } from 'ethers';
 import { logTrade } from '../services/logger.js';
-import { erc20Abi } from '../config/rpcConfig.js';
+import { erc20Abi, chainlinkEthUsdFeed, chainlinkAggregatorV3Abi } from '../config/rpcConfig.js';
 
 /**
- * Execute a swap through the selected adapter.
+ * Execute a swap through the best available adapter from the specified protocols.
  * @param {string} chain - Network key (e.g. `base`).
  * @param {string} fromToken - Input token address.
  * @param {string} toToken - Output token address.
  * @param {string} amount - Input amount (wei string).
  * @param {import('ethers').Wallet} signingWallet - Wallet that signs and provides the user address.
- * @param {string} [protocol='kyberswap'] - Aggregator adapter to use.
+ * @param {string|string[]} [protocols=null] - Single protocol name, array of protocol names, or null for all adapters.
  * @param {string} [slippage='0.3'] - Percent string (0.3 === 0.3%).
  * @param {boolean} [removeApproval=false] - Flag to revoke existing approvals before swapping.
  * @param {boolean} [approveToken=false] - Flag to approve the token in-line before swapping.
- * @param {Object} [meta={}] - Optional metadata for logging (symbols, decimals, USD prices, etc.).
- * @returns {Promise<{txHash: string, settledAmount: string}>} - Executed tx hash + output amount.
+ * @param {Object} [meta={}] - Optional metadata for logging (symbols, decimals, USD prices, nativeTokenPriceUsd for gas accounting).
+ * @returns {Promise<{txHash: string, settledAmount: string, protocol: string}>} - Executed tx hash, output amount, and protocol used.
  */
-export async function executeSwap(chain, fromToken, toToken, amount, signingWallet, protocol = 'kyberswap', slippage = '0.3', removeApproval = false, approveToken = false, meta = {}) {
+export async function executeSwap(chain, fromToken, toToken, amount, signingWallet, protocols = null, slippage = '0.3', removeApproval = false, approveToken = false, meta = {}) {
   try {
-    console.log(`[Swap] Executing swap: ${amount} wei from ${fromToken} to ${toToken} on ${chain} via ${protocol}`);
+    console.log(`[Swap] Executing swap: ${amount} wei from ${fromToken} to ${toToken} on ${chain}`);
     if (removeApproval) console.log(`[Swap] Will remove existing token approval`);
     if (approveToken) console.log(`[Swap] Will approve token before swap`);
-    
-    // Get quote first
-    const quote = await getQuote({
-      protocol: protocol,
-      chain: chain,
-      from: fromToken,
-      to: toToken,
-      amount: amount,
-      extra: {
-        userAddress: signingWallet.address,
-        slippage: slippage
+
+    // Filter adapters based on protocols parameter
+    let allowedAdapters = adapters;
+    if (protocols !== null) {
+      const protocolArray = Array.isArray(protocols) ? protocols : [protocols];
+      const normalizedProtocols = protocolArray.map(p => p.toLowerCase());
+      allowedAdapters = adapters.filter(a => normalizedProtocols.includes(a.name.toLowerCase()));
+
+      if (allowedAdapters.length === 0) {
+        throw new Error(`No adapters found for protocols: ${protocolArray.join(', ')}`);
+      }
+      console.log(`[Swap] Using adapters: ${allowedAdapters.map(a => a.name).join(', ')}`);
+    } else {
+      console.log(`[Swap] Using all available adapters: ${allowedAdapters.map(a => a.name).join(', ')}`);
+    }
+
+    // Get current gas price for gas cost calculation
+    const feeData = await signingWallet.provider.getFeeData();
+    const gasPrice = feeData.gasPrice || feeData.maxFeePerGas || BigInt(0);
+    console.log(`[Swap] Current gas price: ${ethers.formatUnits(gasPrice, 'gwei')} gwei`);
+
+    // Fetch ETH price from Chainlink if not provided in meta
+    let nativeTokenPriceUsd = meta.nativeTokenPriceUsd;
+    if (!nativeTokenPriceUsd && chainlinkEthUsdFeed[chain]) {
+      try {
+        const priceFeed = new ethers.Contract(
+          chainlinkEthUsdFeed[chain],
+          chainlinkAggregatorV3Abi,
+          signingWallet.provider
+        );
+        const roundData = await priceFeed.latestRoundData();
+        const decimals = await priceFeed.decimals();
+        nativeTokenPriceUsd = Number(ethers.formatUnits(roundData.answer, decimals));
+        console.log(`[Swap] Fetched ETH price from Chainlink: $${nativeTokenPriceUsd.toFixed(2)}`);
+      } catch (error) {
+        console.warn(`[Swap] Failed to fetch ETH price from Chainlink:`, error.message);
+      }
+    }
+
+    // Get quotes from allowed adapters
+    console.log(`[Swap] Fetching quotes...`);
+    const quotePromises = allowedAdapters.map(async (adapter) => {
+      try {
+        const quote = await getQuote({
+          protocol: adapter.name,
+          chain: chain,
+          from: fromToken,
+          to: toToken,
+          amount: amount,
+          extra: {
+            userAddress: signingWallet.address,
+            slippage: slippage
+          }
+        });
+        const estimatedGas = BigInt(quote.estimatedGas || '0');
+        const gasCostWei = estimatedGas * gasPrice;
+
+        return {
+          protocol: adapter.name,
+          quote: quote,
+          amountReturned: BigInt(quote.amountReturned || '0'),
+          estimatedGas,
+          gasCostWei
+        };
+      } catch (error) {
+        console.warn(`[Swap] Failed to get quote from ${adapter.name}:`, error.message);
+        return null;
       }
     });
-    
-    console.log(`[Swap] Quote received: ${quote.amountReturned || 'unknown'} output tokens for ${amount} input tokens`);
 
-    // Check current allowance to avoid unnecessary approval transactions
-    let isTokenApproved = false;
-    if (approveToken) {
-      // Get the router address for this protocol
-      const tokenApprovalAddress = quote.tokenApprovalAddress;
+    const quoteResults = await Promise.all(quotePromises);
+    const validQuotes = quoteResults.filter(q => q !== null && q.amountReturned > 0n);
 
-      if (tokenApprovalAddress) {
-        // Check current allowance on-chain
-        const tokenContract = new ethers.Contract(fromToken, erc20Abi, signingWallet);
-        const currentAllowance = await tokenContract.allowance(signingWallet.address, tokenApprovalAddress);
+    if (validQuotes.length === 0) {
+      throw new Error('No valid quotes received from any adapter');
+    }
 
-        // If current allowance >= swap amount, we don't need to approve again
-        isTokenApproved = currentAllowance >= BigInt(amount);
+    // Calculate net value for each quote accounting for gas costs
+    const nativeTokenAddress = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+    const isOutputNative = toToken.toLowerCase() === nativeTokenAddress.toLowerCase() ||
+                           (meta.toSymbol && (meta.toSymbol === 'ETH' || meta.toSymbol === 'WETH'));
 
-        if (isTokenApproved) {
-          console.log(`[Swap] Token already approved (current allowance: ${currentAllowance.toString()})`);
+    validQuotes.forEach(q => {
+      if (nativeTokenPriceUsd && meta.toPriceUsd) {
+        // Calculate net value in USD
+        const outputValueUsd = Number(ethers.formatUnits(q.amountReturned, meta.toDecimals || 18)) * Number(meta.toPriceUsd);
+        const gasCostUsd = Number(ethers.formatUnits(q.gasCostWei, 18)) * Number(nativeTokenPriceUsd);
+        q.outputValueUsd = outputValueUsd;
+        q.gasCostUsd = gasCostUsd;
+        q.netValueUsd = outputValueUsd - gasCostUsd;
+      } else if (isOutputNative) {
+        // Output is native token, subtract gas cost directly
+        q.netValue = q.amountReturned - q.gasCostWei;
+      } else {
+        // Can't accurately compare with gas costs, use raw output
+        q.netValue = q.amountReturned;
+      }
+    });
+
+    // Sort quotes by best net value (descending)
+    validQuotes.sort((a, b) => {
+      const aValue = a.netValueUsd !== undefined ? a.netValueUsd : Number(a.netValue);
+      const bValue = b.netValueUsd !== undefined ? b.netValueUsd : Number(b.netValue);
+      return bValue - aValue;
+    });
+
+    // Log all quotes in a concise, human-readable format
+    console.log(`\n[Swap] Quotes comparison (${validQuotes.length} received):`);
+    console.log('─'.repeat(90));
+
+    if (meta.toSymbol && meta.toDecimals) {
+      validQuotes.forEach((q, i) => {
+        const outputAmount = ethers.formatUnits(q.amountReturned, meta.toDecimals);
+        const gasCostEth = ethers.formatUnits(q.gasCostWei, 18);
+
+        if (q.netValueUsd !== undefined) {
+          const rank = `${i + 1}.`.padStart(3);
+          const protocol = q.protocol.padEnd(10);
+          const outputStr = `${Number(outputAmount).toFixed(6)} ${meta.toSymbol}`.padEnd(18);
+          const outputUsd = `$${q.outputValueUsd.toFixed(2)}`.padStart(8);
+          // Show more precision for gas if it's very small
+          const gasUsdStr = q.gasCostUsd < 0.01 ? q.gasCostUsd.toFixed(4) : q.gasCostUsd.toFixed(2);
+          const gasUsd = `$${gasUsdStr}`.padStart(8);
+          const netUsd = `$${q.netValueUsd.toFixed(2)}`.padStart(8);
+          console.log(`  ${rank} ${protocol} → ${outputStr} (${outputUsd}) - Gas: ${gasUsd} = Net: ${netUsd}`);
         } else {
-          console.log(`[Swap] Current allowance insufficient (${currentAllowance.toString()} < ${amount}), will approve`);
+          const outputStr = `${Number(outputAmount).toFixed(6)} ${meta.toSymbol}`;
+          const gasStr = `${Number(gasCostEth).toFixed(6)} ETH`;
+          console.log(`  ${i + 1}. ${q.protocol.padEnd(10)} → ${outputStr.padEnd(20)} (gas: ${gasStr})`);
+        }
+      });
+    } else {
+      validQuotes.forEach((q, i) => {
+        const gasCostEth = ethers.formatUnits(q.gasCostWei, 18);
+        console.log(`  ${i + 1}. ${q.protocol.padEnd(10)} → ${q.amountReturned.toString().padEnd(25)} (gas: ${Number(gasCostEth).toFixed(6)} ETH)`);
+      });
+    }
+    console.log('─'.repeat(90) + '\n');
+
+    // Try each quote in order until one succeeds
+    let lastError;
+    for (let i = 0; i < validQuotes.length; i++) {
+      const { protocol: selectedProtocol, quote } = validQuotes[i];
+
+      try {
+        console.log(`[Swap] Attempting swap with ${selectedProtocol} (rank ${i + 1}/${validQuotes.length})...`);
+
+        // Check current allowance to avoid unnecessary approval transactions
+        let isTokenApproved = false;
+        if (approveToken) {
+          // Get the router address for this protocol
+          const tokenApprovalAddress = quote.tokenApprovalAddress;
+
+          if (tokenApprovalAddress) {
+            // Check current allowance on-chain
+            const tokenContract = new ethers.Contract(fromToken, erc20Abi, signingWallet);
+            const currentAllowance = await tokenContract.allowance(signingWallet.address, tokenApprovalAddress);
+
+            // If current allowance >= swap amount, we don't need to approve again
+            isTokenApproved = currentAllowance >= BigInt(amount);
+
+            if (isTokenApproved) {
+              console.log(`[Swap] Token already approved for ${selectedProtocol} (current allowance: ${currentAllowance.toString()})`);
+            } else {
+              console.log(`[Swap] Current allowance insufficient for ${selectedProtocol} (${currentAllowance.toString()} < ${amount}), will approve`);
+            }
+          }
+        } else {
+          // approveToken is false, assume it's already approved (user's responsibility)
+          isTokenApproved = true;
+        }
+
+        // Prepare EIP-5792 data for approvals if needed
+        const eip5792 = {};
+        if (removeApproval || !isTokenApproved) {
+          eip5792.shouldRemoveApproval = removeApproval;
+          eip5792.isTokenApproved = isTokenApproved;
+        }
+
+        // Execute swap
+        const { txHash, settledAmount } = await swap({
+          protocol: selectedProtocol,
+          chain: chain,
+          signingWallet: signingWallet,
+          from: fromToken,
+          to: toToken,
+          amount: amount,
+          rawQuote: quote.rawQuote || quote,
+          extra: {
+            slippage: slippage,
+            eip5792: Object.keys(eip5792).length > 0 ? eip5792 : undefined
+          }
+        });
+
+        // Success! Log and return
+        console.log(`\n[Swap] ✅ Successfully executed swap via ${selectedProtocol}`);
+
+        // Pretty swap log with symbols and USD values if metadata provided
+        if (meta && Object.keys(meta).length > 0) {
+          const { signalPrice, swapDirection, fromSymbol, toSymbol, fromDecimals, toDecimals, fromPriceUsd, toPriceUsd } = meta;
+          const fromAmount = ethers.formatUnits(amount, Number(fromDecimals));
+          const toAmount = ethers.formatUnits(settledAmount, Number(toDecimals));
+          const quoteAmount = ethers.formatUnits(quote.amountReturned, Number(toDecimals));
+          const fromUsd = (Number(fromAmount) * Number(fromPriceUsd)).toFixed(2);
+          const toUsd = (Number(toAmount) * Number(toPriceUsd)).toFixed(2);
+          const quoteUsd = (Number(quoteAmount) * Number(toPriceUsd)).toFixed(2);
+          const comparisonText = buildSignalComparison(signalPrice, swapDirection, Number(fromAmount), Number(toAmount));
+
+          // Calculate percentage difference between actual and quoted output
+          const outputDiffPct = ((Number(toAmount) - Number(quoteAmount)) / Number(quoteAmount) * 100).toFixed(2);
+          const diffText = Number(outputDiffPct) >= 0 ? `+${outputDiffPct}%` : `${outputDiffPct}%`;
+
+          // Calculate gas cost if we have native token price
+          let finalMsg;
+          if (nativeTokenPriceUsd && validQuotes[i].gasCostUsd !== undefined) {
+            const actualOutputUsd = Number(toUsd);
+            const actualGasCostUsd = validQuotes[i].gasCostUsd;
+            const actualNetUsd = actualOutputUsd - actualGasCostUsd;
+
+            // Show more precision for gas if it's very small
+            const gasUsdStr = actualGasCostUsd < 0.01 ? actualGasCostUsd.toFixed(4) : actualGasCostUsd.toFixed(2);
+
+            finalMsg = `[Swap] ${fromAmount} ${fromSymbol} ($${fromUsd}) → ${toAmount} ${toSymbol} ($${actualOutputUsd.toFixed(2)}) - Gas: $${gasUsdStr} = Net: $${actualNetUsd.toFixed(2)} [${diffText}] via ${selectedProtocol}`;
+          } else {
+            finalMsg = `[Swap] ${fromAmount} ${fromSymbol} ($${fromUsd}) swapped to ${toAmount} ${toSymbol} ($${toUsd}) ${comparisonText} from quote of ${quoteAmount} ${toSymbol} ($${quoteUsd}) [${diffText}] via ${selectedProtocol}`;
+          }
+
+          console.log(finalMsg);
+          logTrade(finalMsg);
+        } else {
+          console.log(`[Swap] ${amount} ${fromToken} swapped to ${settledAmount} ${toToken} from quote of ${quote.amountReturned} via ${selectedProtocol}`)
+        }
+
+        return { txHash, settledAmount, protocol: selectedProtocol };
+
+      } catch (error) {
+        console.error(`[Swap] Failed to execute swap with ${selectedProtocol}:`, error.message);
+        lastError = error;
+
+        // If this wasn't the last quote, try the next one
+        if (i < validQuotes.length - 1) {
+          console.log(`[Swap] Falling back to next best quote...`);
+          continue;
         }
       }
-    } else {
-      // approveToken is false, assume it's already approved (user's responsibility)
-      isTokenApproved = true;
     }
 
-    // Prepare EIP-5792 data for approvals if needed
-    const eip5792 = {};
-    if (removeApproval || !isTokenApproved) {
-      eip5792.shouldRemoveApproval = removeApproval;
-      eip5792.isTokenApproved = isTokenApproved;
-    }
-    
-    // Execute swap
-    const { txHash, settledAmount } = await swap({
-      protocol: protocol,
-      chain: chain,
-      signingWallet: signingWallet,
-      from: fromToken,
-      to: toToken,
-      amount: amount,
-      rawQuote: quote.rawQuote || quote,
-      extra: {
-        slippage: slippage,
-        eip5792: Object.keys(eip5792).length > 0 ? eip5792 : undefined
-      }
-    });
+    // If we get here, all quotes failed
+    throw new Error(`All ${validQuotes.length} adapter(s) failed to execute swap. Last error: ${lastError?.message}`);
 
-    // Pretty swap log with symbols and USD values if metadata provided
-    if (meta && Object.keys(meta).length > 0) {
-      const { signalPrice, swapDirection, fromSymbol, toSymbol, fromDecimals, toDecimals, fromPriceUsd, toPriceUsd } = meta;
-      const fromAmount = ethers.formatUnits(amount, Number(fromDecimals));
-      const toAmount = ethers.formatUnits(settledAmount, Number(toDecimals));
-      const quoteAmount = ethers.formatUnits(quote.amountReturned, Number(toDecimals));
-      const fromUsd = (Number(fromAmount) * Number(fromPriceUsd)).toFixed(2);
-      const toUsd = (Number(toAmount) * Number(toPriceUsd)).toFixed(2);
-      const quoteUsd = (Number(quoteAmount) * Number(toPriceUsd)).toFixed(2);
-      const comparisonText = buildSignalComparison(signalPrice, swapDirection, Number(fromAmount), Number(toAmount));
-      const msg = `[Swap] ${fromAmount} ${fromSymbol} ($${fromUsd}) swapped to ${toAmount} ${toSymbol} ($${toUsd}) ${comparisonText} from quote of ${quoteAmount} ${toSymbol} ($${quoteUsd})`;
-      console.log(msg);
-      logTrade(msg);
-    } else {
-      console.log(`[Swap] ${amount} ${fromToken} swapped to ${settledAmount} ${toToken} from quote of ${quote.amountReturned}`)
-    }
-    return { txHash, settledAmount };
   } catch (error) {
-    console.error('[Swap] Error executing swap');
+    console.error('[Swap] Error executing swap:', error.message);
     throw error;
   }
 }
