@@ -54,7 +54,7 @@ export function getTxs({
 				data: encodeFunctionData({
 					abi: erc20Abi,
 					functionName: 'approve',
-					args: [tokenApprovalAddress, fromAmount]
+					args: [tokenApprovalAddress, 2n ** 256n - 1n] // Infinite approval (max uint256)
 				})
 			});
 		}

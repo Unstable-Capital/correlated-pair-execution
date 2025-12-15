@@ -21,7 +21,7 @@ import * as odos from './adapters/odos.js';
 export const adapters = [
 	// matcha, cowswap,
 	paraswap,
-	// kyberswap, // Disabled temporarily for testing
+	kyberswap,
 	// inch, matchaGasless,
 	odos,
 	// matchaV2

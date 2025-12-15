@@ -1,6 +1,7 @@
 import { getQuote, swap } from './aggregatorFunctions.js';
 import { ethers } from 'ethers';
 import { logTrade } from '../services/logger.js';
+import { erc20Abi } from '../config/rpcConfig.js';
 
 /**
  * Execute a swap through the selected adapter.
@@ -36,12 +37,37 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
     });
     
     console.log(`[Swap] Quote received: ${quote.amountReturned || 'unknown'} output tokens for ${amount} input tokens`);
-    
+
+    // Check current allowance to avoid unnecessary approval transactions
+    let isTokenApproved = false;
+    if (approveToken) {
+      // Get the router address for this protocol
+      const tokenApprovalAddress = quote.tokenApprovalAddress;
+
+      if (tokenApprovalAddress) {
+        // Check current allowance on-chain
+        const tokenContract = new ethers.Contract(fromToken, erc20Abi, signingWallet);
+        const currentAllowance = await tokenContract.allowance(signingWallet.address, tokenApprovalAddress);
+
+        // If current allowance >= swap amount, we don't need to approve again
+        isTokenApproved = currentAllowance >= BigInt(amount);
+
+        if (isTokenApproved) {
+          console.log(`[Swap] Token already approved (current allowance: ${currentAllowance.toString()})`);
+        } else {
+          console.log(`[Swap] Current allowance insufficient (${currentAllowance.toString()} < ${amount}), will approve`);
+        }
+      }
+    } else {
+      // approveToken is false, assume it's already approved (user's responsibility)
+      isTokenApproved = true;
+    }
+
     // Prepare EIP-5792 data for approvals if needed
     const eip5792 = {};
-    if (removeApproval || approveToken) {
+    if (removeApproval || !isTokenApproved) {
       eip5792.shouldRemoveApproval = removeApproval;
-      eip5792.isTokenApproved = !approveToken; // If we need to approve, then it's not currently approved
+      eip5792.isTokenApproved = isTokenApproved;
     }
     
     // Execute swap
