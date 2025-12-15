@@ -798,6 +798,30 @@ const isNotFoundError = (err) =>
     (e.message || "").toLowerCase().includes("no results matching")
   );
 
+export async function fetchMorphoMarketPrices(marketUniqueKey, chainId) {
+  try {
+    const query = gql`
+      query MarketPrices($chainId: Int!, $marketUniqueKey: String!) {
+        marketByUniqueKey(chainId: $chainId, uniqueKey: $marketUniqueKey) {
+          loanAsset {
+            oraclePriceUsd
+          }
+          collateralAsset {
+            oraclePriceUsd
+          }
+        }
+      }
+    `;
+
+    const variables = { chainId, marketUniqueKey };
+    const { marketByUniqueKey } = await request(BLUE_API_URL, query, variables);
+    return marketByUniqueKey;
+  } catch (err) {
+    console.error(`[Morpho] Failed to fetch market prices for ${marketUniqueKey}:`, err);
+    throw err;
+  }
+}
+
 export async function fetchMorphoPoolUserPosition(userAddress, marketUniqueKey, chainId) {
   try {
     const query = gql`

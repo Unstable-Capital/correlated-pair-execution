@@ -1,7 +1,7 @@
 import { ethers } from "ethers";
 import { chainId as chainIds } from "../config/chainIdConfig.js";
 import { address } from "../config/addressConfig.js";
-import { loadMorphoPools, loadMorphoVaults, fetchMorphoPoolUserPosition, fetchMorphoVaultUserPosition, morphoSupplyCollateral, morphoWithdrawCollateral, morphoBorrow, morphoRepay, morphoSupplyVault, morphoRedeemVault, createMorphoBlueContract } from "./morpho.js";
+import { loadMorphoPools, loadMorphoVaults, fetchMorphoPoolUserPosition, fetchMorphoVaultUserPosition, fetchMorphoMarketPrices, morphoSupplyCollateral, morphoWithdrawCollateral, morphoBorrow, morphoRepay, morphoSupplyVault, morphoRedeemVault, createMorphoBlueContract } from "./morpho.js";
 import { metaMorphoAbi } from "@morpho-org/blue-sdk-viem";
 import { AaveQueryError } from "../errors.js";
 import { aaveSupply, aaveWithdraw, aaveBorrow, aaveRepay, initializeAaveContracts } from "./aave.js";
@@ -401,6 +401,13 @@ class MorphoLendingProvider extends BaseProvider {
       this.chainNumericId
     );
     if (!marketPosition) {
+      // No user position, but we still need oracle prices
+      const marketData = await fetchMorphoMarketPrices(this.marketUniqueKey, this.chainNumericId);
+      const collateralOraclePrice = marketData.collateralAsset.oraclePriceUsd;
+      const loanOraclePrice = marketData.loanAsset.oraclePriceUsd;
+      const token0Usd = this.collateralSlot === "token0" ? String(collateralOraclePrice) : String(loanOraclePrice);
+      const token1Usd = this.collateralSlot === "token1" ? String(collateralOraclePrice) : String(loanOraclePrice);
+
       logProviderTokenPosition(this.id, tokenContracts.token0Symbol, {
         wallet: "0",
         collateral: "0",
@@ -419,7 +426,7 @@ class MorphoLendingProvider extends BaseProvider {
       });
       return {
         token0: {
-          usdPrice: "0",
+          usdPrice: token0Usd,
           collateral: "0",
           debt: "0",
           asset: "0",
@@ -427,7 +434,7 @@ class MorphoLendingProvider extends BaseProvider {
           usdNet: "0",
         },
         token1: {
-          usdPrice: "0",
+          usdPrice: token1Usd,
           collateral: "0",
           debt: "0",
           asset: "0",
@@ -764,30 +771,21 @@ export async function createAaveProvider({
     tokenContracts.addresses.token1
   );
 
-  const safetyMargin = Math.max(
-    0,
-    Math.round(safetyMarginPercent / 100)
-  );
-  const roundingMargin = Math.max(
-    0,
-    Math.round(roundingMarginPercent / 100)
-  );
-
   const t0 = aaveContracts.tokenData.token0;
   const t1 = aaveContracts.tokenData.token1;
 
   const token0TradingLTV = Math.max(
     0,
     Math.min(
-      Number(t0.liquidationLtv) * (1 - safetyMargin),
-      Number(t0.borrowLtv) * (1 - roundingMargin)
+      Number(t0.liquidationLtv) - safetyMarginPercent * 100,
+      Number(t0.borrowLtv) - roundingMarginPercent * 100
     )
   ) / 10000;
   const token1TradingLTV = Math.max(
     0,
     Math.min(
-      Number(t1.liquidationLtv) * (1 - safetyMargin),
-      Number(t1.borrowLtv) * (1 - roundingMargin)
+      Number(t1.liquidationLtv) - safetyMarginPercent * 100,
+      Number(t1.borrowLtv) - roundingMarginPercent * 100
     )
   ) / 10000;
 
@@ -1415,10 +1413,11 @@ export class LendingProviderManager {
           total.token0.debt += Number(position.token0.debt ?? 0);
           total.token0.asset += Number(position.token0.asset ?? 0);
           total.token0.usdNet += Number(position.token0.usdNet ?? 0);
-          // Use the first Usd price that appears.
+          // Use the first non-zero Usd price that appears.
           // Warning: this is only used for calculating the initial net balance, and shouldn't be used for trading, because it depends on specific protocol's oracle.
-          if (position.token0.usdPrice != null && total.token0.usdPrice == null) {
-            total.token0.usdPrice = Number(position.token0.usdPrice);
+          const priceNum = Number(position.token0.usdPrice ?? 0);
+          if (priceNum > 0 && (total.token0.usdPrice == null || total.token0.usdPrice === 0)) {
+            total.token0.usdPrice = priceNum;
           }
         }
         if (position.token1) {
@@ -1427,10 +1426,11 @@ export class LendingProviderManager {
           total.token1.debt += Number(position.token1.debt ?? 0);
           total.token1.asset += Number(position.token1.asset ?? 0);
           total.token1.usdNet += Number(position.token1.usdNet ?? 0);
-          // Use the first Usd price that appears.
+          // Use the first non-zero Usd price that appears.
           // Warning: this is only used for calculating the initial net balance, and shouldn't be used for trading, because it depends on specific protocol's oracle.
-          if (position.token1.usdPrice != null && total.token1.usdPrice == null) {
-            total.token1.usdPrice = Number(position.token1.usdPrice);
+          const priceNum = Number(position.token1.usdPrice ?? 0);
+          if (priceNum > 0 && (total.token1.usdPrice == null || total.token1.usdPrice === 0)) {
+            total.token1.usdPrice = priceNum;
           }
         }
 
@@ -1454,7 +1454,7 @@ export class LendingProviderManager {
 
   async supplyCollateral(market, params) {
     const key = market || "token0";
-    const providerId = this.bestMarkets?.bestLending?.[key];
+    const providerId = this.bestMarkets?.bestLending?.[key]?.id;
     if (!providerId) throw new Error("[Lending Provider] No active lending market set for supplyCollateral");
     const provider = this.providerMap[providerId];
     return provider.supplyCollateral(params);
@@ -1462,7 +1462,7 @@ export class LendingProviderManager {
 
   async supply(market, params) {
     const key = market || "token0";
-    const providerId = this.bestMarkets?.bestEarning?.[key];
+    const providerId = this.bestMarkets?.bestEarning?.[key]?.id;
     if (!providerId) throw new Error("[Lending Provider] No active earning market set for supply");
     const provider = this.providerMap[providerId];
     return provider.supply(params);
@@ -1470,7 +1470,7 @@ export class LendingProviderManager {
 
   async withdraw(market, params) {
     const key = market || "token0";
-    const providerId = this.bestMarkets?.bestEarning?.[key];
+    const providerId = this.bestMarkets?.bestEarning?.[key]?.id;
     if (!providerId) throw new Error("[Lending Provider] No active earning market set for withdraw");
     const provider = this.providerMap[providerId];
     return provider.withdraw(params);
@@ -1478,7 +1478,7 @@ export class LendingProviderManager {
 
   async withdrawCollateral(market, params) {
     const key = market || "token0";
-    const providerId = this.bestMarkets?.bestLending?.[key];
+    const providerId = this.bestMarkets?.bestLending?.[key]?.id;
     if (!providerId) throw new Error("[Lending Provider] No active lending market set for withdrawCollateral");
     const provider = this.providerMap[providerId];
     return provider.withdrawCollateral(params);
@@ -1486,18 +1486,60 @@ export class LendingProviderManager {
 
   async borrow(market, params) {
     const key = market || "token0";
-    const providerId = this.bestMarkets?.bestLending?.[key];
+    const providerId = this.bestMarkets?.bestLending?.[key]?.id;
     if (!providerId) throw new Error("[Lending Provider] No active lending market set for borrow");
     const provider = this.providerMap[providerId];
+    if (!provider) throw new Error(`[Lending Provider] Provider not found for borrow: ${providerId}`);
     return provider.borrow(params);
   }
 
   async repay(market, params) {
     const key = market || "token0";
-    const providerId = this.bestMarkets?.bestLending?.[key];
+    const providerId = this.bestMarkets?.bestLending?.[key]?.id;
     if (!providerId) throw new Error("[Lending Provider] No active lending market set for repay");
     const provider = this.providerMap[providerId];
+    if (!provider) throw new Error(`[Lending Provider] Provider not found for repay: ${providerId}`);
     return provider.repay(params);
+  }
+
+  /**
+   * Get the position data and trading LTV for the selected lending provider for a specific market.
+   * This should be used for leverage/deleverage operations instead of the aggregated position data.
+   */
+  getLendingProviderPositionData(market) {
+    const key = market || "token0";
+    const bestMarket = this.bestMarkets?.bestLending?.[key];
+    if (!bestMarket) throw new Error(`[Lending Provider] No active lending market set for ${key}`);
+
+    const provider = this.providerMap[bestMarket.id];
+    if (!provider) throw new Error(`[Lending Provider] Provider not found: ${bestMarket.id}`);
+    if (!provider.position) throw new Error(`[Lending Provider] Provider position not fetched for: ${bestMarket.id}`);
+
+    return {
+      position: provider.position,
+      tradingLtv: bestMarket.tradingLtv,
+      targetLtv: bestMarket.targetLtv,
+      providerId: bestMarket.id,
+    };
+  }
+
+  /**
+   * Get the position data for the selected earning provider for a specific market.
+   * This should be used for supply/withdraw operations instead of the aggregated position data.
+   */
+  getEarningProviderPositionData(market) {
+    const key = market || "token0";
+    const bestMarket = this.bestMarkets?.bestEarning?.[key];
+    if (!bestMarket) throw new Error(`[Earning Provider] No active earning market set for ${key}`);
+
+    const provider = this.providerMap[bestMarket.id];
+    if (!provider) throw new Error(`[Earning Provider] Provider not found: ${bestMarket.id}`);
+    if (!provider.position) throw new Error(`[Earning Provider] Provider position not fetched for: ${bestMarket.id}`);
+
+    return {
+      position: provider.position,
+      providerId: bestMarket.id,
+    };
   }
 }
 
