@@ -8,6 +8,7 @@ export async function sendTx(calls, signingWallet, options = {}) {
   }
 
   let lastHash = '';
+  let totalGasUsed = 0n;
 	// console.log("calls: ", calls);
   for (const call of calls) {
     const { to, data, value } = call;
@@ -37,6 +38,11 @@ export async function sendTx(calls, signingWallet, options = {}) {
     // console.log("txResponse: ", txResponse);
     // console.log("receipt: ", receipt);
 
+    // Track gas used
+    if (receipt.gasUsed) {
+      totalGasUsed += BigInt(receipt.gasUsed);
+    }
+
     if (typeof onReceipt === 'function') {
       try {
         await onReceipt(receipt);
@@ -45,9 +51,9 @@ export async function sendTx(calls, signingWallet, options = {}) {
         console.error('[sendTx] onReceipt callback failed:', err);
       }
     }
-    
+
     lastHash = receipt.hash;
   }
 
-  return lastHash;
+  return { hash: lastHash, gasUsed: totalGasUsed };
 }

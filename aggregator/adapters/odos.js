@@ -123,7 +123,7 @@ export async function swap({ signingWallet, tokens, fromAmount, from, rawQuote, 
 	});
 
 	let settledAmount = null;
-	const txHash = await sendTx(txs, signingWallet, {
+	const { hash: txHash, gasUsed } = await sendTx(txs, signingWallet, {
 		onReceipt: (receipt) => {
 			const value = extractSettledAmount(receipt, tokens?.toToken?.address, signingWallet.address);
 			if (value != null) {
@@ -134,7 +134,8 @@ export async function swap({ signingWallet, tokens, fromAmount, from, rawQuote, 
 
 	return {
 		txHash,
-		settledAmount: settledAmount != null ? settledAmount.toString() : null
+		settledAmount: settledAmount != null ? settledAmount.toString() : null,
+		gasUsed: gasUsed.toString()
 	};
 }
 

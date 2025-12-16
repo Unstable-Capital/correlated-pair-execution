@@ -34,6 +34,9 @@ export const address = {
     tbbtc: "0x18084fbA666a33d37592fA2633fD49a74DD93a88", // 18 decimals
   },
   arbitrum: {
+    weth: "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+    usdc: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", // Native USDC
+
     aave: {
       poolProxy: "0x794a61358D6845594F94dc1DB02A252b5b4814aD"
     }

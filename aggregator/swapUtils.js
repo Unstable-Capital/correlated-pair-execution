@@ -3,6 +3,17 @@ import { adapters } from './list.js';
 import { ethers } from 'ethers';
 import { logTrade } from '../services/logger.js';
 import { erc20Abi, chainlinkEthUsdFeed, chainlinkAggregatorV3Abi } from '../config/rpcConfig.js';
+import { getBaselineSlippage } from './slippageConfig.js';
+import { getSlippageHistoryManager } from './slippageHistory.js';
+
+// Slippage adjustment parameters
+const SLIPPAGE_ADJUSTMENT = {
+  multiplier: 1.5,              // Multiplier for slippage adjustment
+  successRateHigh: 0.95,        // Above this, can try tighter slippage
+  successRateLow: 0.88,         // Below this, need more slippage
+  minSlippage: 0.05,            // Minimum 0.05%
+  maxSlippage: 2.0              // Maximum 2.0%
+};
 
 /**
  * Execute a swap through the best available adapter from the specified protocols.
@@ -18,11 +29,23 @@ import { erc20Abi, chainlinkEthUsdFeed, chainlinkAggregatorV3Abi } from '../conf
  * @param {Object} [meta={}] - Optional metadata for logging (symbols, decimals, USD prices, nativeTokenPriceUsd for gas accounting).
  * @returns {Promise<{txHash: string, settledAmount: string, protocol: string}>} - Executed tx hash, output amount, and protocol used.
  */
-export async function executeSwap(chain, fromToken, toToken, amount, signingWallet, protocols = null, slippage = '0.3', removeApproval = false, approveToken = false, meta = {}) {
+export async function executeSwap(chain, fromToken, toToken, amount, signingWallet, protocols = null, slippage = null, removeApproval = false, approveToken = false, meta = {}) {
+  const historyManager = getSlippageHistoryManager();
+
   try {
     console.log(`[Swap] Executing swap: ${amount} wei from ${fromToken} to ${toToken} on ${chain}`);
     if (removeApproval) console.log(`[Swap] Will remove existing token approval`);
     if (approveToken) console.log(`[Swap] Will approve token before swap`);
+
+    // Get baseline slippage from config or use provided value
+    let baselineSlippage;
+    if (slippage !== null) {
+      baselineSlippage = typeof slippage === 'string' ? parseFloat(slippage) : slippage;
+      console.log(`[Swap] Using provided slippage: ${baselineSlippage}%`);
+    } else {
+      baselineSlippage = getBaselineSlippage(chain, fromToken, toToken, 0.5);
+      console.log(`[Swap] Using baseline slippage from config: ${baselineSlippage}%`);
+    }
 
     // Filter adapters based on protocols parameter
     let allowedAdapters = adapters;
@@ -40,8 +63,29 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
     }
 
     // Get current gas price for gas cost calculation
+    // On EIP-1559 chains, use baseFee + priorityFee for more accurate estimate
+    // (maxFeePerGas is the ceiling, not the expected cost)
     const feeData = await signingWallet.provider.getFeeData();
-    const gasPrice = feeData.gasPrice || feeData.maxFeePerGas || BigInt(0);
+    let gasPrice;
+    if (feeData.gasPrice) {
+      // Legacy chain or node returning legacy pricing
+      gasPrice = feeData.gasPrice;
+    } else if (feeData.maxFeePerGas && feeData.maxPriorityFeePerGas) {
+      // EIP-1559 chain: estimate effective gas price using baseFee + priorityFee
+      try {
+        const latestBlock = await signingWallet.provider.getBlock('latest');
+        if (latestBlock?.baseFeePerGas) {
+          gasPrice = latestBlock.baseFeePerGas + feeData.maxPriorityFeePerGas;
+        } else {
+          // Fallback: use maxFeePerGas if baseFee unavailable
+          gasPrice = feeData.maxFeePerGas;
+        }
+      } catch {
+        gasPrice = feeData.maxFeePerGas;
+      }
+    } else {
+      gasPrice = BigInt(0);
+    }
     console.log(`[Swap] Current gas price: ${ethers.formatUnits(gasPrice, 'gwei')} gwei`);
 
     // Fetch ETH price from Chainlink if not provided in meta
@@ -62,10 +106,17 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
       }
     }
 
-    // Get quotes from allowed adapters
+    // Get quotes from allowed adapters with adapter-specific slippage
     console.log(`[Swap] Fetching quotes...`);
     const quotePromises = allowedAdapters.map(async (adapter) => {
       try {
+        // Get adapter-specific adjusted slippage
+        const adapterSlippage = getAdapterAdjustedSlippage(
+          adapter.name,
+          baselineSlippage,
+          historyManager
+        );
+
         const quote = await getQuote({
           protocol: adapter.name,
           chain: chain,
@@ -74,16 +125,26 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
           amount: amount,
           extra: {
             userAddress: signingWallet.address,
-            slippage: slippage
+            slippage: adapterSlippage.toString()
           }
         });
         const estimatedGas = BigInt(quote.estimatedGas || '0');
         const gasCostWei = estimatedGas * gasPrice;
 
+        // Get historical actual slippage for this adapter
+        const historicalSlippage = historyManager.getHistoricalSlippage(
+          adapter.name,
+          chain,
+          fromToken,
+          toToken
+        );
+
         return {
           protocol: adapter.name,
           quote: quote,
           amountReturned: BigInt(quote.amountReturned || '0'),
+          quotedSlippage: adapterSlippage,
+          historicalSlippage: historicalSlippage,
           estimatedGas,
           gasCostWei
         };
@@ -100,25 +161,36 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
       throw new Error('No valid quotes received from any adapter');
     }
 
-    // Calculate net value for each quote accounting for gas costs
+    // Calculate net value for each quote accounting for historical slippage and gas costs
     const nativeTokenAddress = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
     const isOutputNative = toToken.toLowerCase() === nativeTokenAddress.toLowerCase() ||
                            (meta.toSymbol && (meta.toSymbol === 'ETH' || meta.toSymbol === 'WETH'));
 
     validQuotes.forEach(q => {
+      // Adjust quoted output by historical slippage
+      let adjustedOutput = q.amountReturned;
+      if (q.historicalSlippage !== null && q.historicalSlippage > 0) {
+        // Expected actual output = quoted output × (1 - historical_slippage/100)
+        const slippageFactor = BigInt(Math.floor((1 - q.historicalSlippage / 100) * 10000));
+        adjustedOutput = (q.amountReturned * slippageFactor) / 10000n;
+        q.expectedOutput = adjustedOutput;
+      } else {
+        q.expectedOutput = q.amountReturned;
+      }
+
       if (nativeTokenPriceUsd && meta.toPriceUsd) {
-        // Calculate net value in USD
-        const outputValueUsd = Number(ethers.formatUnits(q.amountReturned, meta.toDecimals || 18)) * Number(meta.toPriceUsd);
+        // Calculate net value in USD using expected (adjusted) output
+        const outputValueUsd = Number(ethers.formatUnits(q.expectedOutput, meta.toDecimals || 18)) * Number(meta.toPriceUsd);
         const gasCostUsd = Number(ethers.formatUnits(q.gasCostWei, 18)) * Number(nativeTokenPriceUsd);
         q.outputValueUsd = outputValueUsd;
         q.gasCostUsd = gasCostUsd;
         q.netValueUsd = outputValueUsd - gasCostUsd;
       } else if (isOutputNative) {
         // Output is native token, subtract gas cost directly
-        q.netValue = q.amountReturned - q.gasCostWei;
+        q.netValue = q.expectedOutput - q.gasCostWei;
       } else {
-        // Can't accurately compare with gas costs, use raw output
-        q.netValue = q.amountReturned;
+        // Can't accurately compare with gas costs, use adjusted output
+        q.netValue = q.expectedOutput;
       }
     });
 
@@ -131,25 +203,33 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
 
     // Log all quotes in a concise, human-readable format
     console.log(`\n[Swap] Quotes comparison (${validQuotes.length} received):`);
-    console.log('─'.repeat(90));
+    console.log('─'.repeat(95));
 
     if (meta.toSymbol && meta.toDecimals) {
       validQuotes.forEach((q, i) => {
-        const outputAmount = ethers.formatUnits(q.amountReturned, meta.toDecimals);
+        const quotedAmount = ethers.formatUnits(q.amountReturned, meta.toDecimals);
+        const expectedAmount = ethers.formatUnits(q.expectedOutput, meta.toDecimals);
         const gasCostEth = ethers.formatUnits(q.gasCostWei, 18);
 
         if (q.netValueUsd !== undefined) {
           const rank = `${i + 1}.`.padStart(3);
           const protocol = q.protocol.padEnd(10);
-          const outputStr = `${Number(outputAmount).toFixed(6)} ${meta.toSymbol}`.padEnd(18);
+          const quotedStr = `${Number(quotedAmount).toFixed(6)} ${meta.toSymbol}`.padEnd(18);
           const outputUsd = `$${q.outputValueUsd.toFixed(2)}`.padStart(8);
           // Show more precision for gas if it's very small
           const gasUsdStr = q.gasCostUsd < 0.01 ? q.gasCostUsd.toFixed(4) : q.gasCostUsd.toFixed(2);
           const gasUsd = `$${gasUsdStr}`.padStart(8);
           const netUsd = `$${q.netValueUsd.toFixed(2)}`.padStart(8);
-          console.log(`  ${rank} ${protocol} → ${outputStr} (${outputUsd}) - Gas: ${gasUsd} = Net: ${netUsd}`);
+
+          // Show historical adjustment if applied
+          let adjNote = '';
+          if (q.historicalSlippage !== null && q.historicalSlippage > 0) {
+            adjNote = ` [adj: -${q.historicalSlippage.toFixed(2)}%]`;
+          }
+
+          console.log(`  ${rank} ${protocol} → ${quotedStr} (${outputUsd}) - Gas: ${gasUsd} = Net: ${netUsd}${adjNote}`);
         } else {
-          const outputStr = `${Number(outputAmount).toFixed(6)} ${meta.toSymbol}`;
+          const outputStr = `${Number(quotedAmount).toFixed(6)} ${meta.toSymbol}`;
           const gasStr = `${Number(gasCostEth).toFixed(6)} ETH`;
           console.log(`  ${i + 1}. ${q.protocol.padEnd(10)} → ${outputStr.padEnd(20)} (gas: ${gasStr})`);
         }
@@ -160,7 +240,7 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
         console.log(`  ${i + 1}. ${q.protocol.padEnd(10)} → ${q.amountReturned.toString().padEnd(25)} (gas: ${Number(gasCostEth).toFixed(6)} ETH)`);
       });
     }
-    console.log('─'.repeat(90) + '\n');
+    console.log('─'.repeat(95) + '\n');
 
     // Try each quote in order until one succeeds
     let lastError;
@@ -203,7 +283,8 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
         }
 
         // Execute swap
-        const { txHash, settledAmount } = await swap({
+        const swapStartTime = Date.now();
+        const { txHash, settledAmount, gasUsed } = await swap({
           protocol: selectedProtocol,
           chain: chain,
           signingWallet: signingWallet,
@@ -212,9 +293,26 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
           amount: amount,
           rawQuote: quote.rawQuote || quote,
           extra: {
-            slippage: slippage,
+            slippage: validQuotes[i].quotedSlippage.toString(),
             eip5792: Object.keys(eip5792).length > 0 ? eip5792 : undefined
           }
+        });
+
+        // Record successful swap execution in history
+        historyManager.recordSwap({
+          protocol: selectedProtocol,
+          chain: chain,
+          fromToken: fromToken,
+          toToken: toToken,
+          amountIn: amount,
+          quotedOutput: quote.amountReturned,
+          actualOutput: settledAmount,
+          quotedSlippage: validQuotes[i].quotedSlippage,
+          success: true,
+          gasUsed: gasUsed,
+          gasPrice: gasPrice.toString(),
+          timestamp: swapStartTime,
+          txHash: txHash
         });
 
         // Success! Log and return
@@ -261,6 +359,24 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
       } catch (error) {
         console.error(`[Swap] Failed to execute swap with ${selectedProtocol}:`, error.message);
         lastError = error;
+
+        // Record failed swap execution in history
+        historyManager.recordSwap({
+          protocol: selectedProtocol,
+          chain: chain,
+          fromToken: fromToken,
+          toToken: toToken,
+          amountIn: amount,
+          quotedOutput: quote.amountReturned,
+          actualOutput: null,
+          quotedSlippage: validQuotes[i].quotedSlippage,
+          success: false,
+          gasUsed: null,
+          gasPrice: gasPrice.toString(),
+          timestamp: Date.now(),
+          txHash: null,
+          error: error.message
+        });
 
         // If this wasn't the last quote, try the next one
         if (i < validQuotes.length - 1) {
@@ -319,6 +435,43 @@ export const TradeDirection = {
   TOKEN0_TO_TOKEN1: 'TOKEN0_TO_TOKEN1',
   TOKEN1_TO_TOKEN0: 'TOKEN1_TO_TOKEN0'
 };
+
+/**
+ * Get adapter-specific adjusted slippage based on historical success rate
+ * @param {string} protocol - Adapter name
+ * @param {number} baselineSlippage - Baseline slippage from config
+ * @param {SlippageHistoryManager} historyManager - History manager instance
+ * @returns {number} Adjusted slippage percentage
+ */
+function getAdapterAdjustedSlippage(protocol, baselineSlippage, historyManager) {
+  const successRate = historyManager.getSuccessRate(protocol);
+
+  // If no historical data, use baseline
+  if (successRate === null) {
+    return baselineSlippage;
+  }
+
+  let adjustedSlippage = baselineSlippage;
+
+  // If success rate is low, increase slippage
+  if (successRate < SLIPPAGE_ADJUSTMENT.successRateLow) {
+    adjustedSlippage = baselineSlippage * SLIPPAGE_ADJUSTMENT.multiplier;
+    console.log(`[Slippage] ${protocol} success rate ${(successRate * 100).toFixed(1)}% is low, increasing slippage: ${baselineSlippage}% → ${adjustedSlippage.toFixed(2)}%`);
+  }
+  // If success rate is very high, can try tighter slippage
+  else if (successRate > SLIPPAGE_ADJUSTMENT.successRateHigh) {
+    adjustedSlippage = baselineSlippage / SLIPPAGE_ADJUSTMENT.multiplier;
+    console.log(`[Slippage] ${protocol} success rate ${(successRate * 100).toFixed(1)}% is high, decreasing slippage: ${baselineSlippage}% → ${adjustedSlippage.toFixed(2)}%`);
+  }
+
+  // Apply bounds
+  adjustedSlippage = Math.max(
+    SLIPPAGE_ADJUSTMENT.minSlippage,
+    Math.min(SLIPPAGE_ADJUSTMENT.maxSlippage, adjustedSlippage)
+  );
+
+  return adjustedSlippage;
+}
 
 // `signalPrice` is always token1 / token0
 function buildSignalComparison(signalPrice, swapDirection, fromAmount, toAmount) {

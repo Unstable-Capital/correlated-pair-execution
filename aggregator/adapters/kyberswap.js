@@ -62,14 +62,8 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 	const tokenFrom = from === zeroAddress ? nativeToken : from;
 	const tokenTo = to === zeroAddress ? nativeToken : to;
 
-	// console.log("tokenFrom:", tokenFrom);
-	// console.log("tokenTo:", tokenTo);
-	// console.log("amount:", amount);
-	// console.log("chain:", chain);
-	// console.log("clientId:", clientId);
-	// console.log("chainToId[chain]:", chainToId[chain]);
-
-	const quote = await fetch(
+	// Fetch route quote
+	const quoteResponse = await fetch(
 		`https://aggregator-api.kyberswap.com/${
 			chainToId[chain]
 		}/api/v1/routes?tokenIn=${tokenFrom}&tokenOut=${tokenTo}&amountIn=${amount}&gasInclude=true`,
@@ -78,30 +72,52 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 				'x-client-id': clientId
 			}
 		}
-	).then((r) => r.json());
+	);
 
-	// console.log("log quote:", quote);
+	if (!quoteResponse.ok) {
+		throw new Error(`KyberSwap route API error: ${quoteResponse.status} ${quoteResponse.statusText}`);
+	}
 
-	const tx = extra.userAddress === zeroAddress ? null : await fetch(
-		`https://aggregator-api.kyberswap.com/${chainToId[chain]}/api/v1/route/build`,
-		{
-			headers: {
-				'x-client-id': clientId
-			},
-			method: "POST",
-			body: JSON.stringify({
-				routeSummary: quote.data.routeSummary, 
-				sender: extra.userAddress,
-				recipient: extra.userAddress,
-				slippageTolerance: +extra.slippage * 100,
-				source: clientId
-			})
+	const quote = await quoteResponse.json();
+
+	if (!quote.data?.routeSummary) {
+		const errorMsg = quote.message || quote.error || 'No route found';
+		throw new Error(`KyberSwap quote failed: ${errorMsg}`);
+	}
+
+	// Build transaction if user address provided
+	let tx = null;
+	if (extra.userAddress !== zeroAddress) {
+		const buildResponse = await fetch(
+			`https://aggregator-api.kyberswap.com/${chainToId[chain]}/api/v1/route/build`,
+			{
+				headers: {
+					'x-client-id': clientId
+				},
+				method: "POST",
+				body: JSON.stringify({
+					routeSummary: quote.data.routeSummary,
+					sender: extra.userAddress,
+					recipient: extra.userAddress,
+					slippageTolerance: +extra.slippage * 100,
+					source: clientId
+				})
+			}
+		);
+
+		if (!buildResponse.ok) {
+			throw new Error(`KyberSwap build API error: ${buildResponse.status} ${buildResponse.statusText}`);
 		}
-	).then((r) => r.json());
 
-	// console.log(tx);
+		tx = await buildResponse.json();
 
-	let gas = tx === null? quote.data.routeSummary.gas : tx.data.gas;
+		if (!tx.data) {
+			const errorMsg = tx.message || tx.error || 'Failed to build transaction';
+			throw new Error(`KyberSwap build failed: ${errorMsg}`);
+		}
+	}
+
+	let gas = tx === null ? quote.data.routeSummary.gas : tx.data.gas;
 
 	if(tx !== null){
 		if(routers[chain].toLowerCase() !== tx.data.routerAddress.toLowerCase()){
@@ -130,7 +146,7 @@ export async function swap({ signingWallet, tokens, fromAmount, from, rawQuote, 
 	});
 
 	let settledAmount = null;
-	const txHash = await sendTx(txs, signingWallet, {
+	const { hash: txHash, gasUsed } = await sendTx(txs, signingWallet, {
 		onReceipt: (receipt) => {
 			const value = extractSettledAmount(receipt, tokens?.toToken?.address, signingWallet.address);
 			if (value != null) {
@@ -141,7 +157,8 @@ export async function swap({ signingWallet, tokens, fromAmount, from, rawQuote, 
 
 	return {
 		txHash,
-		settledAmount: settledAmount != null ? settledAmount.toString() : null
+		settledAmount: settledAmount != null ? settledAmount.toString() : null,
+		gasUsed: gasUsed.toString()
 	};
 }
 
