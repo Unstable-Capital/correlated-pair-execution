@@ -1,10 +1,10 @@
 import jStat from 'jstat';
 import { ethers } from 'ethers';
 import fs from 'fs';
-import { leverage, deleverage, Market } from '../leverage/common.js';
 import { checkPosition } from './utils.js';
 import { logTrade } from './logger.js';
 import { LendingProviderManager, MultiMarketPosition } from '../leverage/providers.js';
+import { executeAction } from './actionExecutor.js';
 
 // Enums for type safety and consistency
 export const Position = {
@@ -67,7 +67,7 @@ let entryRatio = null; // ratio at entry (for Lido mode) or price at entry (for 
  * @returns {{position: string, multiMarketPositions: string[]}} - Position enum value and array of MultiMarketPosition enums (kept for future, currently unused)
  * @throws {Error} - If unable to determine position due to invalid data
  */
-function determinePosition(positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager) {
+export function determinePosition(positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager) {
   try {
     // MULTI MARKET ERROR SCENARIOS
     // Check if we have multiple distinct market IDs with non-zero positions
@@ -377,7 +377,7 @@ function selectMarketToUnwind(lendingProviderManager, walletPosition) {
  * @param {Object} walletPosition - Wallet balances for leverage calculation
  * @returns {string} - Action enum value
  */
-function determineAction(newPosition, newSignal, lendingProviderManager = null, walletPosition = null) {
+export function determineAction(newPosition, newSignal, lendingProviderManager = null, walletPosition = null) {
   // multiMarketPositions parameter kept for potential future use but currently unused
   // MULTI-MARKET ERROR SCENARIO - unwind from easiest market
   if (newPosition === Position.MULTI_MARKET) {
@@ -687,317 +687,33 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
       token1: { wallet: config.positionData.token1.wallet || 0 }
     };
 
-    const action = determineAction(position, signal, [], lendingProviderManager, walletPosition);
+    const action = determineAction(position, signal, lendingProviderManager, walletPosition);
 
     // Log if not NO_ACTION
     if (action !== Action.NO_ACTION) {
       logTrade(`Action: ${action}, Signal: ${signal}, Position: ${position}`);
     }
 
-    // Execute the determined action
-    let actionDesc;
-    switch (action) {
-      case Action.TOKEN0_LEVERAGE:
-        actionDesc = requireLido ? 'LONG wstETH (leverage token0)' : 'LONG token0 (leverage token0)';
-        console.log(`➡️ ${actionDesc}`);
-        
-        try {
-          // Use leverage function
-          await leverage({
-            targetToken: 'token0',
-            positionData: config.positionData,
-            userAddress: signer.address,
-            signingTokenContracts: tokenContracts,
-            lendingProviderManager: lendingProviderManager,
-            signingWallet: signer,
-            tradingLtv: token0TradingLTV,
-            chain: config.chain,
-            aggregator: 'kyberswap',
-            slippage: '0.5',
-            approveToken: config.approveToken === true,
-            signalPrice: currentValue
-          });
-          
-          // Check and cache updated position if leverage successful
-          config.positionData = await checkPosition({
-            tokenContracts,
-            userAddress: signer.address,
-            lendingProviderManager,
-          });
-          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
-          
-          console.log(`[Mean Revert] Position after token0 leverage: ${position}`);
-        } catch (error) {
-          console.error('[Mean Revert] Failed to execute token0 leverage');
-          throw error;
-        }
-        break;
-      case Action.TOKEN1_LEVERAGE:
-        actionDesc = requireLido ? 'LONG ETH (leverage token1)' : 'LONG token1 (leverage token1)';
-        console.log(`➡️ ${actionDesc}`);
-        
-        try {
-          // Use leverage function
-          await leverage({
-            targetToken: 'token1',
-            positionData: config.positionData,
-            userAddress: signer.address,
-            signingTokenContracts: tokenContracts,
-            lendingProviderManager: lendingProviderManager,
-            signingWallet: signer,
-            tradingLtv: token1TradingLTV,
-            chain: config.chain,
-            aggregator: 'kyberswap',
-            slippage: '0.5',
-            approveToken: config.approveToken === true,
-            signalPrice: currentValue
-          });
-          
-          // Check and cache updated position if leverage successful
-          config.positionData = await checkPosition({
-            tokenContracts,
-            userAddress: signer.address,
-            lendingProviderManager,
-          });
-          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
-          
-          console.log(`[Mean Revert] Position after token1 leverage: ${position}`);
-        } catch (error) {
-          console.error('[Mean Revert] Failed to execute token1 leverage');
-          throw error;
-        }
-        break;
-      case Action.TOKEN0_DELEVERAGE:
-        actionDesc = requireLido ? 'Deleverage token0 (close/reduce wstETH position)' : 'Deleverage token0 (close/reduce token0 position)';
-        console.log(`🛑 ${actionDesc}`);
-        
-        try {
-          // Use deleverage function
-          await deleverage({
-            collateralToken: 'token0',
-            positionData: config.positionData,
-            userAddress: signer.address,
-            signingTokenContracts: tokenContracts,
-            lendingProviderManager: lendingProviderManager,
-            signingWallet: signer,
-            tradingLtv: token0TradingLTV,
-            otherTradingLtv: token1TradingLTV,
-            chain: config.chain,
-            aggregator: 'kyberswap',
-            slippage: '1.0',
-            approveToken: config.approveToken === true,
-            signalPrice: currentValue
-          });
-          
-          // Check and cache updated position if deleverage successful
-          config.positionData = await checkPosition({
-            tokenContracts,
-            userAddress: signer.address,
-            lendingProviderManager,
-          });
-          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
-          
-          console.log(`[Mean Revert] Position after token0 deleverage: ${position}`);
-        } catch (error) {
-          console.error('[Mean Revert] Failed to execute token0 deleverage');
-          throw error;
-        }
-        break;
-      case Action.TOKEN1_DELEVERAGE:
-        actionDesc = requireLido ? 'Deleverage token1 (close/reduce ETH position)' : 'Deleverage token1 (close/reduce token1 position)';
-        console.log(`🛑 ${actionDesc}`);
-        
-        try {
-          // Use deleverage function
-          await deleverage({
-            collateralToken: 'token1',
-            positionData: config.positionData,
-            userAddress: signer.address,
-            signingTokenContracts: tokenContracts,
-            lendingProviderManager: lendingProviderManager,
-            signingWallet: signer,
-            tradingLtv: token1TradingLTV,
-            otherTradingLtv: token0TradingLTV,
-            chain: config.chain,
-            aggregator: 'kyberswap',
-            slippage: '1.0',
-            approveToken: config.approveToken === true,
-            signalPrice: currentValue
-          });
-          
-          // Check and cache updated position if deleverage successful
-          config.positionData = await checkPosition({
-            tokenContracts,
-            userAddress: signer.address,
-            lendingProviderManager,
-          });
-          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
-          
-          console.log(`[Mean Revert] Position after token1 deleverage: ${position}`);
-        } catch (error) {
-          console.error('[Mean Revert] Failed to execute token1 deleverage');
-          throw error;
-        }
-        break;
-      case Action.TOKEN0_SUPPLY:
-        actionDesc = requireLido ? 'Supply token0 (wstETH to earning market)' : 'Supply token0 to earning market';
-        console.log(`➡️ ${actionDesc}`);
+    // Execute the determined action using shared action executor
+    const result = await executeAction({
+      action,
+      positionData: config.positionData,
+      signer,
+      tokenContracts,
+      lendingProviderManager,
+      chain: config.chain,
+      approveToken: config.approveToken,
+      token0TradingLTV,
+      token1TradingLTV,
+      signalPrice: currentValue,
+      checkPosition,
+      determinePosition: (pd) => determinePosition(pd, token0TargetLTV, token1TargetLTV, lendingProviderManager),
+      requireLido,
+    });
 
-        try {
-          // Get wallet balance for token0
-          const token0WalletBalance = config.positionData.token0.wallet;
-
-          if (parseFloat(token0WalletBalance) === 0) {
-            throw new Error('[Mean Revert] No token0 wallet balance to supply - position detection may be incorrect');
-          }
-
-          // Supply wallet balance to earning market
-          const supplyHash = await lendingProviderManager.supply(
-            Market.TOKEN0,
-            {
-              amount: token0WalletBalance,
-              assetDecimals: config.positionData.token0.decimals,
-              tokenSymbol: config.positionData.token0.symbol,
-              priceUsd: Number(config.positionData.token0.usdPrice),
-              receiver: signer.address,
-              approve: config.approveToken === true
-            }
-          );
-
-          lastHash = supplyHash;
-          console.log(`[Mean Revert] Supplied ${token0WalletBalance} token0 to earning market`);
-
-          // Check and cache updated position if supply successful
-          config.positionData = await checkPosition({
-            tokenContracts,
-            userAddress: signer.address,
-            lendingProviderManager,
-          });
-          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
-
-          console.log(`[Mean Revert] Position after token0 supply: ${position}`);
-        } catch (error) {
-          console.error('[Mean Revert] Failed to execute token0 supply');
-          throw error;
-        }
-        break;
-      case Action.TOKEN1_SUPPLY:
-        actionDesc = requireLido ? 'Supply token1 (ETH to earning market)' : 'Supply token1 to earning market';
-        console.log(`➡️ ${actionDesc}`);
-
-        try {
-          // Get wallet balance for token1
-          const token1WalletBalance = config.positionData.token1.wallet;
-
-          if (parseFloat(token1WalletBalance) === 0) {
-            throw new Error('[Mean Revert] No token1 wallet balance to supply - position detection may be incorrect');
-          }
-
-          // Supply wallet balance to earning market
-          const supplyHash = await lendingProviderManager.supply(
-            Market.TOKEN1,
-            {
-              amount: token1WalletBalance,
-              assetDecimals: config.positionData.token1.decimals,
-              tokenSymbol: config.positionData.token1.symbol,
-              priceUsd: Number(config.positionData.token1.usdPrice),
-              receiver: signer.address,
-              approve: config.approveToken === true
-            }
-          );
-
-          lastHash = supplyHash;
-          console.log(`[Mean Revert] Supplied ${token1WalletBalance} token1 to earning market`);
-
-          // Check and cache updated position if supply successful
-          config.positionData = await checkPosition({
-            tokenContracts,
-            userAddress: signer.address,
-            lendingProviderManager,
-          });
-          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
-
-          console.log(`[Mean Revert] Position after token1 supply: ${position}`);
-        } catch (error) {
-          console.error('[Mean Revert] Failed to execute token1 supply');
-          throw error;
-        }
-        break;
-      case Action.TOKEN0_WITHDRAW:
-        actionDesc = requireLido ? 'Withdraw token0 (wstETH from earning market)' : 'Withdraw token0 from earning market';
-        console.log(`🛑 ${actionDesc}`);
-
-        try {
-          // Withdraw all shares from earning market
-          const withdrawHash = await lendingProviderManager.withdraw(
-            Market.TOKEN0,
-            {
-              receiver: signer.address,
-              owner: signer.address,
-              sharesAmount: "max",
-              assetDecimals: config.positionData.token0.decimals,
-              tokenSymbol: config.positionData.token0.symbol,
-              priceUsd: Number(config.positionData.token0.usdPrice)
-            }
-          );
-
-          lastHash = withdrawHash;
-          console.log(`[Mean Revert] Withdrew all token0 from earning market`);
-
-          // Check and cache updated position if withdraw successful
-          config.positionData = await checkPosition({
-            tokenContracts,
-            userAddress: signer.address,
-            lendingProviderManager,
-          });
-          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
-
-          console.log(`[Mean Revert] Position after token0 withdraw: ${position}`);
-        } catch (error) {
-          console.error('[Mean Revert] Failed to execute token0 withdraw');
-          throw error;
-        }
-        break;
-      case Action.TOKEN1_WITHDRAW:
-        actionDesc = requireLido ? 'Withdraw token1 (ETH from earning market)' : 'Withdraw token1 from earning market';
-        console.log(`🛑 ${actionDesc}`);
-
-        try {
-          // Withdraw all shares from earning market
-          const withdrawHash = await lendingProviderManager.withdraw(
-            Market.TOKEN1,
-            {
-              receiver: signer.address,
-              owner: signer.address,
-              sharesAmount: "max",
-              assetDecimals: config.positionData.token1.decimals,
-              tokenSymbol: config.positionData.token1.symbol,
-              priceUsd: Number(config.positionData.token1.usdPrice)
-            }
-          );
-
-          lastHash = withdrawHash;
-          console.log(`[Mean Revert] Withdrew all token1 from earning market`);
-
-          // Check and cache updated position if withdraw successful
-          config.positionData = await checkPosition({
-            tokenContracts,
-            userAddress: signer.address,
-            lendingProviderManager,
-          });
-          position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
-
-          console.log(`[Mean Revert] Position after token1 withdraw: ${position}`);
-        } catch (error) {
-          console.error('[Mean Revert] Failed to execute token1 withdraw');
-          throw error;
-        }
-        break;
-      default:
-          // NO_ACTION or unrecognized action
-          // Do nothing
-        break;
-    }
+    // Update cached position data and position enum
+    config.positionData = result.positionData;
+    position = result.position;
   } catch (error) {
     // If any action errors out, reset `config.positionData` so that next `executeMeanRevertSignal` call updates it
     config.positionData = null;

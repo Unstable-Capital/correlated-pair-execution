@@ -187,7 +187,7 @@ export async function aaveSupply({
     const signerAddress = signingAavePool.runner.address;
     const supplyTx = await signingAavePool.supply(signingSupplyTokenContract.target, amountInWei, signerAddress, referralCode);
     console.log('[Aave Supply] Supply transaction sent:', supplyTx.hash);
-    
+
     // Wait for supply confirmation
     const supplyReceipt = await supplyTx.wait();
     console.log('[Aave Supply] Supply confirmed in block:', supplyReceipt.blockNumber);
