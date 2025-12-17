@@ -1,0 +1,313 @@
+# Trading Execution Code Standards
+
+## Philosophy
+For trading applications, **precision and explicit failure are non-negotiable**. Silent failures cause financial loss.
+
+1. **Fail Fast, Fail Loud** - Throw errors, never use silent defaults
+2. **Single Type per Context** - Minimize type conversions
+3. **No Silent Nulls** - Every null must be intentional
+4. **Explicit Over Clever** - Clarity over brevity
+5. **Idempotent Operations** - Safe to retry without side effects
+6. **State Awareness** - Know valid vs error states before acting
+
+---
+
+## Quick Reference
+
+### Types
+| Data | Type | Example |
+|------|------|---------|
+| On-chain amounts (wei) | BigInt | `1234567890n` |
+| Contract params | String | `"1234567890"` |
+| USD/percentages/ratios | Number | `1234.56` |
+| Protocol constants | Number | `RAY = 1e27`, `WAD = 1e18` |
+
+**Rule**: Convert at boundaries only, never mid-logic.
+
+```javascript
+// ❌ BAD
+const net = (Number(collateral) - Number(debt)).toString();
+const usd = Number(net) * price;
+
+// ✅ GOOD
+const collateral = Number(ethers.formatUnits(raw, decimals));
+const net = collateral - debt;  // Stay in Number
+```
+
+**Protocol constants**: Define once, use consistently.
+```javascript
+const RAY = 1e27;  // Aave ray units
+const WAD = 1e18;  // Standard 18 decimals
+const supplyApy = Number(liquidityRate) / RAY;
+```
+
+---
+
+### Numeric Precision
+
+| Context | Precision | Example |
+|---------|-----------|---------|
+| Trade execution | Full (BigInt/string) | `ethers.parseUnits(amount, decimals)` |
+| Intermediate calcs | Keep all digits | `collateral * price` (no rounding) |
+| USD display | 2-4 decimals | `$1234.56` |
+| Percentages | 2-4 decimals | `85.50%` |
+| Token display | 6-8 decimals | `1.234567 WETH` |
+
+**Rule 1: Round ONLY at display, never mid-calculation**
+```javascript
+// ❌ BAD - rounding mid-calculation
+const step1 = (collateral * price).toFixed(2);
+const step2 = Number(step1) * ltv;  // Error compounds!
+
+// ✅ GOOD - full precision until display
+const maxBorrow = collateral * price * ltv;  // Full precision
+console.log(`Max borrow: $${maxBorrow.toFixed(2)}`);  // Round for display
+```
+
+**Rule 2: Division last**
+```javascript
+// ❌ BAD - early division loses precision
+const pricePerUnit = totalValue / totalUnits;
+const userValue = pricePerUnit * userUnits;
+
+// ✅ GOOD - multiply first, divide last
+const userValue = (totalValue * userUnits) / totalUnits;
+```
+
+**Rule 3: Use epsilon for comparisons**
+```javascript
+// ❌ BAD - floating point equality unreliable
+if (currentLtv === targetLtv) { ... }
+
+// ✅ GOOD - tolerance-based comparison
+const LTV_TOLERANCE = 0.001;  // 0.1%
+if (Math.abs(currentLtv - targetLtv) < LTV_TOLERANCE) { ... }
+```
+
+**Rule 4: Match token decimals for contract calls**
+```javascript
+// parseUnits takes STRING, not Number - use toFixed() to convert
+const borrowAmountWei = ethers.parseUnits(
+  amount.toFixed(tokenDecimals),  // "1.234567" for 6 decimals (USDC)
+  tokenDecimals                    // 6 for USDC, 18 for WETH
+);  // Returns BigInt
+```
+
+---
+
+### Null Handling
+
+**No defensive coalescing on required data:**
+```javascript
+// ❌ BAD
+const price = position.token0?.price ?? 0;
+
+// ✅ GOOD
+if (position.token0?.price == null) {
+  throw new MissingDataError('token0 price required', { position });
+}
+const price = position.token0.price;
+```
+
+**Limit optional chaining to 1 level:**
+```javascript
+// ❌ BAD
+const id = this.markets?.best?.token0?.id;
+
+// ✅ GOOD - validate each level
+if (!this.markets) throw new StateError('Markets not initialized');
+if (!this.markets.best) throw new StateError('Best markets not calculated');
+const id = this.markets.best.token0.id;
+```
+
+---
+
+### Error Handling
+
+**Use custom errors with context:**
+```javascript
+throw new InsufficientCollateralError('Insufficient collateral', {
+  required: requiredCollateral,
+  available: collateralValue,
+  token: 'token0'
+});
+```
+
+**Catch at boundaries, not in logic:**
+```javascript
+// ❌ BAD - catch inside calculation
+function calc(pos) {
+  try { return pos.debt / pos.collateral; }
+  catch { return 0; }
+}
+
+// ✅ GOOD - validate, let it throw, catch at boundary
+function calc(pos) {
+  if (pos.collateral === 0) throw new ValidationError('Zero collateral');
+  return pos.debt / pos.collateral;
+}
+```
+
+**Structured logging:**
+```javascript
+// Format: [Module:Submodule] Action: message
+console.error('[Aave:Supply] Failed:', { error: e.message, context: e.context });
+```
+
+---
+
+### Validation
+
+**Check denominators before division:**
+```javascript
+// ❌ BAD
+const price = total ? shares / total : 0;
+
+// ✅ GOOD
+if (total === 0) throw new PriceError('Cannot divide by zero', { shares, total });
+const price = shares / total;
+```
+
+**Validate numbers:**
+```javascript
+if (!Number.isFinite(value)) {
+  throw new ValidationError('Value must be finite', { value });
+}
+```
+
+---
+
+### Async
+
+**Always await contract calls:**
+```javascript
+// ❌ BAD
+tokenContract.approve(spender, amount);
+
+// ✅ GOOD
+const tx = await tokenContract.approve(spender, amount);
+await tx.wait();
+```
+
+**Use Promise.all for independent calls:**
+```javascript
+const [balance0, balance1] = await Promise.all([
+  token0.balanceOf(user),
+  token1.balanceOf(user)
+]);
+```
+
+---
+
+### Retry & Rate Limiting
+
+**Wrap external calls with retry:**
+```javascript
+await retry(async () => {
+  const tx = await token.approve(spender, amount);
+  await tx.wait();
+}, {
+  onRetry: (err, attempt) => console.error(`[Approve] retry ${attempt}:`, err.message)
+});
+```
+
+**Rate limit RPC calls:**
+```javascript
+// Use named queues per endpoint
+await rateLimiter.execute('mainnet-rpc', () => provider.getBlock());
+```
+
+---
+
+### State Management
+
+**Define valid vs error states explicitly:**
+```javascript
+const Position = {
+  // Error states - require unwinding
+  MULTI_MARKET: 'MULTI_MARKET',
+  BOTH_DEBT: 'BOTH_DEBT',
+
+  // Valid states - can operate
+  NEUTRAL: 'NEUTRAL',
+  TOKEN0_LEVERAGED: 'TOKEN0_LEVERAGED',
+};
+
+function determinePosition(data) {
+  if (hasMultipleMarkets(data)) return Position.MULTI_MARKET;
+  // ... validate before returning valid state
+}
+```
+
+**Check state before action:**
+```javascript
+// ❌ BAD - act without state check
+await leverage(position);
+
+// ✅ GOOD - validate state first
+const state = determinePosition(position);
+if (isErrorState(state)) {
+  throw new StateError('Cannot leverage in error state', { state, position });
+}
+await leverage(position);
+```
+
+---
+
+### Trading Safety
+
+**Slippage bounds:**
+```javascript
+const SLIPPAGE = {
+  min: 0.05,   // 0.05% floor
+  max: 2.0,   // 2% ceiling
+  default: 0.5
+};
+
+if (slippage < SLIPPAGE.min || slippage > SLIPPAGE.max) {
+  throw new ValidationError('Slippage out of bounds', { slippage, bounds: SLIPPAGE });
+}
+```
+
+**Validate swap outputs:**
+```javascript
+// ❌ BAD - trust quote blindly
+const output = await swap(amount);
+
+// ✅ GOOD - validate output vs quote
+const output = await swap(amount);
+const minExpected = quote * (1 - slippage);
+if (output < minExpected) {
+  throw new SwapError('Output below minimum', { output, minExpected, slippage });
+}
+```
+
+---
+
+## Pre-Commit Checklist
+
+### Type Safety
+- [ ] No multiple type conversions of same value
+- [ ] Protocol constants (RAY, WAD) defined once
+- [ ] All numbers validated with `Number.isFinite()`
+- [ ] All divisions check for zero denominator
+- [ ] No `.toFixed()` mid-calculation (only at display)
+- [ ] Contract amounts use correct token decimals
+
+### Null/Error Handling
+- [ ] No optional chaining deeper than 1 level
+- [ ] No nullish coalescing (`??`, `||`) on required data
+- [ ] Errors use custom classes with context
+- [ ] Required parameters throw if null
+- [ ] No try-catch inside calculation logic
+
+### Async & External Calls
+- [ ] All contract calls awaited
+- [ ] External calls wrapped with retry
+- [ ] RPC calls rate-limited
+- [ ] Errors logged with structured context
+
+### Trading Safety
+- [ ] Position state validated before action
+- [ ] Slippage within defined bounds
+- [ ] Swap outputs validated against quotes
