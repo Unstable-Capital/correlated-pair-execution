@@ -106,15 +106,26 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
       }
     }
 
+    // Calculate input amount in USD for bucket-based tracking
+    let amountInUsd = null;
+    if (meta.fromPriceUsd && meta.fromDecimals) {
+      const fromAmountFormatted = Number(ethers.formatUnits(amount, meta.fromDecimals));
+      amountInUsd = fromAmountFormatted * Number(meta.fromPriceUsd);
+    }
+
     // Get quotes from allowed adapters with adapter-specific slippage
     console.log(`[Swap] Fetching quotes...`);
     const quotePromises = allowedAdapters.map(async (adapter) => {
       try {
-        // Get adapter-specific adjusted slippage
+        // Get adapter-specific adjusted slippage (with bucket awareness)
         const adapterSlippage = getAdapterAdjustedSlippage(
           adapter.name,
           baselineSlippage,
-          historyManager
+          historyManager,
+          chain,
+          fromToken,
+          toToken,
+          amountInUsd
         );
 
         const quote = await getQuote({
@@ -131,12 +142,13 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
         const estimatedGas = BigInt(quote.estimatedGas || '0');
         const gasCostWei = estimatedGas * gasPrice;
 
-        // Get historical actual slippage for this adapter
+        // Get historical actual slippage for this adapter (bucket-aware)
         const historicalSlippage = historyManager.getHistoricalSlippage(
           adapter.name,
           chain,
           fromToken,
-          toToken
+          toToken,
+          amountInUsd
         );
 
         return {
@@ -298,13 +310,14 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
           }
         });
 
-        // Record successful swap execution in history
+        // Record successful swap execution in history (with USD amount for bucket tracking)
         historyManager.recordSwap({
           protocol: selectedProtocol,
           chain: chain,
           fromToken: fromToken,
           toToken: toToken,
           amountIn: amount,
+          amountInUsd: amountInUsd,
           quotedOutput: quote.amountReturned,
           actualOutput: settledAmount,
           quotedSlippage: validQuotes[i].quotedSlippage,
@@ -360,13 +373,14 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
         console.error(`[Swap] Failed to execute swap with ${selectedProtocol}:`, error.message);
         lastError = error;
 
-        // Record failed swap execution in history
+        // Record failed swap execution in history (with USD amount for bucket tracking)
         historyManager.recordSwap({
           protocol: selectedProtocol,
           chain: chain,
           fromToken: fromToken,
           toToken: toToken,
           amountIn: amount,
+          amountInUsd: amountInUsd,
           quotedOutput: quote.amountReturned,
           actualOutput: null,
           quotedSlippage: validQuotes[i].quotedSlippage,
@@ -438,13 +452,18 @@ export const TradeDirection = {
 
 /**
  * Get adapter-specific adjusted slippage based on historical success rate
+ * Uses bucket-specific data when available for more accurate adjustment
  * @param {string} protocol - Adapter name
  * @param {number} baselineSlippage - Baseline slippage from config
  * @param {SlippageHistoryManager} historyManager - History manager instance
+ * @param {string} chain - Chain name (optional, for bucket lookup)
+ * @param {string} fromToken - From token (optional, for bucket lookup)
+ * @param {string} toToken - To token (optional, for bucket lookup)
+ * @param {number} amountUsd - Amount in USD (optional, for bucket lookup)
  * @returns {number} Adjusted slippage percentage
  */
-function getAdapterAdjustedSlippage(protocol, baselineSlippage, historyManager) {
-  const successRate = historyManager.getSuccessRate(protocol);
+function getAdapterAdjustedSlippage(protocol, baselineSlippage, historyManager, chain = null, fromToken = null, toToken = null, amountUsd = null) {
+  const successRate = historyManager.getSuccessRate(protocol, chain, fromToken, toToken, amountUsd);
 
   // If no historical data, use baseline
   if (successRate === null) {
