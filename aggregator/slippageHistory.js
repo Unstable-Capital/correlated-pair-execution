@@ -135,9 +135,10 @@ export class SlippageHistoryManager {
       error = null
     } = swap;
 
-    // Calculate actual slippage
+    // Calculate actual slippage (handle BigInt, string, or number inputs)
+    const toBigInt = (val) => typeof val === 'bigint' ? val : BigInt(val);
     const actualSlippage = success && actualOutput && quotedOutput
-      ? Number((BigInt(quotedOutput) - BigInt(actualOutput)) * 10000n / BigInt(quotedOutput)) / 100
+      ? Number((toBigInt(quotedOutput) - toBigInt(actualOutput)) * 10000n / toBigInt(quotedOutput)) / 100
       : null;
 
     // Initialize if needed
@@ -160,8 +161,11 @@ export class SlippageHistoryManager {
     const quotedSlippageNum = parseFloat(quotedSlippage);
     const actualSlippageNum = actualSlippage !== null ? Number(actualSlippage) : null;
     const successValue = success ? 1 : 0;
-    const gasUsedGwei = gasUsed && gasPrice
-      ? Number(BigInt(gasUsed) * BigInt(gasPrice)) / 1e9
+    // Handle gasUsed and gasPrice which could be BigInt, string, or number
+    const gasUsedBigInt = gasUsed ? (typeof gasUsed === 'bigint' ? gasUsed : BigInt(gasUsed)) : null;
+    const gasPriceBigInt = gasPrice ? (typeof gasPrice === 'bigint' ? gasPrice : BigInt(gasPrice)) : null;
+    const gasUsedGwei = gasUsedBigInt && gasPriceBigInt
+      ? Number(gasUsedBigInt * gasPriceBigInt) / 1e9
       : null;
 
     if (adapterData.ewma.quotedSlippage === null) {

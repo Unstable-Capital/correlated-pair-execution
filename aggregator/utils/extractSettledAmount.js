@@ -40,7 +40,10 @@ export function extractSettledAmount(receipt, tokenAddress, recipient) {
 			const topicAddress = normalizeAddress(`0x${toTopic.slice(26)}`);
 			if (topicAddress !== normalizedRecipient) continue;
 			const decoded = erc20Interface.decodeEventLog('Transfer', log.data, log.topics);
-			const value = decoded.value != null ? BigInt(decoded.value) : 0n;
+			// decoded.value is already BigInt in ethers v6
+			const value = decoded.value != null
+				? (typeof decoded.value === 'bigint' ? decoded.value : BigInt(decoded.value))
+				: 0n;
 			total += value;
 			found = true;
 		} catch (err) {
