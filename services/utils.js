@@ -88,7 +88,7 @@ export async function checkPosition({ tokenContracts, userAddress, lendingProvid
   try {
     // LendingProviderManager should already selected the best markets at this point,
     // so this function should be called with 4 and only 4 active providers.
-    if (!lendingProviderManager.bestMarkets?.bestLending?.token0?.id || 
+    if (!lendingProviderManager.bestMarkets?.bestLending?.token0?.id ||
         !lendingProviderManager.bestMarkets?.bestLending?.token1?.id ||
         !lendingProviderManager.bestMarkets?.bestEarning?.token0?.id ||
         !lendingProviderManager.bestMarkets?.bestEarning?.token1?.id
@@ -98,11 +98,10 @@ export async function checkPosition({ tokenContracts, userAddress, lendingProvid
 
     const position = await checkWalletPosition({ tokenContracts, userAddress });
 
-    // Do not use `total.token[01].usdPrice` for calculating protocol balances, 
-    // because it's obtained from the first active provider's price, 
-    // which is only used at program start to estimate user total USD net balance, 
-    // and isn't suitable for our purpose of calculating protocol balance in `checkPosition`, when the program is already running.
-    await lendingProviderManager.checkProtocolPosition({
+    // Use checkProtocolPositionOnchain for execution-time position checks.
+    // This uses direct contract calls instead of the Morpho indexer (which has delay).
+    // Aave prices are fetched first from on-chain oracle, then passed to Morpho providers.
+    await lendingProviderManager.checkProtocolPositionOnchain({
       tokenContracts,
       userAddress,
     });

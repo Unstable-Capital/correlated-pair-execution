@@ -188,45 +188,48 @@ export async function initializeTestPosition({
   console.log(`  Token1: collateral=${currentPosition.token1.collateral}, debt=${currentPosition.token1.debt}, wallet=${currentPosition.token1.wallet}`);
 
   // Step 4b: Manual cleanup of any remaining dust positions after deleverage
-  // Repay any remaining token0 debt with wallet balance
+  // Repay any remaining token0 debt with wallet balance in ALL providers
   if (parseFloat(currentPosition.token0.debt) > 0 && parseFloat(currentPosition.token0.wallet) > 0) {
     console.log("\n[Setup] Step 2b: Repaying remaining token0 debt...");
-    try {
-      // Find the provider with the debt
-      const providerWithDebt = Object.values(lendingProviderManager.providerMap).find(
-        p => p.position && parseFloat(p.position.token0?.debt || 0) > 0
-      );
-      if (providerWithDebt) {
-        console.log(`[Setup] Repaying ${currentPosition.token0.debt} token0 debt from ${providerWithDebt.id}...`);
+    // Find ALL providers with token0 debt
+    const providersWithDebt = Object.values(lendingProviderManager.providerMap).filter(
+      p => p.position && parseFloat(p.position.token0?.debt || 0) > 0
+    );
+    for (const providerWithDebt of providersWithDebt) {
+      try {
+        const debtAmount = providerWithDebt.position.token0?.debt || "0";
+        console.log(`[Setup] Repaying ${debtAmount} token0 debt from ${providerWithDebt.id}...`);
         await providerWithDebt.repay({
+          signingRepayTokenContract: tokenContracts.token0,
           amount: "max",
           assetDecimals: currentPosition.token0.decimals,
           tokenSymbol: currentPosition.token0.symbol,
           priceUsd: Number(currentPosition.token0.usdPrice),
+          approve: true,
         });
-        console.log("[Setup] ✓ Repaid token0 debt");
-
-        currentPosition = await checkPosition({
-          tokenContracts,
-          userAddress,
-          lendingProviderManager,
-        });
+        console.log(`[Setup] ✓ Repaid token0 debt from ${providerWithDebt.id}`);
+      } catch (error) {
+        console.error(`[Setup] Error repaying token0 debt from ${providerWithDebt.id}:`, error.message);
       }
-    } catch (error) {
-      console.error("[Setup] Error repaying token0 debt:", error.message);
     }
+    currentPosition = await checkPosition({
+      tokenContracts,
+      userAddress,
+      lendingProviderManager,
+    });
   }
 
-  // Withdraw any remaining token1 collateral
-  if (parseFloat(currentPosition.token1.collateral) > 0) {
+  // Withdraw any remaining token1 collateral from ALL providers (only after debt is repaid)
+  if (parseFloat(currentPosition.token1.collateral) > 0 && parseFloat(currentPosition.token0.debt) === 0) {
     console.log("\n[Setup] Step 2c: Withdrawing remaining token1 collateral...");
-    try {
-      // Find the provider with the collateral
-      const providerWithCollateral = Object.values(lendingProviderManager.providerMap).find(
-        p => p.position && parseFloat(p.position.token1?.collateral || 0) > 0
-      );
-      if (providerWithCollateral) {
-        console.log(`[Setup] Withdrawing ${currentPosition.token1.collateral} token1 collateral from ${providerWithCollateral.id}...`);
+    // Find ALL providers with token1 collateral
+    const providersWithCollateral = Object.values(lendingProviderManager.providerMap).filter(
+      p => p.position && parseFloat(p.position.token1?.collateral || 0) > 0
+    );
+    for (const providerWithCollateral of providersWithCollateral) {
+      try {
+        const collateralAmount = providerWithCollateral.position.token1?.collateral || "0";
+        console.log(`[Setup] Withdrawing ${collateralAmount} token1 collateral from ${providerWithCollateral.id}...`);
         await providerWithCollateral.withdrawCollateral({
           withdrawTokenContract: tokenContracts.token1,
           amount: "max",
@@ -234,17 +237,16 @@ export async function initializeTestPosition({
           tokenSymbol: currentPosition.token1.symbol,
           priceUsd: Number(currentPosition.token1.usdPrice),
         });
-        console.log("[Setup] ✓ Withdrew token1 collateral");
-
-        currentPosition = await checkPosition({
-          tokenContracts,
-          userAddress,
-          lendingProviderManager,
-        });
+        console.log(`[Setup] ✓ Withdrew token1 collateral from ${providerWithCollateral.id}`);
+      } catch (error) {
+        console.error(`[Setup] Error withdrawing token1 collateral from ${providerWithCollateral.id}:`, error.message);
       }
-    } catch (error) {
-      console.error("[Setup] Error withdrawing token1 collateral:", error.message);
     }
+    currentPosition = await checkPosition({
+      tokenContracts,
+      userAddress,
+      lendingProviderManager,
+    });
   }
 
   console.log("\n[Setup] Position after manual cleanup:");

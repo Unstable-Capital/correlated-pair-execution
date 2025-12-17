@@ -390,7 +390,8 @@ export function determineAction(newPosition, newSignal, lendingProviderManager =
     // Use WITHDRAW for earning markets, DELEVERAGE for lending markets
     if (marketToUnwind.marketType === 'earning') {
       // Earning markets: use WITHDRAW action (for now it can only be Morpho)
-      if (marketToUnwind.assetSlot === 'token0') {
+      // selectMarketToUnwind returns { marketId, token, marketType } for earning markets
+      if (marketToUnwind.token === 'token0') {
         console.log(`[Action] Unwind token0 from earning market ${marketToUnwind.marketId} -> TOKEN0_WITHDRAW`);
         return Action.TOKEN0_WITHDRAW;
       } else {
@@ -399,7 +400,8 @@ export function determineAction(newPosition, newSignal, lendingProviderManager =
       }
     } else if (marketToUnwind.marketType === 'lending') {
       // Lending markets: use DELEVERAGE action (for now it can only be Morpho)
-      if (marketToUnwind.collateralSlot === 'token0') {
+      // selectMarketToUnwind returns { marketId, token, marketType } for lending markets
+      if (marketToUnwind.token === 'token0') {
         console.log(`[Action] Unwind token0 from lending market ${marketToUnwind.marketId} -> TOKEN0_DELEVERAGE`);
         return Action.TOKEN0_DELEVERAGE;
       } else {

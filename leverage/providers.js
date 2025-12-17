@@ -21,8 +21,27 @@ class BaseProvider {
     }
   }
 
+  /**
+   * Fetch position using GraphQL API (for startup/scanning).
+   * Uses the default fetchProtocolPosition which may use indexer with delay.
+   */
   async fetchPosition(context) {
     this.position = await this.fetchProtocolPosition(context);
+    return this.position;
+  }
+
+  /**
+   * Fetch position using direct contract calls (for execution).
+   * Uses fetchProtocolPositionOnchain which reflects real-time on-chain state.
+   * Falls back to fetchProtocolPosition if onchain method not implemented (e.g. Aave).
+   */
+  async fetchPositionOnchain(context) {
+    if (typeof this.fetchProtocolPositionOnchain === "function") {
+      this.position = await this.fetchProtocolPositionOnchain(context);
+    } else {
+      // Fallback to GQL version for providers that don't need onchain (e.g. Aave uses contract calls anyway)
+      this.position = await this.fetchProtocolPosition(context);
+    }
     return this.position;
   }
 
@@ -394,6 +413,10 @@ class MorphoLendingProvider extends BaseProvider {
     };
   }
 
+  /**
+   * Fetch position using GraphQL API (for startup/scanning all markets).
+   * This uses the Morpho indexer which may have delay.
+   */
   async fetchProtocolPosition({ tokenContracts, userAddress }) {
     const marketPosition = await fetchMorphoPoolUserPosition(
       userAddress,
@@ -473,6 +496,105 @@ class MorphoLendingProvider extends BaseProvider {
     const token1Debt = loanSlot === "token1" ? debtAmount : "0";
     const token0Usd = this.collateralSlot === "token0" ? String(collateralOraclePrice) : String(loanOraclePrice);
     const token1Usd = this.collateralSlot === "token1" ? String(collateralOraclePrice) : String(loanOraclePrice);
+    const token0Net = (Number(token0Collateral) - Number(token0Debt)).toString();
+    const token1Net = (Number(token1Collateral) - Number(token1Debt)).toString();
+    const token0UsdNet = (Number(token0Net) * Number(token0Usd)).toString();
+    const token1UsdNet = (Number(token1Net) * Number(token1Usd)).toString();
+
+    logProviderTokenPosition(this.id, tokenContracts.token0Symbol, {
+      wallet: "0",
+      collateral: token0Collateral,
+      asset: "0",
+      debt: token0Debt,
+      net: token0Net,
+      usdNet: token0UsdNet,
+    });
+    logProviderTokenPosition(this.id, tokenContracts.token1Symbol, {
+      wallet: "0",
+      collateral: token1Collateral,
+      asset: "0",
+      debt: token1Debt,
+      net: token1Net,
+      usdNet: token1UsdNet,
+    });
+
+    return {
+      token0: {
+        usdPrice: token0Usd,
+        collateral: token0Collateral,
+        debt: token0Debt,
+        asset: "0",
+        net: token0Net,
+        usdNet: token0UsdNet,
+      },
+      token1: {
+        usdPrice: token1Usd,
+        collateral: token1Collateral,
+        debt: token1Debt,
+        asset: "0",
+        net: token1Net,
+        usdNet: token1UsdNet,
+      },
+    };
+  }
+
+  /**
+   * Fetch position using direct contract calls (for execution).
+   * This uses RPC calls which reflect real-time on-chain state.
+   * @param {Object} params
+   * @param {Object} params.tokenContracts - Token contracts
+   * @param {string} params.userAddress - User address
+   * @param {Object} params.prices - Pre-fetched prices { token0Usd, token1Usd }
+   */
+  async fetchProtocolPositionOnchain({ tokenContracts, userAddress, prices }) {
+    const { MarketParams } = await import("@morpho-org/blue-sdk");
+
+    // Get market ID from market params
+    const marketId = new MarketParams({
+      loanToken: this.marketParams.loanToken,
+      collateralToken: this.marketParams.collateralToken,
+      oracle: this.marketParams.oracle,
+      irm: this.marketParams.irm,
+      lltv: BigInt(this.marketParams.lltv),
+    }).id;
+
+    // Fetch position directly from contract
+    const position = await this.morphoContract.position(marketId, userAddress);
+    const collateralWei = BigInt(position.collateral);
+    const borrowShares = BigInt(position.borrowShares);
+
+    // Fetch market data to convert shares to assets
+    const marketData = await this.morphoContract.market(marketId);
+    const totalBorrowAssets = BigInt(marketData.totalBorrowAssets);
+    const totalBorrowShares = BigInt(marketData.totalBorrowShares);
+
+    // Convert borrow shares to assets
+    let borrowAssetsWei = 0n;
+    if (totalBorrowShares > 0n && borrowShares > 0n) {
+      borrowAssetsWei = (borrowShares * totalBorrowAssets) / totalBorrowShares;
+    }
+
+    const loanSlot = this.collateralSlot === "token0" ? "token1" : "token0";
+    const collateralDecimals =
+      this.collateralSlot === "token0"
+        ? tokenContracts.token0Decimals
+        : tokenContracts.token1Decimals;
+    const loanDecimals =
+      loanSlot === "token0"
+        ? tokenContracts.token0Decimals
+        : tokenContracts.token1Decimals;
+
+    const collateralAmount = ethers.formatUnits(collateralWei, collateralDecimals);
+    const debtAmount = ethers.formatUnits(borrowAssetsWei, loanDecimals);
+
+    // Use pre-fetched prices
+    const token0Usd = prices?.token0Usd ?? "0";
+    const token1Usd = prices?.token1Usd ?? "0";
+
+    const token0Collateral = this.collateralSlot === "token0" ? collateralAmount : "0";
+    const token0Debt = loanSlot === "token0" ? debtAmount : "0";
+    const token1Collateral = this.collateralSlot === "token1" ? collateralAmount : "0";
+    const token1Debt = loanSlot === "token1" ? debtAmount : "0";
     const token0Net = (Number(token0Collateral) - Number(token0Debt)).toString();
     const token1Net = (Number(token1Collateral) - Number(token1Debt)).toString();
     const token0UsdNet = (Number(token0Net) * Number(token0Usd)).toString();
@@ -651,6 +773,10 @@ class MorphoEarningProvider extends BaseProvider {
     this.signingAssetContract = signingAssetContract;
   }
 
+  /**
+   * Fetch position using GraphQL API (for startup/scanning all markets).
+   * This uses the Morpho indexer which may have delay.
+   */
   async fetchProtocolPosition({ userAddress }) {
     if (!this.vault) {
       throw new Error("[Morpho Earning] Vault metadata missing on provider");
@@ -671,6 +797,61 @@ class MorphoEarningProvider extends BaseProvider {
     const usdPrice = assetInfo.oraclePriceUsd ?? assetInfo.priceUsd ?? "0";
     const usdNet = (Number(asset) * Number(usdPrice)).toString();
     const symbol = assetInfo.symbol || this.assetSymbol || this.assetSlot;
+    logProviderTokenPosition(this.id, symbol, {
+      usdPrice,
+      collateral: "0",
+      debt: "0",
+      asset,
+      net: asset,
+      usdNet,
+    });
+
+    return {
+      [this.assetSlot]: {
+        usdPrice,
+        collateral: "0",
+        debt: "0",
+        asset,
+        net: asset,
+        usdNet,
+      },
+    };
+  }
+
+  /**
+   * Fetch position using direct contract calls (for execution).
+   * This uses RPC calls which reflect real-time on-chain state.
+   * @param {Object} params
+   * @param {string} params.userAddress - User address
+   * @param {Object} params.prices - Pre-fetched prices { token0Usd, token1Usd }
+   */
+  async fetchProtocolPositionOnchain({ userAddress, prices }) {
+    if (!this.signingVaultContract) {
+      throw new Error("[Morpho Earning] Vault contract missing on provider for onchain fetch");
+    }
+    if (!this.assetSlot) {
+      throw new Error("[Morpho Earning] assetSlot missing on provider");
+    }
+
+    // Get user's vault shares directly from contract
+    const shares = await this.signingVaultContract.balanceOf(userAddress);
+    const sharesBI = BigInt(shares);
+
+    // Convert shares to assets using the vault's conversion function
+    let assetsWei = 0n;
+    if (sharesBI > 0n) {
+      assetsWei = await this.signingVaultContract.convertToAssets(sharesBI);
+    }
+
+    const assetInfo = this.vault?.asset || {};
+    const decimals = assetInfo.decimals ?? 18;
+    const asset = ethers.formatUnits(assetsWei, decimals);
+
+    // Use pre-fetched price for the asset slot
+    const usdPrice = this.assetSlot === "token0" ? (prices?.token0Usd ?? "0") : (prices?.token1Usd ?? "0");
+    const usdNet = (Number(asset) * Number(usdPrice)).toString();
+    const symbol = assetInfo.symbol || this.assetSymbol || this.assetSlot;
+
     logProviderTokenPosition(this.id, symbol, {
       usdPrice,
       collateral: "0",
@@ -1034,6 +1215,7 @@ export class LendingProviderManager {
     targetNumTrades,
     walletPosition = null,
     userAddress = null,
+    skipValidation = false, // Skip validation for testing (when bestMarkets will be manually set)
   }) {
     if (!walletPosition || !userAddress) {
       throw new Error("[Lending Provider] Missing wallet position or user address for best provider computation");
@@ -1109,7 +1291,9 @@ export class LendingProviderManager {
     }
 
     // Check that non-zero markets are included in best markets, which are just set
-    manager.validateNonZeroMarkets();
+    if (!skipValidation) {
+      manager.validateNonZeroMarkets();
+    }
 
     return manager;
   }
@@ -1377,6 +1561,11 @@ export class LendingProviderManager {
     return bestProviders;
   }
 
+  /**
+   * Check protocol positions using GraphQL API (for startup/scanning all markets).
+   * This uses the Morpho indexer which may have delay.
+   * Used during program startup to scan all available providers.
+   */
   async checkProtocolPosition({ tokenContracts, userAddress }) {
     const total = {
       token0: { collateral: 0, debt: 0, asset: 0, usdNet: 0, usdPrice: null },
@@ -1450,6 +1639,120 @@ export class LendingProviderManager {
 
     // Validate that the non-zero markets are included in best markets if set
     this.validateNonZeroMarkets();
+  }
+
+  /**
+   * Check protocol positions using direct contract calls (for execution).
+   * This uses RPC calls which reflect real-time on-chain state.
+   * Requires best markets to be already selected (errors if not).
+   * Used during trade execution for real-time position updates.
+   */
+  async checkProtocolPositionOnchain({ tokenContracts, userAddress }) {
+    const bestMarkets = this.getBestMarkets();
+    if (bestMarkets.length === 0) {
+      throw new Error("[Lending Provider] checkProtocolPositionOnchain requires best markets to be set");
+    }
+
+    const total = {
+      token0: { collateral: 0, debt: 0, asset: 0, usdNet: 0, usdPrice: null },
+      token1: { collateral: 0, debt: 0, asset: 0, usdNet: 0, usdPrice: null },
+    };
+
+    // Step 1: Find Aave provider first to get prices (Aave uses on-chain oracle calls)
+    const aaveProvider = bestMarkets.find((p) => p.protocol === "aave");
+    let prices = { token0Usd: "0", token1Usd: "0" };
+
+    if (aaveProvider) {
+      try {
+        // Aave's fetchProtocolPosition already uses contract calls for prices
+        const aavePosition = await aaveProvider.fetchPosition({ tokenContracts, userAddress });
+        prices = {
+          token0Usd: aavePosition.token0?.usdPrice ?? "0",
+          token1Usd: aavePosition.token1?.usdPrice ?? "0",
+        };
+        console.log(`[Lending Provider] Got prices from Aave oracle: token0=${prices.token0Usd}, token1=${prices.token1Usd}`);
+
+        // Aggregate Aave position
+        this._aggregatePosition(total, aavePosition, aaveProvider);
+      } catch (err) {
+        console.error(`[Lending Provider] Failed to fetch Aave position for prices:`, err);
+        throw err;
+      }
+    }
+
+    // Step 2: Fetch positions from other providers using onchain method with pre-fetched prices
+    for (const provider of bestMarkets) {
+      if (provider.protocol === "aave") {
+        continue; // Already processed above
+      }
+
+      try {
+        // Use fetchPositionOnchain which calls the contract-based method
+        const position = await provider.fetchPositionOnchain({
+          tokenContracts,
+          userAddress,
+          prices,
+        });
+        console.log(`[Lending Provider] Fetched onchain position for ${provider.id}:`, position);
+
+        // Aggregate position
+        this._aggregatePosition(total, position, provider);
+      } catch (err) {
+        console.error(`[Lending Provider] Failed to fetch onchain position for ${provider.id}`, err);
+      }
+    }
+
+    // Store total position to provider manager
+    this.totalPosition = total;
+
+    this.nonZeroMarketIds.forEach((id) => {
+      console.log(`[Lending Provider] Non-zero position market: ${id}`);
+      console.log(`[Lending Provider] Non-zero position details:`, this.providerMap[id].position);
+    });
+
+    // Validate that the non-zero markets are included in best markets
+    this.validateNonZeroMarkets();
+  }
+
+  /**
+   * Helper to aggregate a provider's position into the total.
+   * Also updates nonZeroMarketIds tracking.
+   */
+  _aggregatePosition(total, position, provider) {
+    // Keep nonZeroMarketIds up to date
+    if (provider.hasNonZeroPosition()) {
+      if (!this.nonZeroMarketIds.includes(provider.id)) {
+        this.nonZeroMarketIds.push(provider.id);
+      }
+    } else {
+      const idx = this.nonZeroMarketIds.indexOf(provider.id);
+      if (idx !== -1) {
+        this.nonZeroMarketIds.splice(idx, 1);
+      }
+    }
+
+    if (position.token0) {
+      total.token0.collateral += Number(position.token0.collateral ?? 0);
+      total.token0.debt += Number(position.token0.debt ?? 0);
+      total.token0.asset += Number(position.token0.asset ?? 0);
+      total.token0.usdNet += Number(position.token0.usdNet ?? 0);
+      const priceNum = Number(position.token0.usdPrice ?? 0);
+      if (priceNum > 0 && (total.token0.usdPrice == null || total.token0.usdPrice === 0)) {
+        total.token0.usdPrice = priceNum;
+      }
+    }
+    if (position.token1) {
+      total.token1.collateral += Number(position.token1.collateral ?? 0);
+      total.token1.debt += Number(position.token1.debt ?? 0);
+      total.token1.asset += Number(position.token1.asset ?? 0);
+      total.token1.usdNet += Number(position.token1.usdNet ?? 0);
+      const priceNum = Number(position.token1.usdPrice ?? 0);
+      if (priceNum > 0 && (total.token1.usdPrice == null || total.token1.usdPrice === 0)) {
+        total.token1.usdPrice = priceNum;
+      }
+    }
+
+    console.log(`[Lending Provider] Updated totals after ${provider.id}:`, total);
   }
 
   async supplyCollateral(market, params) {

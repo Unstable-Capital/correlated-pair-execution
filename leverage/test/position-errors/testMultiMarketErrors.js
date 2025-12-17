@@ -88,6 +88,7 @@ async function testMultiMarketError() {
     targetNumTrades: 10,
     walletPosition,
     userAddress: signer.address,
+    skipValidation: true, // Skip validation because we override bestMarkets below
   });
 
   // Manually set best markets from log
@@ -325,7 +326,7 @@ async function testMultiMarketError() {
       currentPositionEnum,
       signal,
       lendingProviderManager,
-      null
+      currentPosition  // Pass current position for wallet balance access
     );
 
     console.log(`[Test] Signal: ${signal}, Action: ${action}`);
