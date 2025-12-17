@@ -91,8 +91,8 @@ export async function getQuote(chain, from, to, amount, extra) {
 
 	const swapDataResponse = await axios.post('https://api.odos.xyz/sor/assemble', {
 		userAddr: extra.userAddress, // the checksummed address used to generate the quote
-		pathId: quote.pathId // Replace with the pathId from quote response in step 1
-		//simulate: true // this can be set to true if the user isn't doing their own estimate gas call for the transaction
+		pathId: quote.pathId, // Replace with the pathId from quote response in step 1
+		simulate: true // Odos simulates the swap to catch stale routes early
 	}, {
 		headers: { 'Content-Type': 'application/json' }
 	});
@@ -112,7 +112,7 @@ export async function getQuote(chain, from, to, amount, extra) {
 
 export async function swap({ signingWallet, tokens, fromAmount, from, rawQuote, eip5792, chain }) {
 	const txs = getTxs({
-		fromAddress: rawQuote.transaction.from,
+		fromAddress: signingWallet.address,
 		routerAddress: rawQuote.transaction.to,
 		data: rawQuote.transaction.data,
 		value: rawQuote.transaction.value,

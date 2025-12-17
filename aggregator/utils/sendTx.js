@@ -38,9 +38,9 @@ export async function sendTx(calls, signingWallet, options = {}) {
     // console.log("txResponse: ", txResponse);
     // console.log("receipt: ", receipt);
 
-    // Track gas used
+    // Track gas used (receipt.gasUsed is already BigInt in ethers v6)
     if (receipt.gasUsed) {
-      totalGasUsed += BigInt(receipt.gasUsed);
+      totalGasUsed += typeof receipt.gasUsed === 'bigint' ? receipt.gasUsed : BigInt(receipt.gasUsed);
     }
 
     if (typeof onReceipt === 'function') {
