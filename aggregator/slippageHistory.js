@@ -9,8 +9,49 @@ const __dirname = path.dirname(__filename);
 const HISTORY_FILE = path.join(__dirname, 'data/slippage-history.json');
 
 /**
+ * Amount range buckets for USD values
+ * Each bucket captures different liquidity/slippage characteristics
+ */
+const AMOUNT_RANGES = [
+  { min: 0, max: 1, label: '0-1' },
+  { min: 1, max: 10, label: '1-10' },
+  { min: 10, max: 100, label: '10-100' },
+  { min: 100, max: 1000, label: '100-1k' },
+  { min: 1000, max: 10000, label: '1k-10k' },
+  { min: 10000, max: 100000, label: '10k-100k' },
+  { min: 100000, max: Infinity, label: '100k+' }
+];
+
+/**
+ * Get the amount range bucket label for a USD value
+ * @param {number} amountUsd - Amount in USD
+ * @returns {string} Bucket label like "1-10" or "100-1k"
+ */
+function getAmountBucket(amountUsd) {
+  for (const range of AMOUNT_RANGES) {
+    if (amountUsd >= range.min && amountUsd < range.max) {
+      return range.label;
+    }
+  }
+  return '100k+'; // Fallback for very large amounts
+}
+
+/**
+ * Create a bucket key from components
+ * @param {string} chain - Chain name
+ * @param {string} fromToken - From token address
+ * @param {string} toToken - To token address
+ * @param {string} amountBucket - Amount bucket label
+ * @returns {string} Bucket key
+ */
+function makeBucketKey(chain, fromToken, toToken, amountBucket) {
+  return `${chain}:${fromToken.toLowerCase()}:${toToken.toLowerCase()}:${amountBucket}`;
+}
+
+/**
  * Slippage History Manager
- * Tracks historical slippage performance per adapter and token pair
+ * Tracks historical slippage performance per adapter with granular buckets
+ * Buckets are defined by: token pair + direction + amount range
  * Uses EWMA (Exponentially Weighted Moving Average) for smooth adaptation
  */
 export class SlippageHistoryManager {
@@ -27,32 +68,110 @@ export class SlippageHistoryManager {
       if (fs.existsSync(HISTORY_FILE)) {
         const content = fs.readFileSync(HISTORY_FILE, 'utf-8');
         const data = JSON.parse(content);
-        console.log(`[SlippageHistory] Loaded history: ${data.meta.totalSwaps} total swaps across ${Object.keys(data.adapters).length} adapters`);
+
+        // Migration: if old format (version 1.0.0), migrate to new format
+        if (data.meta.version === '1.0.0') {
+          console.log('[SlippageHistory] Migrating from v1.0.0 to v2.0.0...');
+          return this.migrateFromV1(data);
+        }
+
+        const bucketCount = this.countBuckets(data);
+        console.log(`[SlippageHistory] Loaded history: ${data.meta.totalSwaps} swaps, ${data.swaps.length} records, ${bucketCount} buckets`);
         return data;
       }
     } catch (error) {
       console.warn('[SlippageHistory] Failed to load history:', error.message);
     }
 
-    // Initialize empty history
+    // Initialize empty history with new structure
+    return this.createEmptyHistory();
+  }
+
+  /**
+   * Create empty history structure
+   */
+  createEmptyHistory() {
     return {
       meta: {
-        version: '1.0.0',
+        version: '2.0.0',
         created: new Date().toISOString(),
         lastUpdated: new Date().toISOString(),
         totalSwaps: 0
       },
-      adapters: {
-        // Each adapter has its own tracking
-        // kyberswap: { ... },
-        // odos: { ... },
-        // paraswap: { ... }
-      },
-      tokenPairs: {
-        // Per token pair across all adapters
-        // "base:0x4200...0006:0x8335...2913": { ... }
-      }
+      // Store ALL historical swaps
+      swaps: [],
+      // Per-adapter statistics with buckets
+      adapters: {}
     };
+  }
+
+  /**
+   * Migrate from v1.0.0 format to v2.0.0
+   * @param {Object} oldData - Old format data
+   * @returns {Object} New format data
+   */
+  migrateFromV1(oldData) {
+    const newData = this.createEmptyHistory();
+    newData.meta.created = oldData.meta.created;
+    newData.meta.totalSwaps = oldData.meta.totalSwaps;
+
+    // Collect all swaps from old "recent" arrays
+    for (const [protocol, adapterData] of Object.entries(oldData.adapters || {})) {
+      if (adapterData.recent && Array.isArray(adapterData.recent)) {
+        for (const swap of adapterData.recent) {
+          newData.swaps.push({
+            ...swap,
+            protocol,
+            // Add amountInUsd if not present (will be null for old data)
+            amountInUsd: swap.amountInUsd || null
+          });
+        }
+      }
+    }
+
+    // Sort swaps by timestamp
+    newData.swaps.sort((a, b) => a.timestamp - b.timestamp);
+
+    // Rebuild adapter stats and buckets from swaps
+    for (const swap of newData.swaps) {
+      this.history = newData; // Temporarily set for updateBucketStats
+      this.initializeAdapter(swap.protocol);
+
+      const adapterData = newData.adapters[swap.protocol];
+      adapterData.totalSwaps++;
+      if (swap.success) {
+        adapterData.successfulSwaps++;
+      } else {
+        adapterData.failedSwaps++;
+      }
+
+      // Update global EWMA
+      this.updateEwma(adapterData.ewma, swap);
+
+      // Update bucket if we have USD amount
+      if (swap.amountInUsd) {
+        const bucketKey = makeBucketKey(swap.chain, swap.fromToken, swap.toToken, getAmountBucket(swap.amountInUsd));
+        this.initializeBucket(swap.protocol, bucketKey);
+        const bucket = adapterData.buckets[bucketKey];
+        bucket.swaps++;
+        if (swap.success) bucket.successes++;
+        this.updateEwma(bucket.ewma, swap);
+      }
+    }
+
+    console.log(`[SlippageHistory] Migration complete: ${newData.swaps.length} swaps migrated`);
+    return newData;
+  }
+
+  /**
+   * Count total buckets across all adapters
+   */
+  countBuckets(data) {
+    let count = 0;
+    for (const adapterData of Object.values(data.adapters || {})) {
+      count += Object.keys(adapterData.buckets || {}).length;
+    }
+    return count;
   }
 
   /**
@@ -80,36 +199,84 @@ export class SlippageHistoryManager {
         totalSwaps: 0,
         successfulSwaps: 0,
         failedSwaps: 0,
+        // Global EWMA for this adapter (fallback when no bucket match)
         ewma: {
           quotedSlippage: null,
           actualSlippage: null,
           successRate: null,
           gasUsedGwei: null
         },
-        recent: [], // Last 10 swaps for reference
-        tokenPairs: {} // Per-token-pair stats for this adapter
+        // Buckets keyed by "chain:fromToken:toToken:amountRange"
+        buckets: {}
       };
     }
   }
 
   /**
-   * Initialize token pair if it doesn't exist
+   * Initialize a bucket if it doesn't exist
+   * @param {string} protocol - Adapter name
+   * @param {string} bucketKey - Bucket key
    */
-  initializeTokenPair(chain, fromToken, toToken) {
-    const key = makeSlippageKey(chain, fromToken, toToken);
-    if (!this.history.tokenPairs[key]) {
-      this.history.tokenPairs[key] = {
-        chain,
-        fromToken: fromToken.toLowerCase(),
-        toToken: toToken.toLowerCase(),
-        totalSwaps: 0,
+  initializeBucket(protocol, bucketKey) {
+    const adapterData = this.history.adapters[protocol];
+    if (!adapterData.buckets[bucketKey]) {
+      adapterData.buckets[bucketKey] = {
+        swaps: 0,
+        successes: 0,
         ewma: {
           quotedSlippage: null,
           actualSlippage: null,
-          successRate: null
-        },
-        adapters: {} // Which adapters were used for this pair
+          successRate: null,
+          gasUsedGwei: null
+        }
       };
+    }
+  }
+
+  /**
+   * Update EWMA values for a bucket or adapter
+   * @param {Object} ewma - EWMA object to update
+   * @param {Object} swap - Swap data
+   */
+  updateEwma(ewma, swap) {
+    const quotedSlippageNum = parseFloat(swap.quotedSlippage) || 0;
+    const actualSlippageNum = swap.actualSlippage !== null ? Number(swap.actualSlippage) : null;
+    const successValue = swap.success ? 1 : 0;
+
+    // Calculate gas used in gwei
+    const toBigInt = (val) => {
+      if (val === null || val === undefined) return null;
+      return typeof val === 'bigint' ? val : BigInt(val);
+    };
+    const gasUsedBigInt = toBigInt(swap.gasUsed);
+    const gasPriceBigInt = toBigInt(swap.gasPrice);
+    const gasUsedGwei = gasUsedBigInt && gasPriceBigInt
+      ? Number(gasUsedBigInt * gasPriceBigInt) / 1e9
+      : null;
+
+    if (ewma.quotedSlippage === null) {
+      // First swap for this bucket
+      ewma.quotedSlippage = quotedSlippageNum;
+      ewma.actualSlippage = actualSlippageNum;
+      ewma.successRate = successValue;
+      ewma.gasUsedGwei = gasUsedGwei;
+    } else {
+      // Update EWMA
+      ewma.quotedSlippage = this.alpha * quotedSlippageNum + (1 - this.alpha) * ewma.quotedSlippage;
+
+      if (actualSlippageNum !== null) {
+        ewma.actualSlippage = ewma.actualSlippage === null
+          ? actualSlippageNum
+          : this.alpha * actualSlippageNum + (1 - this.alpha) * ewma.actualSlippage;
+      }
+
+      ewma.successRate = this.alpha * successValue + (1 - this.alpha) * ewma.successRate;
+
+      if (gasUsedGwei !== null) {
+        ewma.gasUsedGwei = ewma.gasUsedGwei === null
+          ? gasUsedGwei
+          : this.alpha * gasUsedGwei + (1 - this.alpha) * ewma.gasUsedGwei;
+      }
     }
   }
 
@@ -124,6 +291,7 @@ export class SlippageHistoryManager {
       fromToken,
       toToken,
       amountIn,
+      amountInUsd, // NEW: USD value of input amount
       quotedOutput,
       actualOutput,
       quotedSlippage,
@@ -141,15 +309,11 @@ export class SlippageHistoryManager {
       ? Number((toBigInt(quotedOutput) - toBigInt(actualOutput)) * 10000n / toBigInt(quotedOutput)) / 100
       : null;
 
-    // Initialize if needed
+    // Initialize adapter if needed
     this.initializeAdapter(protocol);
-    this.initializeTokenPair(chain, fromToken, toToken);
-
     const adapterData = this.history.adapters[protocol];
-    const pairKey = makeSlippageKey(chain, fromToken, toToken);
-    const pairData = this.history.tokenPairs[pairKey];
 
-    // Update adapter stats
+    // Update adapter global stats
     adapterData.totalSwaps++;
     if (success) {
       adapterData.successfulSwaps++;
@@ -157,102 +321,19 @@ export class SlippageHistoryManager {
       adapterData.failedSwaps++;
     }
 
-    // Update EWMA for adapter
-    const quotedSlippageNum = parseFloat(quotedSlippage);
-    const actualSlippageNum = actualSlippage !== null ? Number(actualSlippage) : null;
-    const successValue = success ? 1 : 0;
-    // Handle gasUsed and gasPrice which could be BigInt, string, or number
-    const gasUsedBigInt = gasUsed ? (typeof gasUsed === 'bigint' ? gasUsed : BigInt(gasUsed)) : null;
-    const gasPriceBigInt = gasPrice ? (typeof gasPrice === 'bigint' ? gasPrice : BigInt(gasPrice)) : null;
-    const gasUsedGwei = gasUsedBigInt && gasPriceBigInt
-      ? Number(gasUsedBigInt * gasPriceBigInt) / 1e9
-      : null;
-
-    if (adapterData.ewma.quotedSlippage === null) {
-      // First swap
-      adapterData.ewma.quotedSlippage = quotedSlippageNum;
-      adapterData.ewma.actualSlippage = actualSlippageNum;
-      adapterData.ewma.successRate = successValue;
-      adapterData.ewma.gasUsedGwei = gasUsedGwei;
-    } else {
-      // Update EWMA
-      adapterData.ewma.quotedSlippage =
-        this.alpha * quotedSlippageNum + (1 - this.alpha) * adapterData.ewma.quotedSlippage;
-
-      if (actualSlippageNum !== null) {
-        adapterData.ewma.actualSlippage = adapterData.ewma.actualSlippage === null
-          ? actualSlippageNum
-          : this.alpha * actualSlippageNum + (1 - this.alpha) * adapterData.ewma.actualSlippage;
-      }
-
-      adapterData.ewma.successRate =
-        this.alpha * successValue + (1 - this.alpha) * adapterData.ewma.successRate;
-
-      if (gasUsedGwei !== null) {
-        adapterData.ewma.gasUsedGwei = adapterData.ewma.gasUsedGwei === null
-          ? gasUsedGwei
-          : this.alpha * gasUsedGwei + (1 - this.alpha) * adapterData.ewma.gasUsedGwei;
-      }
-    }
-
-    // Update adapter's token pair stats
-    if (!adapterData.tokenPairs[pairKey]) {
-      adapterData.tokenPairs[pairKey] = {
-        swaps: 0,
-        successes: 0,
-        ewma: {
-          actualSlippage: null,
-          successRate: null
-        }
-      };
-    }
-
-    const adapterPairData = adapterData.tokenPairs[pairKey];
-    adapterPairData.swaps++;
-    if (success) adapterPairData.successes++;
-
-    if (adapterPairData.ewma.actualSlippage === null && actualSlippageNum !== null) {
-      adapterPairData.ewma.actualSlippage = actualSlippageNum;
-      adapterPairData.ewma.successRate = successValue;
-    } else if (actualSlippageNum !== null) {
-      adapterPairData.ewma.actualSlippage =
-        this.alpha * actualSlippageNum + (1 - this.alpha) * adapterPairData.ewma.actualSlippage;
-      adapterPairData.ewma.successRate =
-        this.alpha * successValue + (1 - this.alpha) * adapterPairData.ewma.successRate;
-    }
-
-    // Update token pair global stats
-    pairData.totalSwaps++;
-    if (actualSlippageNum !== null) {
-      if (pairData.ewma.actualSlippage === null) {
-        pairData.ewma.actualSlippage = actualSlippageNum;
-        pairData.ewma.successRate = successValue;
-      } else {
-        pairData.ewma.actualSlippage =
-          this.alpha * actualSlippageNum + (1 - this.alpha) * pairData.ewma.actualSlippage;
-        pairData.ewma.successRate =
-          this.alpha * successValue + (1 - this.alpha) * pairData.ewma.successRate;
-      }
-    }
-
-    // Track which adapters were used for this pair
-    if (!pairData.adapters[protocol]) {
-      pairData.adapters[protocol] = 0;
-    }
-    pairData.adapters[protocol]++;
-
-    // Store in recent history (last 10)
-    const recentRecord = {
+    // Create swap record
+    const swapRecord = {
       timestamp,
       protocol,
       chain,
       fromToken: fromToken.toLowerCase(),
       toToken: toToken.toLowerCase(),
       amountIn: amountIn.toString(),
+      amountInUsd: amountInUsd || null,
       quotedOutput: quotedOutput?.toString(),
       actualOutput: actualOutput?.toString(),
-      quotedSlippage: quotedSlippageNum,
-      actualSlippage: actualSlippageNum,
+      quotedSlippage: parseFloat(quotedSlippage) || 0,
+      actualSlippage,
       success,
       gasUsed: gasUsed?.toString(),
       gasPrice: gasPrice?.toString(),
@@ -260,9 +341,28 @@ export class SlippageHistoryManager {
       error
     };
 
-    adapterData.recent.push(recentRecord);
-    if (adapterData.recent.length > 10) {
-      adapterData.recent.shift();
+    // Store in full history
+    this.history.swaps.push(swapRecord);
+
+    // Update global adapter EWMA
+    this.updateEwma(adapterData.ewma, swapRecord);
+
+    // Update bucket-specific stats if we have USD amount
+    if (amountInUsd !== null && amountInUsd !== undefined) {
+      const amountBucket = getAmountBucket(amountInUsd);
+      const bucketKey = makeBucketKey(chain, fromToken, toToken, amountBucket);
+
+      this.initializeBucket(protocol, bucketKey);
+      const bucket = adapterData.buckets[bucketKey];
+
+      bucket.swaps++;
+      if (success) bucket.successes++;
+
+      this.updateEwma(bucket.ewma, swapRecord);
+
+      console.log(`[SlippageHistory] Recorded ${success ? 'successful' : 'failed'} swap via ${protocol} | Bucket: ${amountBucket} USD (Total: ${this.history.meta.totalSwaps + 1})`);
+    } else {
+      console.log(`[SlippageHistory] Recorded ${success ? 'successful' : 'failed'} swap via ${protocol} | No USD amount (Total: ${this.history.meta.totalSwaps + 1})`);
     }
 
     // Update meta
@@ -270,28 +370,54 @@ export class SlippageHistoryManager {
 
     // Save to disk
     this.saveHistory();
-
-    console.log(`[SlippageHistory] Recorded ${success ? 'successful' : 'failed'} swap via ${protocol} (Total: ${this.history.meta.totalSwaps})`);
   }
 
   /**
-   * Get historical slippage adjustment for an adapter and token pair
+   * Get historical slippage adjustment for an adapter, token pair, and amount
+   * Uses bucket-specific data when available, falls back to broader data
+   *
    * @param {string} protocol - Adapter name
    * @param {string} chain - Chain
    * @param {string} fromToken - From token
    * @param {string} toToken - To token
+   * @param {number} amountUsd - Amount in USD (optional, for bucket lookup)
    * @returns {number|null} Historical actual slippage percentage
    */
-  getHistoricalSlippage(protocol, chain, fromToken, toToken) {
+  getHistoricalSlippage(protocol, chain, fromToken, toToken, amountUsd = null) {
     const adapterData = this.history.adapters[protocol];
     if (!adapterData) return null;
 
-    const pairKey = makeSlippageKey(chain, fromToken, toToken);
-    const pairData = adapterData.tokenPairs[pairKey];
+    // Try exact bucket match first
+    if (amountUsd !== null) {
+      const amountBucket = getAmountBucket(amountUsd);
+      const bucketKey = makeBucketKey(chain, fromToken, toToken, amountBucket);
+      const bucket = adapterData.buckets[bucketKey];
 
-    // Prefer token-pair specific data if available
-    if (pairData && pairData.swaps >= 3 && pairData.ewma.actualSlippage !== null) {
-      return pairData.ewma.actualSlippage;
+      if (bucket && bucket.swaps >= 3 && bucket.ewma.actualSlippage !== null) {
+        return bucket.ewma.actualSlippage;
+      }
+
+      // Try adjacent buckets (one size up or down) as fallback
+      const bucketIndex = AMOUNT_RANGES.findIndex(r => r.label === amountBucket);
+      const adjacentBuckets = [];
+      if (bucketIndex > 0) adjacentBuckets.push(AMOUNT_RANGES[bucketIndex - 1].label);
+      if (bucketIndex < AMOUNT_RANGES.length - 1) adjacentBuckets.push(AMOUNT_RANGES[bucketIndex + 1].label);
+
+      for (const adjBucket of adjacentBuckets) {
+        const adjKey = makeBucketKey(chain, fromToken, toToken, adjBucket);
+        const adjData = adapterData.buckets[adjKey];
+        if (adjData && adjData.swaps >= 3 && adjData.ewma.actualSlippage !== null) {
+          return adjData.ewma.actualSlippage;
+        }
+      }
+    }
+
+    // Try any bucket for this token pair (regardless of amount)
+    const pairPrefix = `${chain}:${fromToken.toLowerCase()}:${toToken.toLowerCase()}:`;
+    for (const [key, bucket] of Object.entries(adapterData.buckets)) {
+      if (key.startsWith(pairPrefix) && bucket.swaps >= 3 && bucket.ewma.actualSlippage !== null) {
+        return bucket.ewma.actualSlippage;
+      }
     }
 
     // Fall back to adapter-wide average
@@ -303,13 +429,30 @@ export class SlippageHistoryManager {
   }
 
   /**
-   * Get success rate for an adapter
+   * Get success rate for an adapter, optionally for specific bucket
    * @param {string} protocol - Adapter name
+   * @param {string} chain - Chain (optional)
+   * @param {string} fromToken - From token (optional)
+   * @param {string} toToken - To token (optional)
+   * @param {number} amountUsd - Amount in USD (optional)
    * @returns {number|null} Success rate (0-1)
    */
-  getSuccessRate(protocol) {
+  getSuccessRate(protocol, chain = null, fromToken = null, toToken = null, amountUsd = null) {
     const adapterData = this.history.adapters[protocol];
     if (!adapterData || adapterData.totalSwaps < 3) return null;
+
+    // Try bucket-specific success rate
+    if (chain && fromToken && toToken && amountUsd !== null) {
+      const amountBucket = getAmountBucket(amountUsd);
+      const bucketKey = makeBucketKey(chain, fromToken, toToken, amountBucket);
+      const bucket = adapterData.buckets[bucketKey];
+
+      if (bucket && bucket.swaps >= 3 && bucket.ewma.successRate !== null) {
+        return bucket.ewma.successRate;
+      }
+    }
+
+    // Fall back to adapter-wide success rate
     return adapterData.ewma.successRate;
   }
 
@@ -319,14 +462,17 @@ export class SlippageHistoryManager {
   getStats() {
     const stats = {
       total: this.history.meta.totalSwaps,
+      totalRecords: this.history.swaps.length,
       adapters: {}
     };
 
     for (const [protocol, data] of Object.entries(this.history.adapters)) {
+      const bucketCount = Object.keys(data.buckets).length;
       stats.adapters[protocol] = {
         swaps: data.totalSwaps,
         successes: data.successfulSwaps,
         failures: data.failedSwaps,
+        buckets: bucketCount,
         successRate: data.ewma.successRate !== null
           ? (data.ewma.successRate * 100).toFixed(1) + '%'
           : 'N/A',
@@ -337,6 +483,31 @@ export class SlippageHistoryManager {
     }
 
     return stats;
+  }
+
+  /**
+   * Get detailed bucket information for an adapter
+   * @param {string} protocol - Adapter name
+   * @returns {Object} Bucket details
+   */
+  getBuckets(protocol) {
+    const adapterData = this.history.adapters[protocol];
+    if (!adapterData) return {};
+
+    const result = {};
+    for (const [key, bucket] of Object.entries(adapterData.buckets)) {
+      result[key] = {
+        swaps: bucket.swaps,
+        successes: bucket.successes,
+        successRate: bucket.ewma.successRate !== null
+          ? (bucket.ewma.successRate * 100).toFixed(1) + '%'
+          : 'N/A',
+        actualSlippage: bucket.ewma.actualSlippage !== null
+          ? bucket.ewma.actualSlippage.toFixed(3) + '%'
+          : 'N/A'
+      };
+    }
+    return result;
   }
 
   /**
@@ -356,3 +527,6 @@ export function getSlippageHistoryManager() {
   }
   return instance;
 }
+
+// Export helper functions for use elsewhere
+export { getAmountBucket, makeBucketKey, AMOUNT_RANGES };
