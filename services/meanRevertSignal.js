@@ -531,7 +531,7 @@ export function determineAction(newPosition, newSignal, lendingProviderManager =
  * @param {Number} lowPct - Lower percentile (e.g. 5).
  * @param {Boolean} requireLido - Whether to evaluate ratio (true) or raw mid price (false).
  * @param {string|null} ratioFilePath - Optional file path to dump the filtered distribution for debugging.
- * @returns {{mu: number|null, thresholdHigh: number|null, thresholdLow: number|null, currentValue?: number, currentValuePercentile?: number, ratios?: number[]|null}}
+ * @returns {{mu: number|null, thresholdHigh: number|null, thresholdLow: number|null, currentValue?: number, currentValuePercentile?: number, lastMidPrice?: number, ratios?: number[]|null}}
  */
 export function computeThresholds(cleanData, windowDays, highPct, lowPct, requireLido = false, ratioFilePath = null) {
   // cleanData should be cutoff to the appropriate period already
@@ -559,11 +559,14 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
 
   if (values.length < 2) {
     console.log(`[Threshold] Insufficient history for threshold window. Found ${values.length} valid records.`);
-    return { mu: null, thresholdHigh: null, thresholdLow: null, ratios: null };
+    return { mu: null, thresholdHigh: null, thresholdLow: null, lastMidPrice: null, ratios: null };
   }
 
   // Get current value before we filter out the outlier (current value might be outlier)
   const currentValue = values[values.length - 1];
+
+  // Get raw lastMidPrice for swap comparison (always token1/token0, regardless of Lido mode)
+  const lastMidPrice = cleanData[cleanData.length - 1]?.lastMidPrice || null;
 
   // Pre-compute log space representations for robust MAD-based filtering.
   const datapoints = values.map(value => ({ value, logValue: Math.log(value) }));
@@ -634,7 +637,7 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
   console.log(
     `[Threshold] µ=${mu.toFixed(6)}, low(${lowPct}%)=${thresholdLow.toFixed(6)}, high(${highPct}%)=${thresholdHigh.toFixed(6)}, n=${filteredValues.length}`
   );
-  return { mu, thresholdHigh, thresholdLow, currentValue, currentValuePercentile };
+  return { mu, thresholdHigh, thresholdLow, currentValue, currentValuePercentile, lastMidPrice };
 }
 
 /**
@@ -645,7 +648,7 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
  */
 export async function executeMeanRevertSignal(cleanData, requireLido = false, config) {
   // derive thresholds + mean
-  const { mu, thresholdHigh, thresholdLow, currentValue, currentValuePercentile } = computeThresholds(
+  const { mu, thresholdHigh, thresholdLow, currentValue, currentValuePercentile, lastMidPrice } = computeThresholds(
     cleanData, config.timeWindowDays, config.highPercentile, config.lowPercentile, requireLido, config.ratioFilePath
   );
   if (mu === null || typeof currentValue !== 'number' || typeof currentValuePercentile !== 'number') throw new Error('Unable to compute thresholds or current value');
@@ -697,6 +700,9 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
     }
 
     // Execute the determined action using shared action executor
+    // Use lastMidPrice (raw token1/token0) for swap comparison, not currentValue
+    // In Lido mode, currentValue is a normalized ratio (lastMidPrice/lidoPrice) used for signal thresholds,
+    // but for swap comparison we need the raw market price
     const result = await executeAction({
       action,
       positionData: config.positionData,
@@ -707,7 +713,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
       approveToken: config.approveToken,
       token0TradingLTV,
       token1TradingLTV,
-      signalPrice: currentValue,
+      signalPrice: lastMidPrice,
       checkPosition,
       determinePosition: (pd) => determinePosition(pd, token0TargetLTV, token1TargetLTV, lendingProviderManager),
       requireLido,
