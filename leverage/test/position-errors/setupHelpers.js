@@ -108,78 +108,112 @@ export async function initializeTestPosition({
   console.log(`  Token0: collateral=${currentPosition.token0.collateral}, debt=${currentPosition.token0.debt}, wallet=${currentPosition.token0.wallet}`);
   console.log(`  Token1: collateral=${currentPosition.token1.collateral}, debt=${currentPosition.token1.debt}, wallet=${currentPosition.token1.wallet}`);
 
-  // Step 4: Deleverage lending positions
+  // Step 4: Deleverage lending positions in a loop until no debt/collateral remains
   console.log("\n[Setup] Step 2: Deleveraging lending positions...");
 
-  // Deleverage token0 position (if has token0 collateral or token1 debt)
-  const hasToken0LendingPosition =
-    parseFloat(currentPosition.token0.collateral) > 0 ||
-    parseFloat(currentPosition.token1.debt) > 0;
+  const MAX_DELEVERAGE_ITERATIONS = 10;
+  let deleverageIteration = 0;
 
-  if (hasToken0LendingPosition) {
-    console.log("[Setup] Deleveraging token0 position...");
-    try {
-      await deleverage({
-        collateralToken: "token0",
-        positionData: currentPosition,
-        userAddress,
-        signingTokenContracts: tokenContracts,
-        lendingProviderManager,
-        signingWallet: signer,
-        tradingLtv: token0TradingLTV,
-        otherTradingLtv: token1TradingLTV,
-        chain,
-        aggregator: "kyberswap",
-        slippage: "1.0",
-        approveToken: true,
-        signalPrice: null,
-      });
-      console.log("[Setup] ✓ Deleveraged token0 position");
+  while (deleverageIteration < MAX_DELEVERAGE_ITERATIONS) {
+    deleverageIteration++;
 
-      // Update position
-      currentPosition = await checkPosition({
-        tokenContracts,
-        userAddress,
-        lendingProviderManager,
-      });
-    } catch (error) {
-      console.error("[Setup] Error deleveraging token0:", error.message);
+    // Check if any lending position remains
+    const hasToken0LendingPosition =
+      parseFloat(currentPosition.token0.collateral) > 0 ||
+      parseFloat(currentPosition.token1.debt) > 0;
+    const hasToken1LendingPosition =
+      parseFloat(currentPosition.token1.collateral) > 0 ||
+      parseFloat(currentPosition.token0.debt) > 0;
+
+    if (!hasToken0LendingPosition && !hasToken1LendingPosition) {
+      console.log(`[Setup] All lending positions cleared after ${deleverageIteration - 1} iterations`);
+      break;
+    }
+
+    console.log(`\n[Setup] Deleverage iteration ${deleverageIteration}...`);
+    console.log(`  token0 position: collateral=${currentPosition.token0.collateral}, debt=${currentPosition.token0.debt}`);
+    console.log(`  token1 position: collateral=${currentPosition.token1.collateral}, debt=${currentPosition.token1.debt}`);
+
+    // Deleverage token0 position (if has token0 collateral or token1 debt)
+    if (hasToken0LendingPosition) {
+      console.log("[Setup] Deleveraging token0 position...");
+      try {
+        await deleverage({
+          collateralToken: "token0",
+          positionData: currentPosition,
+          userAddress,
+          signingTokenContracts: tokenContracts,
+          lendingProviderManager,
+          signingWallet: signer,
+          tradingLtv: token0TradingLTV,
+          otherTradingLtv: token1TradingLTV,
+          chain,
+          aggregator: "kyberswap",
+          slippage: "1.0",
+          approveToken: true,
+          signalPrice: null,
+        });
+        console.log("[Setup] ✓ Deleveraged token0 position");
+
+        // Update position
+        currentPosition = await checkPosition({
+          tokenContracts,
+          userAddress,
+          lendingProviderManager,
+        });
+      } catch (error) {
+        console.error("[Setup] Error deleveraging token0:", error.message);
+      }
+    }
+
+    // Deleverage token1 position (if has token1 collateral or token0 debt)
+    if (hasToken1LendingPosition) {
+      console.log("[Setup] Deleveraging token1 position...");
+      try {
+        await deleverage({
+          collateralToken: "token1",
+          positionData: currentPosition,
+          userAddress,
+          signingTokenContracts: tokenContracts,
+          lendingProviderManager,
+          signingWallet: signer,
+          tradingLtv: token1TradingLTV,
+          otherTradingLtv: token0TradingLTV,
+          chain,
+          aggregator: "kyberswap",
+          slippage: "1.0",
+          approveToken: true,
+          signalPrice: null,
+        });
+        console.log("[Setup] ✓ Deleveraged token1 position");
+
+        // Update position
+        currentPosition = await checkPosition({
+          tokenContracts,
+          userAddress,
+          lendingProviderManager,
+        });
+      } catch (error) {
+        console.error("[Setup] Error deleveraging token1:", error.message);
+      }
     }
   }
 
-  // Deleverage token1 position (if has token1 collateral or token0 debt)
-  const hasToken1LendingPosition =
-    parseFloat(currentPosition.token1.collateral) > 0 ||
-    parseFloat(currentPosition.token0.debt) > 0;
+  if (deleverageIteration >= MAX_DELEVERAGE_ITERATIONS) {
+    // Re-check if positions still remain after hitting max iterations
+    const hasRemainingToken0Position =
+      parseFloat(currentPosition.token0.collateral) > 0 ||
+      parseFloat(currentPosition.token1.debt) > 0;
+    const hasRemainingToken1Position =
+      parseFloat(currentPosition.token1.collateral) > 0 ||
+      parseFloat(currentPosition.token0.debt) > 0;
 
-  if (hasToken1LendingPosition) {
-    console.log("[Setup] Deleveraging token1 position...");
-    try {
-      await deleverage({
-        collateralToken: "token1",
-        positionData: currentPosition,
-        userAddress,
-        signingTokenContracts: tokenContracts,
-        lendingProviderManager,
-        signingWallet: signer,
-        tradingLtv: token1TradingLTV,
-        otherTradingLtv: token0TradingLTV,
-        chain,
-        aggregator: "kyberswap",
-        slippage: "1.0",
-        approveToken: true,
-        signalPrice: null,
-      });
-      console.log("[Setup] ✓ Deleveraged token1 position");
-
-      // Update position
-      currentPosition = await checkPosition({
-        tokenContracts,
-        userAddress,
-        lendingProviderManager,
-      });
-    } catch (error) {
-      console.error("[Setup] Error deleveraging token1:", error.message);
+    if (hasRemainingToken0Position || hasRemainingToken1Position) {
+      throw new Error(
+        `[Setup] Failed to fully deleverage after ${MAX_DELEVERAGE_ITERATIONS} iterations. ` +
+        `Remaining: token0 collateral=${currentPosition.token0.collateral}, debt=${currentPosition.token0.debt}, ` +
+        `token1 collateral=${currentPosition.token1.collateral}, debt=${currentPosition.token1.debt}`
+      );
     }
   }
 

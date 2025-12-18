@@ -125,11 +125,18 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 		}
 	}
 
+	// If userAddress was provided (build was attempted), require valid tx data
+	// Otherwise allow quote-only flow with routeSummary fallback
+	const buildWasAttempted = extra.userAddress && extra.userAddress !== zeroAddress;
+	if (buildWasAttempted && (tx === null || !tx.data)) {
+		throw new Error('KyberSwap: Failed to build transaction - no tx data returned despite userAddress being provided.');
+	}
+
 	return {
-		amountReturned: tx === null? quote.data.routeSummary.amountOut: tx.data.amountOut,
+		amountReturned: tx?.data?.amountOut ?? quote.data.routeSummary.amountOut,
 		estimatedGas: gas,
 		tokenApprovalAddress: routers[chain],
-		rawQuote: tx === null? {} : tx.data,
+		rawQuote: tx?.data ?? null,
 	};
 }
 
