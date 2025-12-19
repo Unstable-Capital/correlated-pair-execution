@@ -23,6 +23,7 @@ import { installConsoleIntercept, runWithLoggerContext, createFileStream } from 
 import { parseWalletsFromEnv } from './services/wallets.js';
 import { poolAbi } from './config/websocketConfig.js';
 import { checkPosition, checkWalletPosition } from "./services/utils.js";
+import { TokenPair } from "./config/tokenPair.js";
 
 // Format program start timestamp for outermost folder: YYYYMMDD_HHMMSS
 function formatStartTimestamp(d = new Date()) {
@@ -450,6 +451,21 @@ async function main() {
     try {
       cfg.tokenContracts = await initializeTokenContracts(cfg.token0, cfg.token1, cfg.signer);
       console.log(`[Pair ${i}] [Main] Token contracts initialized: ${cfg.tokenContracts.token0Symbol}/${cfg.tokenContracts.token1Symbol}`);
+
+      // Create TokenPair for static metadata (used by leverage/deleverage functions)
+      cfg.tokenPair = new TokenPair(
+        {
+          address: cfg.tokenContracts.addresses.token0,
+          symbol: cfg.tokenContracts.token0Symbol,
+          decimals: cfg.tokenContracts.token0Decimals,
+        },
+        {
+          address: cfg.tokenContracts.addresses.token1,
+          symbol: cfg.tokenContracts.token1Symbol,
+          decimals: cfg.tokenContracts.token1Decimals,
+        }
+      );
+      console.log(`[Pair ${i}] [Main] TokenPair created: ${cfg.tokenPair.token0.symbol}/${cfg.tokenPair.token1.symbol}`);
     } catch (error) {
       console.error(`[Pair ${i}] [Main] Failed to initialize token contracts:`, error);
       process.exit(1);

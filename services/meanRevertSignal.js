@@ -1,7 +1,6 @@
 import jStat from 'jstat';
 import { ethers } from 'ethers';
 import fs from 'fs';
-import { checkPosition } from './utils.js';
 import { logTrade } from './logger.js';
 import { LendingProviderManager, MultiMarketPosition } from '../leverage/providers.js';
 import { executeAction } from './actionExecutor.js';
@@ -60,15 +59,21 @@ let entryRatio = null; // ratio at entry (for Lido mode) or price at entry (for 
 
 /**
  * Determine position based on net token balances (wallet + collateral - debt) in USD value
- * @param {Object} positionData - Object containing token balances, Aave data, and oracle prices
+ * Uses lendingProviderManager.totalPosition as the single source of truth for position data.
+ * @param {LendingProviderManager} lendingProviderManager - Lending provider instance (contains position data)
  * @param {number} token0TargetLTV - Target LTV for token0 position for the active lending market
  * @param {number} token1TargetLTV - Target LTV for token1 position for the active lending market
- * @param {LendingProviderManager} lendingProviderManager - Lending provider instance and metadata
- * @returns {{position: string, multiMarketPositions: string[]}} - Position enum value and array of MultiMarketPosition enums (kept for future, currently unused)
+ * @returns {string} - Position enum value
  * @throws {Error} - If unable to determine position due to invalid data
  */
-export function determinePosition(positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager) {
+export function determinePosition(lendingProviderManager, token0TargetLTV, token1TargetLTV) {
   try {
+    // Get position data from lendingProviderManager (single source of truth)
+    const positionData = lendingProviderManager.totalPosition;
+    if (!positionData || !positionData.token0 || !positionData.token1) {
+      throw new Error('[Position] totalPosition not available - call checkProtocolPosition first');
+    }
+
     // MULTI MARKET ERROR SCENARIOS
     // Check if we have multiple distinct market IDs with non-zero positions
     // Note: Aave can have both lend and earn on the same market ID, which is NOT a multi-market error
@@ -76,25 +81,17 @@ export function determinePosition(positionData, token0TargetLTV, token1TargetLTV
 
     if (uniqueMarketIds.size > 1) {
       // Multiple distinct markets - this is a MULTI_MARKET error scenario
-      // Compute which specific positions we're in (e.g., [TOKEN0_LEND, TOKEN1_EARN])
-      // const multiMarketPositions = lendingProviderManager.getMultiMarketPosition();
-      // console.log(`[Position] MULTI_MARKET detected: ${uniqueMarketIds.size} distinct markets (${Array.from(uniqueMarketIds).join(', ')}) with positions: ${multiMarketPositions.join(', ')}`);
-
-      // return {
-        // position: Position.MULTI_MARKET;
-      //   multiMarketPositions: multiMarketPositions
-      // };
       return Position.MULTI_MARKET;
     }
 
     // SINGLE MARKET ERROR SCENARIOS
     // Net balances: wallet + collateral + asset - debt
-    const token0NetBalance = positionData.token0.net;
-    const token1NetBalance = positionData.token1.net;
+    const token0NetBalance = positionData.token0.net || 0;
+    const token1NetBalance = positionData.token1.net || 0;
 
     // Net USD values
-    const token0UsdValue = positionData.token0.usdNet;
-    const token1UsdValue = positionData.token1.usdNet;
+    const token0UsdValue = positionData.token0.usdNet || 0;
+    const token1UsdValue = positionData.token1.usdNet || 0;
 
     const baseMsg = `${positionData.token0.symbol} net: ${token0NetBalance.toFixed(6)} (~$${token0UsdValue.toFixed(2)}), ${positionData.token1.symbol} net: ${token1NetBalance.toFixed(6)} (~$${token1UsdValue.toFixed(2)})`;
     
@@ -644,7 +641,7 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
  * Main signal: calculate thresholds and run leverage/deleverage actions.
  * @param {Array<Object>} cleanData - Bin-aligned merged data.
  * @param {Boolean} requireLido - Whether ratios (true) or mid prices (false) are used.
- * @param {Object} config - Runtime config containing `timeWindowDays`, percentile settings, token contracts, Aave contracts, signer, and logging options.
+ * @param {Object} config - Runtime config containing `timeWindowDays`, percentile settings, token contracts, signer, tokenPair, and logging options.
  */
 export async function executeMeanRevertSignal(cleanData, requireLido = false, config) {
   // derive thresholds + mean
@@ -656,40 +653,31 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
   const dataType = requireLido ? 'price ratio' : 'mid price';
   console.log(`[Mean Revert] current ${dataType}=${currentValue.toFixed(6)}, pct=${currentValuePercentile.toFixed(2)}%`);
 
-  // Check position using token contracts from config
-  if (!config || !config.tokenContracts) {
-    console.error('[Mean Revert] No token contracts provided in config');
+  // Validate required config
+  if (!config || !config.tokenContracts || !config.tokenPair) {
+    console.error('[Mean Revert] Missing required config: tokenContracts or tokenPair');
     return;
   }
 
-  // These contracts are all signing
-  const { tokenContracts, signer, lendingProviderManager } = config;
+  const { tokenContracts, tokenPair, signer, lendingProviderManager } = config;
 
-  const activeTradingLtvs = lendingProviderManager.getActiveMarketTradingLtv();
   const activeTargetLtvs = lendingProviderManager.getActiveMarketTargetLtv();
-  const token0TradingLTV = activeTradingLtvs.token0;
-  const token1TradingLTV = activeTradingLtvs.token1;
   const token0TargetLTV = activeTargetLtvs.token0;
   const token1TargetLTV = activeTargetLtvs.token1;
-  
+
   try {
-    // If `config.positionData` is not cached (usually because prior actions threw errors and explicitly set `config.positionData = null`)
-    // we check and cache position data again
-    // If prior actions are successful, `config.positionData` is cached and this is skipped
-    if (!config.positionData) {
-      config.positionData = await checkPosition({
-        tokenContracts,
-        userAddress: signer.address,
-        lendingProviderManager,
-      });
-    }
-    position = determinePosition(config.positionData, token0TargetLTV, token1TargetLTV, lendingProviderManager);
+    // Update position data from lendingProviderManager (single source of truth)
+    await lendingProviderManager.checkProtocolPosition();
+
+    // Determine current position using lendingProviderManager's totalPosition
+    position = determinePosition(lendingProviderManager, token0TargetLTV, token1TargetLTV);
     const signal = determineSignal(thresholdHigh, thresholdLow, mu, currentValue);
 
-    // Prepare walletPosition for determineAction
+    // Get wallet position from totalPosition for determineAction
+    const totalPos = lendingProviderManager.totalPosition;
     const walletPosition = {
-      token0: { wallet: config.positionData.token0.wallet || 0 },
-      token1: { wallet: config.positionData.token1.wallet || 0 }
+      token0: { wallet: totalPos.token0?.wallet || 0 },
+      token1: { wallet: totalPos.token1?.wallet || 0 }
     };
 
     const action = determineAction(position, signal, lendingProviderManager, walletPosition);
@@ -705,26 +693,24 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
     // but for swap comparison we need the raw market price
     const result = await executeAction({
       action,
-      positionData: config.positionData,
+      tokenPair,
       signer,
       tokenContracts,
       lendingProviderManager,
       chain: config.chain,
       approveToken: config.approveToken,
-      token0TradingLTV,
-      token1TradingLTV,
       signalPrice: lastMidPrice,
-      checkPosition,
-      determinePosition: (pd) => determinePosition(pd, token0TargetLTV, token1TargetLTV, lendingProviderManager),
+      checkPosition: async () => {
+        await lendingProviderManager.checkProtocolPosition();
+        return lendingProviderManager.totalPosition;
+      },
+      determinePosition: () => determinePosition(lendingProviderManager, token0TargetLTV, token1TargetLTV),
       requireLido,
     });
 
-    // Update cached position data and position enum
-    config.positionData = result.positionData;
+    // Update position enum from result
     position = result.position;
   } catch (error) {
-    // If any action errors out, reset `config.positionData` so that next `executeMeanRevertSignal` call updates it
-    config.positionData = null;
     // Just log error here because `executeMeanRevertSignal` is called in a loop
     console.error('[Mean Revert] Error in signal execution', error);
     logTrade('[Mean Revert] Error in signal execution', error);
