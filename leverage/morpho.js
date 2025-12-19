@@ -12,18 +12,23 @@ import { chainId } from "../config/chainIdConfig.js";
 import { BLUE_API_URL } from "../config/rpcConfig.js";
 import { request, gql } from "graphql-request";
 
-const baseRpcUrl = process.env.RPC_URL_BASE;
-if (!baseRpcUrl) {
-  throw new Error(
-    "Missing RPC_URL_BASE in environment; required to fetch on-chain market data."
-  );
+// Lazy initialization of base client - only created when needed
+let _baseClient = null;
+function getBaseClient() {
+  if (!_baseClient) {
+    const baseRpcUrl = process.env.RPC_URL_BASE;
+    if (!baseRpcUrl) {
+      throw new Error(
+        "Missing RPC_URL_BASE in environment; required to fetch on-chain market data."
+      );
+    }
+    _baseClient = createPublicClient({
+      chain: base,
+      transport: http(baseRpcUrl),
+    });
+  }
+  return _baseClient;
 }
-
-// TODO: move this to index.js (this uses Morpho's sdk)
-const baseClient = createPublicClient({
-  chain: base,
-  transport: http(baseRpcUrl),
-});
 
 const REQUIRED_MARKET_PARAM_KEYS = [
   "loanToken",
@@ -290,7 +295,7 @@ export async function morphoRepay({
 
     // Estimate assets needed to repay all shares for approval purposes.
     try {
-      const market = await Market.fetch(marketId, baseClient);
+      const market = await Market.fetch(marketId, getBaseClient());
       const estimatedAssets = market.toBorrowAssets(sharesAmount);
       // Add 1% buffer for accrued interest, between this check and repayment
       approvalAmount = (estimatedAssets * 101n) / 100n;
@@ -736,7 +741,7 @@ export async function loadMorphoPools(collateralAddress, loanAddress, chain) {
     filteredMarkets.map(async (market) => {
       const onChainMarket = await Market.fetch(
         market.uniqueKey,
-        baseClient,
+        getBaseClient(),
         {
           chainId: ChainId.BaseMainnet,
         }

@@ -13,22 +13,20 @@ import { deleverage, Market } from "../../common.js";
  *
  * @param {Object} params
  * @param {Object} params.tokenContracts - Token contracts
+ * @param {import('../../../config/tokenPair.js').TokenPair} params.tokenPair - Static token metadata
  * @param {string} params.userAddress - User address
  * @param {Object} params.lendingProviderManager - Lending provider manager
  * @param {Object} params.signer - Ethers signer
  * @param {string} params.chain - Chain name
- * @param {number} params.token0TradingLTV - Token0 trading LTV
- * @param {number} params.token1TradingLTV - Token1 trading LTV
  * @returns {Promise<Object>} Final clean position
  */
 export async function initializeTestPosition({
   tokenContracts,
+  tokenPair,
   userAddress,
   lendingProviderManager,
   signer,
   chain,
-  token0TradingLTV,
-  token1TradingLTV,
 }) {
   console.log("\n[Setup] Initializing test position to clean slate...");
 
@@ -139,14 +137,12 @@ export async function initializeTestPosition({
       console.log("[Setup] Deleveraging token0 position...");
       try {
         await deleverage({
-          collateralToken: "token0",
-          positionData: currentPosition,
+          collateralSlot: "token0",
+          tokenPair,
           userAddress,
-          signingTokenContracts: tokenContracts,
+          tokenContracts,
           lendingProviderManager,
           signingWallet: signer,
-          tradingLtv: token0TradingLTV,
-          otherTradingLtv: token1TradingLTV,
           chain,
           aggregator: "kyberswap",
           slippage: "1.0",
@@ -171,14 +167,12 @@ export async function initializeTestPosition({
       console.log("[Setup] Deleveraging token1 position...");
       try {
         await deleverage({
-          collateralToken: "token1",
-          positionData: currentPosition,
+          collateralSlot: "token1",
+          tokenPair,
           userAddress,
-          signingTokenContracts: tokenContracts,
+          tokenContracts,
           lendingProviderManager,
           signingWallet: signer,
-          tradingLtv: token1TradingLTV,
-          otherTradingLtv: token0TradingLTV,
           chain,
           aggregator: "kyberswap",
           slippage: "1.0",

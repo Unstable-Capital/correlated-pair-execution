@@ -1,13 +1,14 @@
+import "dotenv/config";
 import { ethers } from "ethers";
 import { initializeTokenContracts } from "../../../config/tokenConfig.js";
 import { LendingProviderManager } from "../../providers.js";
-import { chainId } from "../../../config/chainIdConfig.js";
 import { address } from "../../../config/addressConfig.js";
 import { checkPosition, checkWalletPosition, buildSigningWallet } from "../../../services/utils.js";
 import { determinePosition, determineAction, Signal } from "../../../services/meanRevertSignal.js";
 import { executeAction } from "../../../services/actionExecutor.js";
 import { executeSwap, TradeDirection } from "../../../aggregator/swapUtils.js";
 import { initializeTestPosition } from "./setupHelpers.js";
+import { TokenPair } from "../../../config/tokenPair.js";
 
 const CHAIN = "base";
 const WALLET_INDEX = 1; // Default test wallet index
@@ -73,6 +74,20 @@ async function testMultiMarketError() {
     signer
   );
 
+  // Create TokenPair for the refactored interface
+  const tokenPair = new TokenPair(
+    {
+      address: tokenContracts.addresses.token0,
+      symbol: tokenContracts.token0Symbol,
+      decimals: tokenContracts.token0Decimals,
+    },
+    {
+      address: tokenContracts.addresses.token1,
+      symbol: tokenContracts.token1Symbol,
+      decimals: tokenContracts.token1Decimals,
+    }
+  );
+
   // Check wallet position first (required for LendingProviderManager.build)
   const walletPosition = await checkWalletPosition({
     tokenContracts,
@@ -98,12 +113,11 @@ async function testMultiMarketError() {
   // Step 2: Initialize to clean state (WETH-only in wallet)
   const initialPosition = await initializeTestPosition({
     tokenContracts,
+    tokenPair,
     userAddress: signer.address,
     lendingProviderManager,
     signer,
     chain: CHAIN,
-    token0TradingLTV: BEST_MARKETS.bestLending.token0.tradingLtv,
-    token1TradingLTV: BEST_MARKETS.bestLending.token1.tradingLtv,
   });
 
   // Verify clean state
@@ -339,28 +353,28 @@ async function testMultiMarketError() {
     // Execute action
     const result = await executeAction({
       action,
-      positionData: currentPosition,
+      tokenPair,
       signer,
       tokenContracts,
       lendingProviderManager,
       chain: CHAIN,
       approveToken: true,
-      token0TradingLTV: BEST_MARKETS.bestLending.token0.tradingLtv,
-      token1TradingLTV: BEST_MARKETS.bestLending.token1.tradingLtv,
       signalPrice: null,
-      checkPosition,
-      determinePosition: (pd) =>
+      checkPosition: async () => {
+        await lendingProviderManager.checkProtocolPosition();
+        return lendingProviderManager.totalPosition;
+      },
+      determinePosition: () =>
         determinePosition(
-          pd,
+          lendingProviderManager,
           BEST_MARKETS.bestLending.token0.targetLtv,
-          BEST_MARKETS.bestLending.token1.targetLtv,
-          lendingProviderManager
+          BEST_MARKETS.bestLending.token1.targetLtv
         ),
       requireLido: true,
     });
 
-    currentPosition = result.positionData;
     currentPositionEnum = result.position;
+    currentPosition = lendingProviderManager.totalPosition;
 
     console.log(`[Test] Position after action: ${currentPositionEnum}`);
     console.log(`[Test] Market position after action:`, JSON.stringify({

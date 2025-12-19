@@ -35,6 +35,7 @@ export const address = {
   },
   arbitrum: {
     weth: "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+    wsteth: "0x5979D7b546E38E414F7E9822514be443A4800529",
     usdc: "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", // Native USDC
 
     aave: {
