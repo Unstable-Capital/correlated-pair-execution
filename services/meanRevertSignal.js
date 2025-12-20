@@ -4,6 +4,7 @@ import fs from 'fs';
 import { logTrade } from './logger.js';
 import { LendingProviderManager, MultiMarketPosition } from '../leverage/providers.js';
 import { executeAction } from './actionExecutor.js';
+import { checkPosition } from './utils.js';
 
 // Enums for type safety and consistency
 export const Position = {
@@ -43,6 +44,7 @@ export const Signal = {
 };
 
 export const Action = {
+  // Normal trading actions
   TOKEN0_LEVERAGE: 'TOKEN0_LEVERAGE',
   TOKEN1_LEVERAGE: 'TOKEN1_LEVERAGE',
   TOKEN0_DELEVERAGE: 'TOKEN0_DELEVERAGE',
@@ -51,7 +53,24 @@ export const Action = {
   TOKEN1_SUPPLY: 'TOKEN1_SUPPLY',
   TOKEN0_WITHDRAW: 'TOKEN0_WITHDRAW',
   TOKEN1_WITHDRAW: 'TOKEN1_WITHDRAW',
-  NO_ACTION: 'NO_ACTION'
+  NO_ACTION: 'NO_ACTION',
+
+  // Error-correcting actions for single-market error positions
+  // Signal-independent actions (deterministic target)
+  FIX_TOKEN0_COLLATERAL_AND_DEBT: 'FIX_TOKEN0_COLLATERAL_AND_DEBT', // → TOKEN0_SUPPLY
+  FIX_TOKEN1_COLLATERAL_AND_DEBT: 'FIX_TOKEN1_COLLATERAL_AND_DEBT', // → TOKEN1_SUPPLY
+  FIX_BOTH_DEBT_TOKEN0_COLLATERAL: 'FIX_BOTH_DEBT_TOKEN0_COLLATERAL', // → TOKEN0_COLLATERAL_AND_DEBT
+  FIX_BOTH_DEBT_TOKEN1_COLLATERAL: 'FIX_BOTH_DEBT_TOKEN1_COLLATERAL', // → TOKEN1_COLLATERAL_AND_DEBT
+
+  // Signal-dependent actions (target encoded in action name)
+  FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN0_SUPPLY: 'FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN0_SUPPLY',
+  FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN1_SUPPLY: 'FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN1_SUPPLY',
+  FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN1: 'FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN1',
+  FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN0_SUPPLY: 'FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN0_SUPPLY',
+  FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN0: 'FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN0',
+  FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN1_SUPPLY: 'FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN1_SUPPLY',
+  FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN0_DEBT: 'FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN0_DEBT',
+  FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN1_DEBT: 'FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN1_DEBT',
 };
 
 let position = null;   // Position enum value or null
@@ -411,55 +430,79 @@ export function determineAction(newPosition, newSignal, lendingProviderManager =
     }
   }
 
-  // ERROR SCENARIOS PART I - correct both debt scenario by repaying one debt
-  if (newPosition === Position.BOTH_DEBT_BOTH_COLLATERAL) {
-    // Repay one debt and eventually reduce to both collateral scenario
-    if (newSignal === Signal.TOKEN1_BUY || newSignal === Signal.TOKEN0_MEAN_REVERT) {
-      return Action.TOKEN0_DELEVERAGE;
-    }
-    return Action.TOKEN1_DELEVERAGE;
-  }
-  if (newPosition === Position.BOTH_DEBT_TOKEN0_COLLATERAL) {
-    // Repay debt for token 1 and eventually become a valid scenario
-    return Action.TOKEN1_DELEVERAGE;
-  }
-  if (newPosition === Position.BOTH_DEBT_TOKEN1_COLLATERAL) {
-    // Repay debt for token 2 and eventually become a valid scenario
-    return Action.TOKEN0_DELEVERAGE;
-  }
-  if (newPosition === Position.BOTH_DEBT_NO_COLLATERAL) {
-    // Repay one debt and eventually become a valid scenario
-    if (newSignal === Signal.TOKEN1_BUY || newSignal === Signal.TOKEN0_MEAN_REVERT) {
-      return Action.TOKEN0_DELEVERAGE;
-    }
-    return Action.TOKEN1_DELEVERAGE;
-  }
+  // ============================================================================
+  // SINGLE-MARKET ERROR POSITION ROUTING
+  // Route error positions to dedicated error-correcting actions
+  // ============================================================================
 
-  // ERROR SCENARIO PART II - correct both collateral scenario by repaying one collateral
-  if (newPosition === Position.BOTH_COLLATERAL_TOKEN0_DEBT) {
-    // Repay debt for token 1 and eventually reduce to both collateral no debt scenario
-    return Action.TOKEN1_DELEVERAGE;
-  }
-  if (newPosition === Position.BOTH_COLLATERAL_TOKEN1_DEBT) {
-    // Repay debt for token 2 and eventually reduce to both collateral no debt scenario
-    return Action.TOKEN0_DELEVERAGE;
-  }
-  if (newPosition === Position.BOTH_COLLATERAL_NO_DEBT) {
-    // Remove one collateral and eventually become a valid scenario
-    if (newSignal === Signal.TOKEN1_BUY || newSignal === Signal.TOKEN0_MEAN_REVERT) {
-      return Action.TOKEN0_DELEVERAGE;
-    }
-    return Action.TOKEN1_DELEVERAGE;
-  }
-
-  // ERROR SCENARIO PART III - correct one debt and one collateral on the same token scenario by repaying the debt
+  // Same-token collateral and debt errors
   if (newPosition === Position.TOKEN0_COLLATERAL_AND_DEBT) {
-    // Repay debt for token 1 and eventually become a valid scenario
-    return Action.TOKEN1_DELEVERAGE;
+    console.log(`[Action] FIX_TOKEN0_COLLATERAL_AND_DEBT: position=${newPosition}`);
+    return Action.FIX_TOKEN0_COLLATERAL_AND_DEBT;
   }
   if (newPosition === Position.TOKEN1_COLLATERAL_AND_DEBT) {
-    // Repay debt for token 2 and eventually become a valid scenario
-    return Action.TOKEN0_DELEVERAGE;
+    console.log(`[Action] FIX_TOKEN1_COLLATERAL_AND_DEBT: position=${newPosition}`);
+    return Action.FIX_TOKEN1_COLLATERAL_AND_DEBT;
+  }
+
+  // Both collateral errors - route to target-specific actions based on signal
+  if (newPosition === Position.BOTH_COLLATERAL_NO_DEBT) {
+    if (newSignal === Signal.TOKEN1_BUY || newSignal === Signal.TOKEN0_MEAN_REVERT) {
+      console.log(`[Action] FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN1_SUPPLY: position=${newPosition}, signal=${newSignal}`);
+      return Action.FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN1_SUPPLY;
+    }
+    console.log(`[Action] FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN0_SUPPLY: position=${newPosition}, signal=${newSignal}`);
+    return Action.FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN0_SUPPLY;
+  }
+  if (newPosition === Position.BOTH_COLLATERAL_TOKEN0_DEBT) {
+    // TOKEN1_BUY aligns with token0 debt (TOKEN1 position) → keep debt, remove token0 collateral
+    // TOKEN0_BUY opposes token0 debt → remove debt entirely
+    if (newSignal === Signal.TOKEN1_BUY || newSignal === Signal.TOKEN0_MEAN_REVERT) {
+      console.log(`[Action] FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN1: position=${newPosition}, signal=${newSignal}`);
+      return Action.FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN1;
+    }
+    console.log(`[Action] FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN0_SUPPLY: position=${newPosition}, signal=${newSignal}`);
+    return Action.FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN0_SUPPLY;
+  }
+  if (newPosition === Position.BOTH_COLLATERAL_TOKEN1_DEBT) {
+    // TOKEN0_BUY aligns with token1 debt (TOKEN0 position) → keep debt, remove token1 collateral
+    // TOKEN1_BUY opposes token1 debt → remove debt entirely
+    if (newSignal === Signal.TOKEN0_BUY || newSignal === Signal.TOKEN1_MEAN_REVERT) {
+      console.log(`[Action] FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN0: position=${newPosition}, signal=${newSignal}`);
+      return Action.FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN0;
+    }
+    console.log(`[Action] FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN1_SUPPLY: position=${newPosition}, signal=${newSignal}`);
+    return Action.FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN1_SUPPLY;
+  }
+
+  // Both debt errors - route to target-specific actions based on signal
+  if (newPosition === Position.BOTH_DEBT_BOTH_COLLATERAL) {
+    // TOKEN1_BUY → keep token0 debt (repay token1 debt)
+    // TOKEN0_BUY → keep token1 debt (repay token0 debt)
+    if (newSignal === Signal.TOKEN1_BUY || newSignal === Signal.TOKEN0_MEAN_REVERT) {
+      console.log(`[Action] FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN0_DEBT: position=${newPosition}, signal=${newSignal}`);
+      return Action.FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN0_DEBT;
+    }
+    console.log(`[Action] FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN1_DEBT: position=${newPosition}, signal=${newSignal}`);
+    return Action.FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN1_DEBT;
+  }
+  if (newPosition === Position.BOTH_DEBT_TOKEN0_COLLATERAL) {
+    console.log(`[Action] FIX_BOTH_DEBT_TOKEN0_COLLATERAL: position=${newPosition}`);
+    return Action.FIX_BOTH_DEBT_TOKEN0_COLLATERAL;
+  }
+  if (newPosition === Position.BOTH_DEBT_TOKEN1_COLLATERAL) {
+    console.log(`[Action] FIX_BOTH_DEBT_TOKEN1_COLLATERAL: position=${newPosition}`);
+    return Action.FIX_BOTH_DEBT_TOKEN1_COLLATERAL;
+  }
+  if (newPosition === Position.BOTH_DEBT_NO_COLLATERAL) {
+    // Edge case: both debts, no collateral - use deleverage to repay one debt
+    // This shouldn't happen in normal operation but handle it gracefully
+    if (newSignal === Signal.TOKEN1_BUY || newSignal === Signal.TOKEN0_MEAN_REVERT) {
+      console.log(`[Action] TOKEN0_DELEVERAGE (BOTH_DEBT_NO_COLLATERAL): signal=${newSignal}`);
+      return Action.TOKEN0_DELEVERAGE;
+    }
+    console.log(`[Action] TOKEN1_DELEVERAGE (BOTH_DEBT_NO_COLLATERAL): signal=${newSignal}`);
+    return Action.TOKEN1_DELEVERAGE;
   }
 
   // VALID SCENARIOS
@@ -666,18 +709,25 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
   const token1TargetLTV = activeTargetLtvs.token1;
 
   try {
-    // Update position data from lendingProviderManager (single source of truth)
-    await lendingProviderManager.checkProtocolPosition();
+    // Get full position data including wallet balances, net calculations, and on-chain protocol positions.
+    // checkPosition uses checkProtocolPositionOnchain (direct RPC calls, not indexer) and merges wallet data.
+    const positionData = await checkPosition({
+      tokenContracts,
+      userAddress: signer.address,
+      lendingProviderManager,
+    });
 
-    // Determine current position using lendingProviderManager's totalPosition
+    // Update totalPosition with full data including wallet/net for determinePosition
+    lendingProviderManager.totalPosition = positionData;
+
+    // Determine current position using the full position data
     position = determinePosition(lendingProviderManager, token0TargetLTV, token1TargetLTV);
     const signal = determineSignal(thresholdHigh, thresholdLow, mu, currentValue);
 
-    // Get wallet position from totalPosition for determineAction
-    const totalPos = lendingProviderManager.totalPosition;
+    // Get wallet position for determineAction
     const walletPosition = {
-      token0: { wallet: totalPos.token0?.wallet || 0 },
-      token1: { wallet: totalPos.token1?.wallet || 0 }
+      token0: { wallet: positionData.token0?.wallet || 0 },
+      token1: { wallet: positionData.token1?.wallet || 0 }
     };
 
     const action = determineAction(position, signal, lendingProviderManager, walletPosition);
@@ -701,8 +751,14 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
       approveToken: config.approveToken,
       signalPrice: lastMidPrice,
       checkPosition: async () => {
-        await lendingProviderManager.checkProtocolPosition();
-        return lendingProviderManager.totalPosition;
+        // Use full checkPosition with wallet data and on-chain protocol positions
+        const pos = await checkPosition({
+          tokenContracts,
+          userAddress: signer.address,
+          lendingProviderManager,
+        });
+        lendingProviderManager.totalPosition = pos;
+        return pos;
       },
       determinePosition: () => determinePosition(lendingProviderManager, token0TargetLTV, token1TargetLTV),
       requireLido,

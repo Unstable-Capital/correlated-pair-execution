@@ -1,7 +1,7 @@
 import { ethers } from "ethers";
 import { chainId as chainIds } from "../config/chainIdConfig.js";
 import { address } from "../config/addressConfig.js";
-import { loadMorphoPools, loadMorphoVaults, fetchMorphoPoolUserPosition, fetchMorphoVaultUserPosition, fetchMorphoMarketPrices, morphoSupplyCollateral, morphoWithdrawCollateral, morphoBorrow, morphoRepay, morphoSupplyVault, morphoRedeemVault, createMorphoBlueContract } from "./morpho.js";
+import { loadMorphoPools, loadMorphoVaults, loadMorphoMarketById, loadMorphoVaultById, fetchMorphoPoolUserPosition, fetchMorphoVaultUserPosition, fetchMorphoMarketPrices, morphoSupplyCollateral, morphoWithdrawCollateral, morphoBorrow, morphoRepay, morphoSupplyVault, morphoRedeemVault, createMorphoBlueContract } from "./morpho.js";
 import { metaMorphoAbi } from "@morpho-org/blue-sdk-viem";
 import { AaveQueryError } from "../errors.js";
 import { aaveSupply, aaveWithdraw, aaveBorrow, aaveRepay, initializeAaveContracts } from "./aave.js";
@@ -1205,7 +1205,10 @@ export class LendingProviderManager {
     this.totalPosition = {};
   }
 
-  // Need `build` as the de factor "constructor", which can't be async
+  /**
+   * Build manager and auto-select best markets based on position data.
+   * Discovers all available markets and checks positions in all of them.
+   */
   static async build({
     chain,
     tokenContracts,
@@ -1215,14 +1218,13 @@ export class LendingProviderManager {
     targetNumTrades,
     walletPosition = null,
     userAddress = null,
-    skipValidation = false, // Skip validation for testing (when bestMarkets will be manually set)
+    skipValidation = false,
   }) {
     if (!walletPosition || !userAddress) {
       throw new Error("[Lending Provider] Missing wallet position or user address for best provider computation");
     }
 
-    // Here we return all available lending providers and all available earning providers.
-    // Only Morpho vault is filtered to at least $5000 TVL.
+    // Discover all available lending and earning providers
     const providerMap = await buildProvidersList({
       chain,
       tokenContracts,
@@ -1232,16 +1234,15 @@ export class LendingProviderManager {
       targetNumTrades,
     });
 
-    // At this point there's no best earning or lending providers selected.
     const manager = new LendingProviderManager({ providerMap, tokenContracts });
 
-    try {
-      // Here we check the position of all available providers, because we need them to determine the best providers.
-      await manager.checkProtocolPosition({
-        tokenContracts,
-        userAddress,
-      });
+    // Check positions in all available providers
+    await manager.checkProtocolPosition({
+      tokenContracts,
+      userAddress,
+    });
 
+    try {
       const token0Totals = {
         wallet: Number(walletPosition.token0.wallet),
         collateral: Number(manager.totalPosition.token0.collateral),
@@ -1295,6 +1296,117 @@ export class LendingProviderManager {
       manager.validateNonZeroMarkets();
     }
 
+    return manager;
+  }
+
+  /**
+   * Build manager with hardcoded best markets (for testing).
+   * Only creates providers for the specified markets - skips market discovery.
+   */
+  static async buildTest({
+    chain,
+    tokenContracts,
+    signingWallet,
+    safetyMarginPercent,
+    roundingMarginPercent,
+    targetNumTrades,
+    userAddress,
+    bestMarkets,
+  }) {
+    if (!bestMarkets) {
+      throw new Error("[Lending Provider] buildTest requires bestMarkets parameter");
+    }
+
+    const providerMap = {};
+    const morphoContract = createMorphoBlueContract(chain, signingWallet);
+    const chainNumericId = chainIds[chain];
+
+    // Collect unique market IDs from bestMarkets
+    const marketIds = new Set();
+    if (bestMarkets.bestLending?.token0?.id) marketIds.add(bestMarkets.bestLending.token0.id);
+    if (bestMarkets.bestLending?.token1?.id) marketIds.add(bestMarkets.bestLending.token1.id);
+    if (bestMarkets.bestEarning?.token0?.id) marketIds.add(bestMarkets.bestEarning.token0.id);
+    if (bestMarkets.bestEarning?.token1?.id) marketIds.add(bestMarkets.bestEarning.token1.id);
+
+    console.log(`[Lending Provider] Building providers for ${marketIds.size} unique markets...`);
+
+    for (const marketId of marketIds) {
+      if (providerMap[marketId]) continue; // Already created
+
+      if (marketId.startsWith("aave:")) {
+        // Aave provider
+        console.log(`[Lending Provider] Creating Aave provider: ${marketId}`);
+        const aaveProvider = await createAaveProvider({
+          chain,
+          tokenContracts,
+          signingWallet,
+          safetyMarginPercent,
+          roundingMarginPercent,
+          targetNumTrades,
+        });
+        providerMap[aaveProvider.id] = aaveProvider;
+      } else if (marketId.startsWith("morpho:") && marketId.includes(":vault:")) {
+        // Morpho earning vault - parse vault address from ID
+        // Format: morpho:<chain>:vault:<vaultAddress>
+        const parts = marketId.split(":");
+        const vaultAddress = parts[3];
+        console.log(`[Lending Provider] Creating Morpho vault provider: ${marketId}`);
+
+        const vault = await loadMorphoVaultById(vaultAddress, chain);
+
+        // Determine asset slot
+        const normalizedVaultAsset = vault.asset?.address?.toLowerCase();
+        const normalizedToken0 = tokenContracts.addresses.token0.toLowerCase();
+        const assetSlot = normalizedVaultAsset === normalizedToken0 ? "token0" : "token1";
+        const assetContract = assetSlot === "token0" ? tokenContracts.token0 : tokenContracts.token1;
+
+        const provider = createMorphoEarningProvider({
+          chain,
+          chainNumericId,
+          vault,
+          assetSlot,
+          assetContract,
+        });
+        provider.state = vault.state;
+        provider.vault = vault;
+        providerMap[provider.id] = provider;
+      } else if (marketId.startsWith("morpho:")) {
+        // Morpho lending - parse market unique key and direction from ID
+        // Format: morpho:<chain>:<marketUniqueKey>:<direction>
+        const parts = marketId.split(":");
+        const marketUniqueKey = parts[2];
+        const direction = parts[3]; // e.g., "token0->token1"
+        const collateralSlot = direction.split("->")[0];
+        console.log(`[Lending Provider] Creating Morpho lending provider: ${marketId}`);
+
+        const marketData = await loadMorphoMarketById(marketUniqueKey, chain);
+
+        const provider = createMorphoLendingProvider({
+          chain,
+          chainNumericId,
+          selectedMarket: marketData,
+          collateralSlot,
+          morphoContract,
+          safetyMarginPercent,
+          targetNumTrades,
+        });
+        providerMap[provider.id] = provider;
+      } else {
+        console.warn(`[Lending Provider] Unknown market ID format: ${marketId}`);
+      }
+    }
+
+    // Create manager with only the specified providers
+    const manager = new LendingProviderManager({ providerMap, tokenContracts });
+    manager.bestMarkets = bestMarkets;
+
+    // Check positions only in the created providers
+    await manager.checkProtocolPosition({
+      tokenContracts,
+      userAddress,
+    });
+
+    console.log(`[Lending Provider] Created ${Object.keys(providerMap).length} providers for testing`);
     return manager;
   }
 
