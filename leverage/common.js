@@ -8,8 +8,9 @@ export const Market = {
 
 /**
  * Leverage a position by borrowing against collateral and swapping back into the target asset.
+ * ASSUMES: Normal position with targetSlot as collateral and borrowSlot as debt.
  * @param {Object} params
- * @param {'token0'|'token1'} params.targetSlot - Which side to grow.
+ * @param {'token0'|'token1'} params.targetSlot - Which side to grow (collateral side).
  * @param {import('../config/tokenPair.js').TokenPair} params.tokenPair - Static token metadata.
  * @param {string} params.userAddress - Wallet executing the flow.
  * @param {Object} params.tokenContracts - Token contracts bound to the signer.
@@ -45,9 +46,7 @@ export async function leverage({
 
   const swapDirection = targetSlot === 'token0' ? TradeDirection.TOKEN1_TO_TOKEN0 : TradeDirection.TOKEN0_TO_TOKEN1;
 
-  // Get provider-specific position data (single source of truth for lending positions)
-  // When leveraging token0, we borrow token1, so we need the lending market for token1
-  // When leveraging token1, we borrow token0, so we need the lending market for token0
+  // Get provider-specific position data
   const providerData = lendingProviderManager.getLendingProviderPositionData(borrowSlot);
   const providerPosition = providerData.position;
   const providerTradingLtv = providerData.tradingLtv;
@@ -73,7 +72,7 @@ export async function leverage({
     const currentDebtValueUsd = parseFloat(currentDebt) * parseFloat(borrowPriceUsd);
     const maxBorrowValueUsd = collateralValueUsd * providerTradingLtv;
     const additionalBorrowValueUsd = maxBorrowValueUsd - currentDebtValueUsd;
-    
+
     if (additionalBorrowValueUsd <= 0.01) {
       console.log(`[Leverage] Already at or above trading LTV (${((currentDebtValueUsd / collateralValueUsd) * 100).toFixed(1)}%). No additional borrowing needed.`);
 
@@ -216,6 +215,8 @@ export async function leverage({
 
 /**
  * Deleverage by withdrawing collateral, swapping into the debt token, and repaying.
+ * ASSUMES: Normal position with collateralSlot as collateral and debtSlot as debt (opposite sides).
+ * For error scenarios (both collateral, both debt, same-token debt), use the error-fixing functions below.
  * @param {Object} params
  * @param {'token0'|'token1'} params.collateralSlot - Which collateral to unwind.
  * @param {import('../config/tokenPair.js').TokenPair} params.tokenPair - Static token metadata.
@@ -253,15 +254,10 @@ export async function deleverage({
 
   const swapDirection = collateralSlot === 'token0' ? TradeDirection.TOKEN0_TO_TOKEN1 : TradeDirection.TOKEN1_TO_TOKEN0;
 
-  // Get provider-specific position data (single source of truth for lending positions)
-  // When deleveraging token0 collateral, we have token1 debt, so we need the lending market for token1
-  // When deleveraging token1 collateral, we have token0 debt, so we need the lending market for token0
+  // Get provider-specific position data
   const providerData = lendingProviderManager.getLendingProviderPositionData(debtSlot);
   const providerPosition = providerData.position;
   const providerTradingLtv = providerData.tradingLtv;
-
-  // Get aggregated position for error scenarios (uses totalPosition which is consistent)
-  const totalPosition = lendingProviderManager.totalPosition;
 
   console.log(`[Deleverage] Starting deleverage operation for ${collateralToken.symbol} collateral`);
   console.log(`[Deleverage] Using provider: ${providerData.providerId}`);
@@ -271,71 +267,47 @@ export async function deleverage({
 
   try {
     // Use provider-specific position data for collateral, debt, and prices
-    const currentCollateral = providerPosition[collateralSlot].collateral;
-    const currentDebt = providerPosition[debtSlot].debt;
-    const collateralPriceUsd = providerPosition[collateralSlot].usdPrice;
-    const debtPriceUsd = providerPosition[debtSlot].usdPrice;
+    const currentCollateral = parseFloat(providerPosition[collateralSlot].collateral);
+    const currentDebt = parseFloat(providerPosition[debtSlot].debt);
+    const collateralPriceUsd = parseFloat(providerPosition[collateralSlot].usdPrice);
+    const debtPriceUsd = parseFloat(providerPosition[debtSlot].usdPrice);
 
-    // ERROR SCENARIO: Get aggregated totals for "other" positions (when in error state)
-    // FIXED: Now using consistent source (totalPosition) instead of mixing positionData and providerPosition
-    const otherCollateral = Number(totalPosition[debtSlot]?.collateral || 0);
-    const otherDebt = Number(totalPosition[collateralSlot]?.debt || 0);
+    console.log(`[Deleverage] Current ${collateralToken.symbol} collateral: ${currentCollateral} (~$${(currentCollateral * collateralPriceUsd).toFixed(2)})`);
+    console.log(`[Deleverage] Current ${debtToken.symbol} debt: ${currentDebt} (~$${(currentDebt * debtPriceUsd).toFixed(2)})`);
 
-    console.log(`[Deleverage] Current ${collateralToken.symbol} collateral: ${currentCollateral} (~$${(parseFloat(currentCollateral) * parseFloat(collateralPriceUsd)).toFixed(2)})`);
-    console.log(`[Deleverage] Current ${debtToken.symbol} debt: ${currentDebt} (~$${(parseFloat(currentDebt) * parseFloat(debtPriceUsd)).toFixed(2)})`);
-
-    // Debt is zero: withdraw max amount and return
-    // ERROR SCENARIO NOTE: in case of BOTH_COLLATERAL_NO_DEBT, this will withdraw max amount of one collateral and become a valid scenario
-    if (parseFloat(currentDebt) === 0) {
-      console.log(`[Deleverage] No debt found. Withdrawing all collateral...`);
-
-      if (parseFloat(currentCollateral) > 0) {
-        const withdrawHash = await lendingProviderManager.withdrawCollateral(
-          debtSlot,
-          {
-            withdrawTokenContract: collateralTokenContract,
-            amount: "max", // Withdraw everything
-            assetDecimals: collateralToken.decimals,
-            priceUsd: Number(collateralPriceUsd),
-            tokenSymbol: collateralToken.symbol,
-            to: userAddress
-          }
-        );
-        lastHash = withdrawHash;
-        console.log(`[Deleverage] Withdrew all ${collateralToken.symbol} collateral`);
-      } else {
-        console.log(`[Deleverage] No collateral to withdraw`);
-      }
-
+    // Early exit if no collateral to deleverage
+    if (currentCollateral === 0) {
+      console.log(`[Deleverage] No ${collateralToken.symbol} collateral to deleverage. Nothing to do.`);
       return lastHash;
     }
 
-    // Debt is greater than zero: calculate how much collateral we can withdraw while maintaining target LTV
-    const collateralValueUsd = parseFloat(currentCollateral) * parseFloat(collateralPriceUsd);
-    const debtValueUsd = parseFloat(currentDebt) * parseFloat(debtPriceUsd);
-    
-    // ERROR SCENARIO NOTE: otherCollateral and otherDebt are only non-zero in an error scenario
-    // FIXED: Now using prices from provider position consistently
-    const otherCollateralValueUsd = otherCollateral * parseFloat(debtPriceUsd);
-    const otherDebtValueUsd = otherDebt * parseFloat(collateralPriceUsd);
+    // Debt is zero: withdraw all collateral and return
+    if (currentDebt === 0) {
+      console.log(`[Deleverage] No debt found. Withdrawing all collateral...`);
 
-    // Get otherTradingLtv from the other market (for error scenario calculations)
-    let otherTradingLtv = providerTradingLtv; // Default to same LTV
-    try {
-      const otherProviderData = lendingProviderManager.getLendingProviderPositionData(collateralSlot);
-      otherTradingLtv = otherProviderData.tradingLtv;
-    } catch {
-      // If no other provider, use the same LTV
+      const withdrawHash = await lendingProviderManager.withdrawCollateral(
+        debtSlot,
+        {
+          withdrawTokenContract: collateralTokenContract,
+          amount: "max",
+          assetDecimals: collateralToken.decimals,
+          priceUsd: collateralPriceUsd,
+          tokenSymbol: collateralToken.symbol,
+          to: userAddress
+        }
+      );
+      lastHash = withdrawHash;
+      console.log(`[Deleverage] Withdrew all ${collateralToken.symbol} collateral`);
+      return lastHash;
     }
 
-    // After withdrawing collateral amount `w`, the following equation must hold:
-    // (collateralValueUsd - w) * providerTradingLtv + otherCollateralValueUsd * otherTradingLtv >= debtValueUsd + otherDebtValueUsd
-    // Solve for `w`: w <= (collateralValueUsd * providerTradingLtv + otherCollateralValueUsd * otherTradingLtv - debtValueUsd - otherDebtValueUsd) / providerTradingLtv
-    const numerator = collateralValueUsd * providerTradingLtv + otherCollateralValueUsd * otherTradingLtv - debtValueUsd - otherDebtValueUsd;
-    // This value can be negative (when we are above providerTradingLtv, potentially due to price fluctuations)
-    // OR greater than collateralValueUsd (when we can withdraw all collateral)
-    // These conditions are checked below
-    const excessCollateralValueUsd = numerator / providerTradingLtv;
+    // Calculate how much collateral we can withdraw while maintaining LTV
+    const collateralValueUsd = currentCollateral * collateralPriceUsd;
+    const debtValueUsd = currentDebt * debtPriceUsd;
+
+    // excessCollateral = collateral - (debt / LTV)
+    const requiredCollateralUsd = debtValueUsd / providerTradingLtv;
+    const excessCollateralValueUsd = collateralValueUsd - requiredCollateralUsd;
 
     if (excessCollateralValueUsd <= 0.01) {
       console.log(`[Deleverage] Already at or below trading LTV. No collateral can be withdrawn.`);
@@ -363,8 +335,8 @@ export async function deleverage({
             toSymbol: debtToken.symbol,
             fromDecimals: collateralToken.decimals,
             toDecimals: debtToken.decimals,
-            fromPriceUsd: Number(collateralPriceUsd),
-            toPriceUsd: Number(debtPriceUsd)
+            fromPriceUsd: collateralPriceUsd,
+            toPriceUsd: debtPriceUsd
           }
         );
       }
@@ -374,22 +346,20 @@ export async function deleverage({
 
       if (walletBalance > 0n) {
         const walletBalanceHuman = ethers.formatUnits(walletBalance, debtToken.decimals);
-        const currentDebtAmount = parseFloat(currentDebt);
         const walletBalanceAmount = parseFloat(walletBalanceHuman);
 
         console.log(`[Deleverage] Found ${walletBalanceHuman} ${debtToken.symbol} in wallet to repay debt`);
 
-        // Check if wallet balance is greater than or equal to total debt
-        if (walletBalanceAmount >= currentDebtAmount) {
+        if (walletBalanceAmount >= currentDebt) {
           console.log(`[Deleverage] Wallet balance (${walletBalanceHuman}) >= debt (${currentDebt}). Repaying max debt...`);
 
           const repayHash = await lendingProviderManager.repay(
             debtSlot,
             {
               signingRepayTokenContract: debtTokenContract,
-              amount: "max", // Repay all debt
+              amount: "max",
               assetDecimals: debtToken.decimals,
-              priceUsd: Number(debtPriceUsd),
+              priceUsd: debtPriceUsd,
               tokenSymbol: debtToken.symbol,
               onBehalfOf: userAddress,
               approve: approveToken
@@ -406,7 +376,7 @@ export async function deleverage({
               signingRepayTokenContract: debtTokenContract,
               amount: walletBalanceHuman,
               assetDecimals: debtToken.decimals,
-              priceUsd: Number(debtPriceUsd),
+              priceUsd: debtPriceUsd,
               tokenSymbol: debtToken.symbol,
               onBehalfOf: userAddress,
               approve: approveToken
@@ -423,31 +393,31 @@ export async function deleverage({
 
     // Step 1: Withdraw collateral
     if (excessCollateralValueUsd >= collateralValueUsd) {
-      console.log(`[Deleverage] Excess collateral value (${excessCollateralValueUsd.toFixed(2)} USD) > collateral value (${collateralValueUsd.toFixed(2)} USD). Withdrawing max collateral...`);
+      // Can withdraw all collateral
+      console.log(`[Deleverage] Can withdraw all collateral. Withdrawing max...`);
       const withdrawHash = await lendingProviderManager.withdrawCollateral(
         debtSlot,
         {
           withdrawTokenContract: collateralTokenContract,
-          amount: "max", // Withdraw everything
+          amount: "max",
           assetDecimals: collateralToken.decimals,
-          priceUsd: Number(collateralPriceUsd),
+          priceUsd: collateralPriceUsd,
           tokenSymbol: collateralToken.symbol,
           to: userAddress
         }
       );
       lastHash = withdrawHash;
     } else {
-      // We technically don't need to do `Math.min` here if this arm has excessCollateralValueUsd < collateralValueUsd already,
-      // but still do it anyways in case of rounding errors (so that we don't withdraw too much and abort the whole `deleverage`).
-      const withdrawAmount = Math.min(excessCollateralValueUsd / parseFloat(collateralPriceUsd), parseFloat(currentCollateral));
-      console.log(`[Deleverage] Withdrawing ${withdrawAmount.toFixed(6)} ${collateralToken.symbol} (~$${(withdrawAmount * parseFloat(collateralPriceUsd)).toFixed(2)})...`);
+      // Withdraw only excess collateral
+      const withdrawAmount = Math.min(excessCollateralValueUsd / collateralPriceUsd, currentCollateral);
+      console.log(`[Deleverage] Withdrawing ${withdrawAmount.toFixed(6)} ${collateralToken.symbol} (~$${(withdrawAmount * collateralPriceUsd).toFixed(2)})...`);
       const withdrawHash = await lendingProviderManager.withdrawCollateral(
         debtSlot,
         {
           withdrawTokenContract: collateralTokenContract,
           amount: withdrawAmount.toFixed(6),
           assetDecimals: collateralToken.decimals,
-          priceUsd: Number(collateralPriceUsd),
+          priceUsd: collateralPriceUsd,
           tokenSymbol: collateralToken.symbol,
           to: userAddress
         }
@@ -479,8 +449,8 @@ export async function deleverage({
           toSymbol: debtToken.symbol,
           fromDecimals: collateralToken.decimals,
           toDecimals: debtToken.decimals,
-          fromPriceUsd: Number(collateralPriceUsd),
-          toPriceUsd: Number(debtPriceUsd)
+          fromPriceUsd: collateralPriceUsd,
+          toPriceUsd: debtPriceUsd
         }
       );
     } else {
@@ -492,20 +462,18 @@ export async function deleverage({
 
     if (walletBalance > 0n) {
       const walletBalanceHuman = ethers.formatUnits(walletBalance, debtToken.decimals);
-      const currentDebtAmount = parseFloat(currentDebt);
       const walletBalanceAmount = parseFloat(walletBalanceHuman);
 
-      // Check if wallet balance is greater than or equal to total debt
-      if (walletBalanceAmount >= currentDebtAmount) {
+      if (walletBalanceAmount >= currentDebt) {
         console.log(`[Deleverage] Wallet balance (${walletBalanceHuman}) >= debt (${currentDebt}). Repaying max debt...`);
 
         const repayHash = await lendingProviderManager.repay(
           debtSlot,
           {
             signingRepayTokenContract: debtTokenContract,
-            amount: "max", // Repay all debt
+            amount: "max",
             assetDecimals: debtToken.decimals,
-            priceUsd: Number(debtPriceUsd),
+            priceUsd: debtPriceUsd,
             tokenSymbol: debtToken.symbol,
             onBehalfOf: userAddress,
             approve: approveToken
@@ -522,7 +490,7 @@ export async function deleverage({
             signingRepayTokenContract: debtTokenContract,
             amount: walletBalanceHuman,
             assetDecimals: debtToken.decimals,
-            priceUsd: Number(debtPriceUsd),
+            priceUsd: debtPriceUsd,
             tokenSymbol: debtToken.symbol,
             onBehalfOf: userAddress,
             approve: approveToken
@@ -539,4 +507,1163 @@ export async function deleverage({
     console.error('[Deleverage] Error with last successful transaction hash:', lastHash || 'None');
     throw error;
   }
+}
+
+// ============================================================================
+// ERROR SCENARIO FIXING FUNCTIONS
+// These functions handle single-market error positions in Aave.
+// Each function reduces an error position to a simpler state.
+// ============================================================================
+
+/**
+ * Fix TOKEN0_COLLATERAL_AND_DEBT or TOKEN1_COLLATERAL_AND_DEBT
+ * Where the same token is both collateral and debt.
+ * Strategy: Repay the same-token debt using wallet tokens, then withdraw excess collateral.
+ *
+ * | Position                    | Signal | Action                                                                                      | Result        |
+ * |-----------------------------|--------|---------------------------------------------------------------------------------------------|---------------|
+ * | TOKEN0_COLLATERAL_AND_DEBT  | Any    | Loop: 1. Swap opposite token→token0, 2. Repay with wallet, 3. Withdraw→repay. Exit: debt=0 | TOKEN0_SUPPLY |
+ * | TOKEN1_COLLATERAL_AND_DEBT  | Any    | Loop: 1. Swap opposite token→token1, 2. Repay with wallet, 3. Withdraw→repay. Exit: debt=0 | TOKEN1_SUPPLY |
+ */
+export async function fixSameTokenCollateralAndDebt({
+  tokenSlot, // 'token0' or 'token1' - the token that has both collateral and debt
+  tokenPair,
+  userAddress,
+  tokenContracts,
+  lendingProviderManager,
+  signingWallet,
+  chain,
+  aggregator = 'kyberswap',
+  slippage = '1.0',
+  approveToken = false,
+  signalPrice = null,
+}) {
+  const token = tokenPair.get(tokenSlot);
+  const tokenContract = tokenSlot === 'token0' ? tokenContracts.token0 : tokenContracts.token1;
+  const otherSlot = tokenPair.getOppositeSlot(tokenSlot);
+  const otherToken = tokenPair.get(otherSlot);
+  const otherTokenContract = otherSlot === 'token0' ? tokenContracts.token0 : tokenContracts.token1;
+
+  const swapDirection = otherSlot === 'token0' ? TradeDirection.TOKEN0_TO_TOKEN1 : TradeDirection.TOKEN1_TO_TOKEN0;
+
+  // Get position data - use the slot where we have collateral for lending provider
+  const providerData = lendingProviderManager.getLendingProviderPositionData(otherSlot);
+  const providerPosition = providerData.position;
+  const tradingLtv = providerData.tradingLtv;
+
+  const collateral = parseFloat(providerPosition[tokenSlot].collateral);
+  const debt = parseFloat(providerPosition[tokenSlot].debt);
+  const priceUsd = parseFloat(providerPosition[tokenSlot].usdPrice);
+  const otherPriceUsd = parseFloat(providerPosition[otherSlot].usdPrice);
+
+  console.log(`[FixSameTokenDebt] ${token.symbol} collateral: ${collateral}, debt: ${debt}`);
+
+  if (debt === 0) {
+    console.log(`[FixSameTokenDebt] No same-token debt. Nothing to fix.`);
+    return '';
+  }
+
+  let lastHash = '';
+
+  // Step 1: Check if we have the opposite token in wallet - swap it to debt token first
+  const otherWalletBalance = await otherTokenContract.balanceOf(userAddress);
+  if (otherWalletBalance > 0n) {
+    const otherWalletHuman = ethers.formatUnits(otherWalletBalance, otherToken.decimals);
+    console.log(`[FixSameTokenDebt] Found ${otherWalletHuman} ${otherToken.symbol} in wallet. Swapping to ${token.symbol}...`);
+
+    await executeSwap(
+      chain,
+      otherToken.address,
+      token.address,
+      otherWalletBalance.toString(),
+      signingWallet,
+      aggregator,
+      slippage,
+      false,
+      approveToken,
+      {
+        signalPrice,
+        swapDirection,
+        fromSymbol: otherToken.symbol,
+        toSymbol: token.symbol,
+        fromDecimals: otherToken.decimals,
+        toDecimals: token.decimals,
+        fromPriceUsd: otherPriceUsd,
+        toPriceUsd: priceUsd
+      }
+    );
+  }
+
+  // Step 2: Check wallet balance of the debt token (including any just swapped)
+  const walletBalance = await tokenContract.balanceOf(userAddress);
+  const walletBalanceHuman = parseFloat(ethers.formatUnits(walletBalance, token.decimals));
+
+  if (walletBalanceHuman > 0) {
+    // Repay debt using wallet tokens
+    const repayAmount = Math.min(walletBalanceHuman, debt);
+    console.log(`[FixSameTokenDebt] Repaying ${repayAmount} ${token.symbol} debt using wallet balance...`);
+
+    const repayHash = await lendingProviderManager.repay(
+      tokenSlot,
+      {
+        signingRepayTokenContract: tokenContract,
+        amount: repayAmount >= debt ? "max" : repayAmount.toFixed(18),
+        assetDecimals: token.decimals,
+        priceUsd: priceUsd,
+        tokenSymbol: token.symbol,
+        onBehalfOf: userAddress,
+        approve: approveToken
+      }
+    );
+    lastHash = repayHash;
+    console.log(`[FixSameTokenDebt] Repaid ${token.symbol} debt`);
+  }
+
+  // Step 3: Loop to withdraw collateral and repay debt until fully repaid
+  const MAX_ITERATIONS = 20;
+
+  for (let iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
+    // Refresh on-chain position before reading (cached data may be stale after withdraw/repay)
+    await lendingProviderManager.checkProtocolPositionOnchain({ tokenContracts, userAddress });
+
+    const loopProviderData = lendingProviderManager.getLendingProviderPositionData(otherSlot);
+    const loopPosition = loopProviderData.position;
+    const loopDebt = parseFloat(loopPosition[tokenSlot].debt);
+    const loopCollateral = parseFloat(loopPosition[tokenSlot].collateral);
+    const loopPriceUsd = parseFloat(loopPosition[tokenSlot].usdPrice);
+
+    // Exit if debt is fully repaid
+    if (loopDebt <= 0) {
+      console.log(`[FixSameTokenDebt] Debt fully repaid after ${iteration - 1} iterations.`);
+      break;
+    }
+
+    // Exit if no collateral left
+    if (loopCollateral <= 0) {
+      console.log(`[FixSameTokenDebt] No collateral remaining. Debt: ${loopDebt} ${token.symbol}`);
+      break;
+    }
+
+    console.log(`[FixSameTokenDebt] Iteration ${iteration}: collateral=${loopCollateral.toFixed(8)}, debt=${loopDebt.toFixed(8)}`);
+
+    // Calculate how much we can safely withdraw
+    const collateralValueUsd = loopCollateral * loopPriceUsd;
+    const debtValueUsd = loopDebt * loopPriceUsd;
+    const loopTradingLtv = loopProviderData.tradingLtv;
+    const requiredCollateralUsd = debtValueUsd / loopTradingLtv;
+    const excessCollateralUsd = collateralValueUsd - requiredCollateralUsd;
+
+    if (excessCollateralUsd <= 0) {
+      console.log(`[FixSameTokenDebt] Cannot withdraw more collateral safely. Excess: $${excessCollateralUsd.toFixed(4)}`);
+      break;
+    }
+
+    const withdrawAmount = Math.min(excessCollateralUsd / loopPriceUsd, loopCollateral - loopDebt);
+
+    if (withdrawAmount <= 0) {
+      console.log(`[FixSameTokenDebt] Withdraw amount is zero or negative. Breaking.`);
+      break;
+    }
+
+    console.log(`[FixSameTokenDebt] Withdrawing ${withdrawAmount.toFixed(6)} ${token.symbol} (~$${(withdrawAmount * loopPriceUsd).toFixed(2)})...`);
+    
+    const withdrawHash = await lendingProviderManager.withdrawCollateral(
+      otherSlot,
+      {
+        withdrawTokenContract: tokenContract,
+        amount: withdrawAmount.toFixed(6),
+        assetDecimals: token.decimals,
+        priceUsd: loopPriceUsd,
+        tokenSymbol: token.symbol,
+        to: userAddress
+      }
+    );
+    lastHash = withdrawHash;
+
+    // Repay with withdrawn amount
+    const repayHash = await lendingProviderManager.repay(
+      tokenSlot,
+      {
+        signingRepayTokenContract: tokenContract,
+        amount: withdrawAmount >= loopDebt ? "max" : withdrawAmount.toFixed(18),
+        assetDecimals: token.decimals,
+        priceUsd: loopPriceUsd,
+        tokenSymbol: token.symbol,
+        onBehalfOf: userAddress,
+        approve: approveToken
+      }
+    );
+    lastHash = repayHash;
+  }
+
+  return lastHash;
+}
+
+/**
+ * Fix BOTH_COLLATERAL_NO_DEBT
+ * Where both tokens are collateral but there's no debt.
+ * Strategy: Withdraw the collateral that doesn't align with signal.
+ *
+ * | Position                | Signal     | Action                                    | Result        |
+ * |-------------------------|------------|-------------------------------------------|---------------|
+ * | BOTH_COLLATERAL_NO_DEBT | TOKEN1_BUY | Withdraw token0 collateral (keep token1) | TOKEN1_SUPPLY |
+ * | BOTH_COLLATERAL_NO_DEBT | TOKEN0_BUY | Withdraw token1 collateral (keep token0) | TOKEN0_SUPPLY |
+ */
+export async function fixBothCollateralNoDebt({
+  signal, // 'TOKEN0_BUY' or 'TOKEN1_BUY' - determines which collateral to keep
+  tokenPair,
+  userAddress,
+  tokenContracts,
+  lendingProviderManager,
+}) {
+  // If TOKEN1_BUY, keep token1 collateral, withdraw token0
+  // If TOKEN0_BUY, keep token0 collateral, withdraw token1
+  const withdrawSlot = signal === 'TOKEN1_BUY' || signal === 'TOKEN0_MEAN_REVERT' ? 'token0' : 'token1';
+  const keepSlot = tokenPair.getOppositeSlot(withdrawSlot);
+
+  const withdrawToken = tokenPair.get(withdrawSlot);
+  const withdrawContract = withdrawSlot === 'token0' ? tokenContracts.token0 : tokenContracts.token1;
+
+  const providerData = lendingProviderManager.getLendingProviderPositionData(keepSlot);
+  const providerPosition = providerData.position;
+
+  const collateral = parseFloat(providerPosition[withdrawSlot].collateral);
+  const priceUsd = parseFloat(providerPosition[withdrawSlot].usdPrice);
+
+  console.log(`[FixBothCollateralNoDebt] Withdrawing ${withdrawToken.symbol} collateral (${collateral})...`);
+
+  if (collateral === 0) {
+    console.log(`[FixBothCollateralNoDebt] No ${withdrawToken.symbol} collateral to withdraw.`);
+    return '';
+  }
+
+  const withdrawHash = await lendingProviderManager.withdrawCollateral(
+    keepSlot,
+    {
+      withdrawTokenContract: withdrawContract,
+      amount: "max",
+      assetDecimals: withdrawToken.decimals,
+      priceUsd: priceUsd,
+      tokenSymbol: withdrawToken.symbol,
+      to: userAddress
+    }
+  );
+
+  console.log(`[FixBothCollateralNoDebt] Withdrew all ${withdrawToken.symbol} collateral`);
+  return withdrawHash;
+}
+
+/**
+ * Fix BOTH_COLLATERAL_TOKEN0_DEBT or BOTH_COLLATERAL_TOKEN1_DEBT
+ * Where both tokens are collateral and one token has debt.
+ * Strategy depends on signal:
+ * - If signal aligns with debt direction: loop withdraw wrong collateral, repay if needed → normal position (or supply if debt fully repaid)
+ * - If signal opposes debt: loop withdraw, swap, repay → until no debt remains
+ *
+ * | Position                    | Signal     | Aligns? | Action                                                                                                  | Result                    |
+ * |-----------------------------|------------|---------|---------------------------------------------------------------------------------------------------------|---------------------------|
+ * | BOTH_COLLATERAL_TOKEN0_DEBT | TOKEN1_BUY | Yes     | Loop: 1. Withdraw token0 coll, 2. If blocked→repay debt (wallet or swap token1→token0). Exit: token0 coll=0 | TOKEN1 or TOKEN1_SUPPLY* |
+ * | BOTH_COLLATERAL_TOKEN0_DEBT | TOKEN0_BUY | No      | Loop: 1. Withdraw token1 coll, 2. Swap token1→token0, 3. Repay token0 debt. Exit: debt=0                | TOKEN0_SUPPLY             |
+ * | BOTH_COLLATERAL_TOKEN1_DEBT | TOKEN0_BUY | Yes     | Loop: 1. Withdraw token1 coll, 2. If blocked→repay debt (wallet or swap token0→token1). Exit: token1 coll=0 | TOKEN0 or TOKEN0_SUPPLY* |
+ * | BOTH_COLLATERAL_TOKEN1_DEBT | TOKEN1_BUY | No      | Loop: 1. Withdraw token0 coll, 2. Swap token0→token1, 3. Repay token1 debt. Exit: debt=0                | TOKEN1_SUPPLY             |
+ *
+ * (*) When signal aligns with debt, the result is typically a leveraged position (TOKEN0/TOKEN1).
+ *     However, if the debt amount is small enough to be fully repaid during the process,
+ *     the result may be a supply-only position (TOKEN0_SUPPLY/TOKEN1_SUPPLY) instead.
+ */
+export async function fixBothCollateralSingleDebt({
+  debtSlot, // 'token0' or 'token1' - which token has debt
+  signal,
+  tokenPair,
+  userAddress,
+  tokenContracts,
+  lendingProviderManager,
+  signingWallet,
+  chain,
+  aggregator = 'kyberswap',
+  slippage = '1.0',
+  approveToken = false,
+  signalPrice = null,
+}) {
+  const keepSlot = tokenPair.getOppositeSlot(debtSlot);
+  const MAX_ITERATIONS = 20;
+
+  // Determine if signal aligns with keeping the debt
+  // TOKEN1 position = token1 collateral + token0 debt
+  // TOKEN0 position = token0 collateral + token1 debt
+  const signalWantsToken1Position = signal === 'TOKEN1_BUY' || signal === 'TOKEN0_MEAN_REVERT';
+  const currentDebtSupportsToken1Position = debtSlot === 'token0'; // token0 debt = TOKEN1 position
+
+  let lastHash = '';
+
+  if (signalWantsToken1Position === currentDebtSupportsToken1Position) {
+    // Signal aligns - keep debt, remove wrong collateral (same token as debt)
+    // For BOTH_COLLATERAL_TOKEN0_DEBT + TOKEN1_BUY: remove token0 collateral, keep token1 coll + token0 debt
+    const wrongCollateralSlot = debtSlot;
+    const wrongCollateralToken = tokenPair.get(wrongCollateralSlot);
+    const wrongCollateralContract = wrongCollateralSlot === 'token0' ? tokenContracts.token0 : tokenContracts.token1;
+    const debtToken = tokenPair.get(debtSlot);
+    const debtContract = debtSlot === 'token0' ? tokenContracts.token0 : tokenContracts.token1;
+    const keepToken = tokenPair.get(keepSlot);
+    const keepContract = keepSlot === 'token0' ? tokenContracts.token0 : tokenContracts.token1;
+
+    const swapDirection = keepSlot === 'token0' ? TradeDirection.TOKEN0_TO_TOKEN1 : TradeDirection.TOKEN1_TO_TOKEN0;
+
+    console.log(`[FixBothCollateralSingleDebt] Signal aligns. Removing ${wrongCollateralToken.symbol} collateral...`);
+
+    for (let iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
+      // Refresh on-chain position before reading (cached data may be stale after withdraw/repay)
+      await lendingProviderManager.checkProtocolPositionOnchain({ tokenContracts, userAddress });
+
+      const token0ProviderData = lendingProviderManager.getLendingProviderPositionData('token1');
+      const token1ProviderData = lendingProviderManager.getLendingProviderPositionData('token0');
+      const providerPosition = token0ProviderData.position;
+
+      const wrongCollateral = parseFloat(providerPosition[wrongCollateralSlot].collateral);
+      const wrongPriceUsd = parseFloat(providerPosition[wrongCollateralSlot].usdPrice);
+      const keepCollateral = parseFloat(providerPosition[keepSlot].collateral);
+      const keepPriceUsd = parseFloat(providerPosition[keepSlot].usdPrice);
+      const debt = parseFloat(providerPosition[debtSlot].debt);
+      const debtPriceUsd = parseFloat(providerPosition[debtSlot].usdPrice);
+
+      // Exit if no wrong collateral remaining
+      if (wrongCollateral <= 0) {
+        console.log(`[FixBothCollateralSingleDebt] No ${wrongCollateralToken.symbol} collateral remaining. Done.`);
+        break;
+      }
+
+      console.log(`[FixBothCollateralSingleDebt] Iteration ${iteration}: wrongColl=${wrongCollateral.toFixed(6)}, debt=${debt.toFixed(6)}`);
+
+      // Calculate how much we can withdraw
+      const wrongLtv = wrongCollateralSlot === 'token0' ? token0ProviderData.tradingLtv : token1ProviderData.tradingLtv;
+      const keepLtv = keepSlot === 'token0' ? token0ProviderData.tradingLtv : token1ProviderData.tradingLtv;
+
+      const wrongCollateralUsd = wrongCollateral * wrongPriceUsd;
+      const keepCollateralUsd = keepCollateral * keepPriceUsd;
+      const debtUsd = debt * debtPriceUsd;
+      const maxBorrowableUsd = wrongCollateralUsd * wrongLtv + keepCollateralUsd * keepLtv;
+      const excessUsd = (maxBorrowableUsd - debtUsd) / wrongLtv;
+
+      const withdrawUsd = Math.min(excessUsd, wrongCollateralUsd);
+      const withdrawAmount = withdrawUsd / wrongPriceUsd;
+
+      // Step 1: Withdraw as much wrong collateral as we can
+      if (withdrawAmount > 0) {
+        console.log(`[FixBothCollateralSingleDebt] Withdrawing ${withdrawAmount.toFixed(6)} ${wrongCollateralToken.symbol}...`);
+
+        const withdrawHash = await lendingProviderManager.withdrawCollateral(
+          keepSlot,
+          {
+            withdrawTokenContract: wrongCollateralContract,
+            amount: withdrawAmount >= wrongCollateral ? "max" : withdrawAmount.toFixed(6),
+            assetDecimals: wrongCollateralToken.decimals,
+            priceUsd: wrongPriceUsd,
+            tokenSymbol: wrongCollateralToken.symbol,
+            to: userAddress
+          }
+        );
+        lastHash = withdrawHash;
+      }
+
+      // Re-check if wrong collateral is fully removed
+      const updatedData = lendingProviderManager.getLendingProviderPositionData(keepSlot);
+      const remainingWrongCollateral = parseFloat(updatedData.position[wrongCollateralSlot].collateral);
+
+      if (remainingWrongCollateral <= 0) {
+        console.log(`[FixBothCollateralSingleDebt] Fully withdrew ${wrongCollateralToken.symbol} collateral.`);
+        break;
+      }
+
+      // Step 2: Can't fully withdraw, need to repay debt
+      console.log(`[FixBothCollateralSingleDebt] Still have ${remainingWrongCollateral.toFixed(6)} ${wrongCollateralToken.symbol}. Repaying debt...`);
+
+      // First check wallet for debt token (note: withdrawn wrong collateral IS the debt token)
+      const debtWalletBalance = await debtContract.balanceOf(userAddress);
+      if (debtWalletBalance > 0n) {
+        const debtWalletHuman = ethers.formatUnits(debtWalletBalance, debtToken.decimals);
+        const currentDebt = parseFloat(updatedData.position[debtSlot].debt);
+        console.log(`[FixBothCollateralSingleDebt] Repaying ${debtWalletHuman} ${debtToken.symbol} from wallet...`);
+
+        const repayHash = await lendingProviderManager.repay(
+          debtSlot,
+          {
+            signingRepayTokenContract: debtContract,
+            amount: parseFloat(debtWalletHuman) >= currentDebt ? "max" : debtWalletHuman,
+            assetDecimals: debtToken.decimals,
+            priceUsd: debtPriceUsd,
+            tokenSymbol: debtToken.symbol,
+            onBehalfOf: userAddress,
+            approve: approveToken
+          }
+        );
+        lastHash = repayHash;
+        continue;
+      }
+
+      // No debt token in wallet - swap keep token from wallet to debt token
+      const keepWalletBalance = await keepContract.balanceOf(userAddress);
+      if (keepWalletBalance > 0n) {
+        const keepWalletHuman = ethers.formatUnits(keepWalletBalance, keepToken.decimals);
+        console.log(`[FixBothCollateralSingleDebt] Swapping ${keepWalletHuman} ${keepToken.symbol} to ${debtToken.symbol}...`);
+
+        await executeSwap(
+          chain,
+          keepToken.address,
+          debtToken.address,
+          keepWalletBalance.toString(),
+          signingWallet,
+          aggregator,
+          slippage,
+          false,
+          approveToken,
+          {
+            signalPrice,
+            swapDirection,
+            fromSymbol: keepToken.symbol,
+            toSymbol: debtToken.symbol,
+            fromDecimals: keepToken.decimals,
+            toDecimals: debtToken.decimals,
+            fromPriceUsd: keepPriceUsd,
+            toPriceUsd: debtPriceUsd
+          }
+        );
+
+        // Repay with swapped tokens
+        const swappedBalance = await debtContract.balanceOf(userAddress);
+        if (swappedBalance > 0n) {
+          const swappedHuman = ethers.formatUnits(swappedBalance, debtToken.decimals);
+          const currentDebt = parseFloat(updatedData.position[debtSlot].debt);
+
+          const repayHash = await lendingProviderManager.repay(
+            debtSlot,
+            {
+              signingRepayTokenContract: debtContract,
+              amount: parseFloat(swappedHuman) >= currentDebt ? "max" : swappedHuman,
+              assetDecimals: debtToken.decimals,
+              priceUsd: debtPriceUsd,
+              tokenSymbol: debtToken.symbol,
+              onBehalfOf: userAddress,
+              approve: approveToken
+            }
+          );
+          lastHash = repayHash;
+        }
+      } else {
+        console.log(`[FixBothCollateralSingleDebt] No tokens in wallet to repay. Breaking.`);
+        break;
+      }
+    }
+
+    return lastHash;
+
+  } else {
+    // Signal opposes debt - remove debt entirely
+    // For BOTH_COLLATERAL_TOKEN0_DEBT + TOKEN0_BUY: remove token0 debt, keep token0 collateral
+    const withdrawSlot = keepSlot; // withdraw the collateral opposite to debt to swap for repayment
+    const withdrawToken = tokenPair.get(withdrawSlot);
+    const withdrawContract = withdrawSlot === 'token0' ? tokenContracts.token0 : tokenContracts.token1;
+    const debtToken = tokenPair.get(debtSlot);
+    const debtContract = debtSlot === 'token0' ? tokenContracts.token0 : tokenContracts.token1;
+
+    const swapDirection = withdrawSlot === 'token0' ? TradeDirection.TOKEN0_TO_TOKEN1 : TradeDirection.TOKEN1_TO_TOKEN0;
+
+    console.log(`[FixBothCollateralSingleDebt] Signal opposes. Removing ${debtToken.symbol} debt...`);
+
+    for (let iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
+      // Refresh on-chain position before reading (cached data may be stale after withdraw/repay)
+      await lendingProviderManager.checkProtocolPositionOnchain({ tokenContracts, userAddress });
+
+      const token0ProviderData = lendingProviderManager.getLendingProviderPositionData('token1');
+      const token1ProviderData = lendingProviderManager.getLendingProviderPositionData('token0');
+      const providerPosition = token0ProviderData.position;
+
+      const debt = parseFloat(providerPosition[debtSlot].debt);
+      const debtPriceUsd = parseFloat(providerPosition[debtSlot].usdPrice);
+
+      // Exit if no debt remaining
+      if (debt <= 0) {
+        console.log(`[FixBothCollateralSingleDebt] No ${debtToken.symbol} debt remaining. Done.`);
+        break;
+      }
+
+      const withdrawCollateral = parseFloat(providerPosition[withdrawSlot].collateral);
+      const withdrawPriceUsd = parseFloat(providerPosition[withdrawSlot].usdPrice);
+      const keepCollateral = parseFloat(providerPosition[debtSlot].collateral);
+      const keepPriceUsd = parseFloat(providerPosition[debtSlot].usdPrice);
+
+      console.log(`[FixBothCollateralSingleDebt] Iteration ${iteration}: debt=${debt.toFixed(6)}, withdrawColl=${withdrawCollateral.toFixed(6)}`);
+
+      // Calculate how much we can withdraw
+      const withdrawLtv = withdrawSlot === 'token0' ? token0ProviderData.tradingLtv : token1ProviderData.tradingLtv;
+      const keepLtv = debtSlot === 'token0' ? token0ProviderData.tradingLtv : token1ProviderData.tradingLtv;
+
+      const withdrawCollateralUsd = withdrawCollateral * withdrawPriceUsd;
+      const keepCollateralUsd = keepCollateral * keepPriceUsd;
+      const debtUsd = debt * debtPriceUsd;
+      const maxBorrowableUsd = withdrawCollateralUsd * withdrawLtv + keepCollateralUsd * keepLtv;
+      const excessUsd = (maxBorrowableUsd - debtUsd) / withdrawLtv;
+
+      const withdrawUsd = Math.min(excessUsd, withdrawCollateralUsd);
+      const withdrawAmount = withdrawUsd / withdrawPriceUsd;
+
+      if (withdrawAmount <= 0) {
+        console.log(`[FixBothCollateralSingleDebt] Cannot withdraw safely. Breaking.`);
+        break;
+      }
+
+      // Step 1: Withdraw
+      console.log(`[FixBothCollateralSingleDebt] Withdrawing ${withdrawAmount.toFixed(6)} ${withdrawToken.symbol}...`);
+
+      const withdrawHash = await lendingProviderManager.withdrawCollateral(
+        debtSlot,
+        {
+          withdrawTokenContract: withdrawContract,
+          amount: withdrawAmount >= withdrawCollateral ? "max" : withdrawAmount.toFixed(6),
+          assetDecimals: withdrawToken.decimals,
+          priceUsd: withdrawPriceUsd,
+          tokenSymbol: withdrawToken.symbol,
+          to: userAddress
+        }
+      );
+      lastHash = withdrawHash;
+
+      // Step 2: Swap to debt token
+      const walletBalance = await withdrawContract.balanceOf(userAddress);
+      if (walletBalance > 0n) {
+        console.log(`[FixBothCollateralSingleDebt] Swapping to ${debtToken.symbol}...`);
+        await executeSwap(
+          chain,
+          withdrawToken.address,
+          debtToken.address,
+          walletBalance.toString(),
+          signingWallet,
+          aggregator,
+          slippage,
+          false,
+          approveToken,
+          {
+            signalPrice,
+            swapDirection,
+            fromSymbol: withdrawToken.symbol,
+            toSymbol: debtToken.symbol,
+            fromDecimals: withdrawToken.decimals,
+            toDecimals: debtToken.decimals,
+            fromPriceUsd: withdrawPriceUsd,
+            toPriceUsd: debtPriceUsd
+          }
+        );
+      }
+
+      // Step 3: Repay debt
+      const debtWalletBalance = await debtContract.balanceOf(userAddress);
+      if (debtWalletBalance > 0n) {
+        const debtWalletHuman = ethers.formatUnits(debtWalletBalance, debtToken.decimals);
+        console.log(`[FixBothCollateralSingleDebt] Repaying ${debtWalletHuman} ${debtToken.symbol} debt...`);
+
+        const repayHash = await lendingProviderManager.repay(
+          debtSlot,
+          {
+            signingRepayTokenContract: debtContract,
+            amount: parseFloat(debtWalletHuman) >= debt ? "max" : debtWalletHuman,
+            assetDecimals: debtToken.decimals,
+            priceUsd: debtPriceUsd,
+            tokenSymbol: debtToken.symbol,
+            onBehalfOf: userAddress,
+            approve: approveToken
+          }
+        );
+        lastHash = repayHash;
+      }
+    }
+
+    return lastHash;
+  }
+}
+
+/**
+ * Fix BOTH_DEBT_BOTH_COLLATERAL
+ * Where both tokens have collateral and both have debt.
+ * Strategy: Loop to repay one debt based on signal direction.
+ * Prioritize withdrawing unwanted collateral first (opposite token from debt), then wanted collateral if needed.
+ * Swap withdrawn tokens to debt token for repayment.
+ *
+ * | Position                  | Signal     | Action                                                                                                                                          | Result                    |
+ * |---------------------------|------------|-------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------|
+ * | BOTH_DEBT_BOTH_COLLATERAL | TOKEN1_BUY | Loop: 1. Withdraw token0 coll (unwanted), 2. If needed, withdraw token1 coll, 3. Swap token0→token1, 4. Repay token1 debt. Exit: token1 debt=0 | BOTH_COLLATERAL_TOKEN0_DEBT |
+ * | BOTH_DEBT_BOTH_COLLATERAL | TOKEN0_BUY | Loop: 1. Withdraw token1 coll (unwanted), 2. If needed, withdraw token0 coll, 3. Swap token1→token0, 4. Repay token0 debt. Exit: token0 debt=0 | BOTH_COLLATERAL_TOKEN1_DEBT |
+ */
+export async function fixBothDebtBothCollateral({
+  signal,
+  tokenPair,
+  userAddress,
+  tokenContracts,
+  lendingProviderManager,
+  signingWallet,
+  chain,
+  aggregator = 'kyberswap',
+  slippage = '1.0',
+  approveToken = false,
+  signalPrice = null,
+}) {
+  const MAX_ITERATIONS = 20;
+
+  // If TOKEN1_BUY: want token1 collateral + token0 debt → repay token1 debt, withdraw token0 collateral first
+  // If TOKEN0_BUY: want token0 collateral + token1 debt → repay token0 debt, withdraw token1 collateral first
+  const unwantedDebtSlot = signal === 'TOKEN1_BUY' || signal === 'TOKEN0_MEAN_REVERT' ? 'token1' : 'token0';
+
+  // TOKEN1_BUY: unwantedDebt=token1, wantedCollateral=token1, unwantedCollateral=token0
+  // TOKEN0_BUY: unwantedDebt=token0, wantedCollateral=token0, unwantedCollateral=token1
+  const wantedCollateralSlot = unwantedDebtSlot; // Same slot as unwanted debt
+  const unwantedCollateralSlot = tokenPair.getOppositeSlot(unwantedDebtSlot); // Opposite slot
+
+  const unwantedDebtToken = tokenPair.get(unwantedDebtSlot);
+  const unwantedDebtContract = unwantedDebtSlot === 'token0' ? tokenContracts.token0 : tokenContracts.token1;
+  const unwantedCollateralToken = tokenPair.get(unwantedCollateralSlot);
+  const unwantedCollateralContract = unwantedCollateralSlot === 'token0' ? tokenContracts.token0 : tokenContracts.token1;
+  const wantedCollateralToken = tokenPair.get(wantedCollateralSlot);
+  const wantedCollateralContract = wantedCollateralSlot === 'token0' ? tokenContracts.token0 : tokenContracts.token1;
+
+  // Swap direction: unwanted collateral → unwanted debt token
+  const swapDirection = unwantedCollateralSlot === 'token0' ? TradeDirection.TOKEN0_TO_TOKEN1 : TradeDirection.TOKEN1_TO_TOKEN0;
+
+  console.log(`[FixBothDebtBothCollateral] Repaying ${unwantedDebtToken.symbol} debt. Prioritize withdrawing ${unwantedCollateralToken.symbol} collateral...`);
+
+  let lastHash = '';
+
+  for (let iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
+    // Refresh on-chain position before reading (cached data may be stale after withdraw/repay)
+    await lendingProviderManager.checkProtocolPositionOnchain({ tokenContracts, userAddress });
+
+    const token0ProviderData = lendingProviderManager.getLendingProviderPositionData('token1');
+    const token1ProviderData = lendingProviderManager.getLendingProviderPositionData('token0');
+    const providerPosition = token0ProviderData.position;
+
+    const unwantedDebt = parseFloat(providerPosition[unwantedDebtSlot].debt);
+    const unwantedDebtPriceUsd = parseFloat(providerPosition[unwantedDebtSlot].usdPrice);
+
+    // Exit if unwanted debt is fully repaid
+    if (unwantedDebt <= 0) {
+      console.log(`[FixBothDebtBothCollateral] ${unwantedDebtToken.symbol} debt fully repaid. Done.`);
+      break;
+    }
+
+    const unwantedCollateral = parseFloat(providerPosition[unwantedCollateralSlot].collateral);
+    const unwantedCollateralPriceUsd = parseFloat(providerPosition[unwantedCollateralSlot].usdPrice);
+    const wantedCollateral = parseFloat(providerPosition[wantedCollateralSlot].collateral);
+    const wantedCollateralPriceUsd = parseFloat(providerPosition[wantedCollateralSlot].usdPrice);
+    const wantedDebt = parseFloat(providerPosition[wantedCollateralSlot].debt);
+
+    console.log(`[FixBothDebtBothCollateral] Iteration ${iteration}: unwantedDebt=${unwantedDebt.toFixed(6)}, unwantedColl=${unwantedCollateral.toFixed(6)}, wantedColl=${wantedCollateral.toFixed(6)}`);
+
+    // Calculate LTVs for both collaterals
+    const token0Ltv = token0ProviderData.tradingLtv;
+    const token1Ltv = token1ProviderData.tradingLtv;
+    const unwantedLtv = unwantedCollateralSlot === 'token0' ? token0Ltv : token1Ltv;
+    const wantedLtv = wantedCollateralSlot === 'token0' ? token0Ltv : token1Ltv;
+
+    // Calculate total borrowing capacity: collateral0*ltv0 + collateral1*ltv1
+    const unwantedCollateralUsd = unwantedCollateral * unwantedCollateralPriceUsd;
+    const wantedCollateralUsd = wantedCollateral * wantedCollateralPriceUsd;
+    const totalDebtUsd = unwantedDebt * unwantedDebtPriceUsd + wantedDebt * wantedCollateralPriceUsd;
+    const maxBorrowableUsd = unwantedCollateralUsd * unwantedLtv + wantedCollateralUsd * wantedLtv;
+    const totalExcessUsd = maxBorrowableUsd - totalDebtUsd;
+
+    if (totalExcessUsd <= 0) {
+      console.log(`[FixBothDebtBothCollateral] No excess collateral. Cannot withdraw. Breaking.`);
+      break;
+    }
+
+    // Step 1: Prioritize withdrawing unwanted collateral first
+    let withdrawnUnwantedUsd = 0;
+    if (unwantedCollateral > 0) {
+      const unwantedWithdrawUsd = Math.min(totalExcessUsd / unwantedLtv * unwantedLtv, unwantedCollateralUsd);
+      const unwantedWithdrawAmount = unwantedWithdrawUsd / unwantedCollateralPriceUsd;
+
+      if (unwantedWithdrawAmount > 0) {
+        console.log(`[FixBothDebtBothCollateral] Withdrawing ${unwantedWithdrawAmount.toFixed(6)} ${unwantedCollateralToken.symbol} (unwanted collateral)...`);
+
+        const withdrawHash = await lendingProviderManager.withdrawCollateral(
+          wantedCollateralSlot,
+          {
+            withdrawTokenContract: unwantedCollateralContract,
+            amount: unwantedWithdrawAmount >= unwantedCollateral ? "max" : unwantedWithdrawAmount.toFixed(6),
+            assetDecimals: unwantedCollateralToken.decimals,
+            priceUsd: unwantedCollateralPriceUsd,
+            tokenSymbol: unwantedCollateralToken.symbol,
+            to: userAddress
+          }
+        );
+        lastHash = withdrawHash;
+        withdrawnUnwantedUsd = Math.min(unwantedWithdrawAmount, unwantedCollateral) * unwantedCollateralPriceUsd;
+      }
+    }
+
+    // Step 2: If we still have excess capacity and need more, withdraw from wanted collateral
+    const remainingExcessUsd = totalExcessUsd - withdrawnUnwantedUsd;
+    if (remainingExcessUsd > 0 && wantedCollateral > 0) {
+      const wantedWithdrawUsd = Math.min(remainingExcessUsd / wantedLtv * wantedLtv, wantedCollateralUsd);
+      const wantedWithdrawAmount = wantedWithdrawUsd / wantedCollateralPriceUsd;
+
+      if (wantedWithdrawAmount > 0) {
+        console.log(`[FixBothDebtBothCollateral] Also withdrawing ${wantedWithdrawAmount.toFixed(6)} ${wantedCollateralToken.symbol} (wanted collateral)...`);
+
+        const withdrawHash = await lendingProviderManager.withdrawCollateral(
+          unwantedDebtSlot,
+          {
+            withdrawTokenContract: wantedCollateralContract,
+            amount: wantedWithdrawAmount >= wantedCollateral ? "max" : wantedWithdrawAmount.toFixed(6),
+            assetDecimals: wantedCollateralToken.decimals,
+            priceUsd: wantedCollateralPriceUsd,
+            tokenSymbol: wantedCollateralToken.symbol,
+            to: userAddress
+          }
+        );
+        lastHash = withdrawHash;
+      }
+    }
+
+    // Step 3: Swap unwanted collateral token to debt token (if we have any)
+    const unwantedWalletBalance = await unwantedCollateralContract.balanceOf(userAddress);
+    if (unwantedWalletBalance > 0n) {
+      const unwantedWalletHuman = ethers.formatUnits(unwantedWalletBalance, unwantedCollateralToken.decimals);
+      console.log(`[FixBothDebtBothCollateral] Swapping ${unwantedWalletHuman} ${unwantedCollateralToken.symbol} to ${unwantedDebtToken.symbol}...`);
+
+      await executeSwap(
+        chain,
+        unwantedCollateralToken.address,
+        unwantedDebtToken.address,
+        unwantedWalletBalance.toString(),
+        signingWallet,
+        aggregator,
+        slippage,
+        false,
+        approveToken,
+        {
+          signalPrice,
+          swapDirection,
+          fromSymbol: unwantedCollateralToken.symbol,
+          toSymbol: unwantedDebtToken.symbol,
+          fromDecimals: unwantedCollateralToken.decimals,
+          toDecimals: unwantedDebtToken.decimals,
+          fromPriceUsd: unwantedCollateralPriceUsd,
+          toPriceUsd: unwantedDebtPriceUsd
+        }
+      );
+    }
+
+    // Step 4: Swap wanted collateral token to debt token (if we withdrew any and it's different from debt token)
+    // Note: wanted collateral slot is same as unwanted debt slot, so no swap needed for wanted collateral
+    // (wanted collateral token IS the debt token)
+
+    // Step 5: Repay unwanted debt with wallet balance
+    const debtWalletBalance = await unwantedDebtContract.balanceOf(userAddress);
+    if (debtWalletBalance > 0n) {
+      const debtWalletHuman = ethers.formatUnits(debtWalletBalance, unwantedDebtToken.decimals);
+      console.log(`[FixBothDebtBothCollateral] Repaying ${debtWalletHuman} ${unwantedDebtToken.symbol} debt...`);
+
+      const repayHash = await lendingProviderManager.repay(
+        unwantedDebtSlot,
+        {
+          signingRepayTokenContract: unwantedDebtContract,
+          amount: parseFloat(debtWalletHuman) >= unwantedDebt ? "max" : debtWalletHuman,
+          assetDecimals: unwantedDebtToken.decimals,
+          priceUsd: unwantedDebtPriceUsd,
+          tokenSymbol: unwantedDebtToken.symbol,
+          onBehalfOf: userAddress,
+          approve: approveToken
+        }
+      );
+      lastHash = repayHash;
+    } else {
+      console.log(`[FixBothDebtBothCollateral] No ${unwantedDebtToken.symbol} in wallet to repay. Breaking.`);
+      break;
+    }
+  }
+
+  return lastHash;
+}
+
+/**
+ * Fix BOTH_DEBT_TOKEN0_COLLATERAL or BOTH_DEBT_TOKEN1_COLLATERAL
+ * Where one token is collateral and both tokens have debt.
+ * Strategy: Repay the debt that has no opposite collateral (the "orphan" debt).
+ *
+ * For BOTH_DEBT_TOKEN0_COLLATERAL: token0 collateral, token0 debt, token1 debt
+ *   - Orphan debt is token1 (no token1 collateral)
+ *   - Repay token1 debt → becomes TOKEN0_COLLATERAL_AND_DEBT
+ *
+ * For BOTH_DEBT_TOKEN1_COLLATERAL: token1 collateral, token0 debt, token1 debt
+ *   - Orphan debt is token0 (no token0 collateral)
+ *   - Repay token0 debt → becomes TOKEN1_COLLATERAL_AND_DEBT
+ *
+ * | Position                    | Signal | Action                                                                                                                              | Result                     |
+ * |-----------------------------|--------|-------------------------------------------------------------------------------------------------------------------------------------|----------------------------|
+ * | BOTH_DEBT_TOKEN0_COLLATERAL | Any    | Tier1: Repay token1 with wallet. Tier2: Swap token0 wallet→token1, repay. Tier3 Loop: Withdraw token0→swap→repay. Exit: token1 debt=0 | TOKEN0_COLLATERAL_AND_DEBT |
+ * | BOTH_DEBT_TOKEN1_COLLATERAL | Any    | Tier1: Repay token0 with wallet. Tier2: Swap token1 wallet→token0, repay. Tier3 Loop: Withdraw token1→swap→repay. Exit: token0 debt=0 | TOKEN1_COLLATERAL_AND_DEBT |
+ */
+export async function fixSingleCollateralBothDebt({
+  collateralSlot, // 'token0' or 'token1' - which token has collateral
+  tokenPair,
+  userAddress,
+  tokenContracts,
+  lendingProviderManager,
+  signingWallet,
+  chain,
+  aggregator = 'kyberswap',
+  slippage = '1.0',
+  approveToken = false,
+  signalPrice = null,
+}) {
+  // The orphan debt is on the opposite slot (no collateral backs it)
+  const orphanDebtSlot = tokenPair.getOppositeSlot(collateralSlot);
+  const orphanDebtToken = tokenPair.get(orphanDebtSlot);
+  const orphanDebtContract = orphanDebtSlot === 'token0' ? tokenContracts.token0 : tokenContracts.token1;
+
+  const collateralToken = tokenPair.get(collateralSlot);
+  const collateralContract = collateralSlot === 'token0' ? tokenContracts.token0 : tokenContracts.token1;
+
+  const swapDirection = collateralSlot === 'token0' ? TradeDirection.TOKEN0_TO_TOKEN1 : TradeDirection.TOKEN1_TO_TOKEN0;
+
+  // Get position data and LTVs
+  const token0ProviderData = lendingProviderManager.getLendingProviderPositionData('token1');
+  const token1ProviderData = lendingProviderManager.getLendingProviderPositionData('token0');
+  const collateralLtv = collateralSlot === 'token0' ? token0ProviderData.tradingLtv : token1ProviderData.tradingLtv;
+
+  const providerPosition = token0ProviderData.position;
+
+  const collateral = parseFloat(providerPosition[collateralSlot].collateral);
+  const collateralPriceUsd = parseFloat(providerPosition[collateralSlot].usdPrice);
+  const orphanDebt = parseFloat(providerPosition[orphanDebtSlot].debt);
+  const orphanDebtPriceUsd = parseFloat(providerPosition[orphanDebtSlot].usdPrice);
+  const sameTokenDebt = parseFloat(providerPosition[collateralSlot].debt);
+
+  console.log(`[FixSingleCollateralBothDebt] ${collateralToken.symbol} collateral: ${collateral}`);
+  console.log(`[FixSingleCollateralBothDebt] Orphan ${orphanDebtToken.symbol} debt: ${orphanDebt} (no collateral backs this)`);
+  console.log(`[FixSingleCollateralBothDebt] Same-token ${collateralToken.symbol} debt: ${sameTokenDebt}`);
+
+  if (orphanDebt === 0) {
+    console.log(`[FixSingleCollateralBothDebt] No orphan debt to repay.`);
+    return '';
+  }
+
+  let lastHash = '';
+
+  // TIER 1: Check wallet balance of orphan debt token
+  const debtWalletBalance = await orphanDebtContract.balanceOf(userAddress);
+  const debtWalletHuman = parseFloat(ethers.formatUnits(debtWalletBalance, orphanDebtToken.decimals));
+
+  if (debtWalletHuman >= orphanDebt) {
+    console.log(`[FixSingleCollateralBothDebt] TIER 1: Wallet has enough ${orphanDebtToken.symbol} (${debtWalletHuman}) to repay debt (${orphanDebt})`);
+
+    const repayHash = await lendingProviderManager.repay(
+      orphanDebtSlot,
+      {
+        signingRepayTokenContract: orphanDebtContract,
+        amount: "max",
+        assetDecimals: orphanDebtToken.decimals,
+        priceUsd: orphanDebtPriceUsd,
+        tokenSymbol: orphanDebtToken.symbol,
+        onBehalfOf: userAddress,
+        approve: approveToken
+      }
+    );
+    return repayHash;
+  }
+
+  // Calculate remaining amount needed after using wallet balance
+  let remainingDebtToRepay = orphanDebt - debtWalletHuman;
+  let remainingDebtUsd = remainingDebtToRepay * orphanDebtPriceUsd;
+
+  // If we have some debt tokens, repay what we can first
+  if (debtWalletHuman > 0) {
+    console.log(`[FixSingleCollateralBothDebt] TIER 1: Repaying partial ${debtWalletHuman} ${orphanDebtToken.symbol} from wallet...`);
+
+    const repayHash = await lendingProviderManager.repay(
+      orphanDebtSlot,
+      {
+        signingRepayTokenContract: orphanDebtContract,
+        amount: debtWalletHuman.toFixed(18),
+        assetDecimals: orphanDebtToken.decimals,
+        priceUsd: orphanDebtPriceUsd,
+        tokenSymbol: orphanDebtToken.symbol,
+        onBehalfOf: userAddress,
+        approve: approveToken
+      }
+    );
+    lastHash = repayHash;
+  }
+
+  // TIER 2: Check collateral token in wallet and swap to debt token
+  const collateralWalletBalance = await collateralContract.balanceOf(userAddress);
+  const collateralWalletHuman = parseFloat(ethers.formatUnits(collateralWalletBalance, collateralToken.decimals));
+  const collateralWalletUsd = collateralWalletHuman * collateralPriceUsd;
+
+  if (collateralWalletHuman > 0) {
+    // Calculate how much collateral to swap (remaining debt + 10% margin, up to max wallet balance)
+    const targetSwapUsd = remainingDebtUsd * 1.1; // 10% margin
+    const swapAmountUsd = Math.min(targetSwapUsd, collateralWalletUsd);
+    const swapAmount = swapAmountUsd / collateralPriceUsd;
+
+    console.log(`[FixSingleCollateralBothDebt] TIER 2: Swapping ${swapAmount.toFixed(6)} ${collateralToken.symbol} (~$${swapAmountUsd.toFixed(2)}) to ${orphanDebtToken.symbol}...`);
+
+    const swapAmountWei = ethers.parseUnits(swapAmount.toFixed(18), collateralToken.decimals);
+
+    await executeSwap(
+      chain,
+      collateralToken.address,
+      orphanDebtToken.address,
+      swapAmountWei.toString(),
+      signingWallet,
+      aggregator,
+      slippage,
+      false,
+      approveToken,
+      {
+        signalPrice,
+        swapDirection,
+        fromSymbol: collateralToken.symbol,
+        toSymbol: orphanDebtToken.symbol,
+        fromDecimals: collateralToken.decimals,
+        toDecimals: orphanDebtToken.decimals,
+        fromPriceUsd: collateralPriceUsd,
+        toPriceUsd: orphanDebtPriceUsd
+      }
+    );
+
+    // Check if we now have enough to repay
+    const newDebtWalletBalance = await orphanDebtContract.balanceOf(userAddress);
+    const newDebtWalletHuman = parseFloat(ethers.formatUnits(newDebtWalletBalance, orphanDebtToken.decimals));
+
+    // Re-fetch remaining debt
+    const updatedProviderData = lendingProviderManager.getLendingProviderPositionData(orphanDebtSlot);
+    const updatedOrphanDebt = parseFloat(updatedProviderData.position[orphanDebtSlot].debt);
+
+    if (newDebtWalletHuman >= updatedOrphanDebt) {
+      console.log(`[FixSingleCollateralBothDebt] TIER 2: Now have enough to repay. Repaying max...`);
+
+      const repayHash = await lendingProviderManager.repay(
+        orphanDebtSlot,
+        {
+          signingRepayTokenContract: orphanDebtContract,
+          amount: "max",
+          assetDecimals: orphanDebtToken.decimals,
+          priceUsd: orphanDebtPriceUsd,
+          tokenSymbol: orphanDebtToken.symbol,
+          onBehalfOf: userAddress,
+          approve: approveToken
+        }
+      );
+      return repayHash;
+    }
+
+    // Repay what we can
+    if (newDebtWalletHuman > 0) {
+      console.log(`[FixSingleCollateralBothDebt] TIER 2: Repaying ${newDebtWalletHuman} ${orphanDebtToken.symbol}...`);
+
+      const repayHash = await lendingProviderManager.repay(
+        orphanDebtSlot,
+        {
+          signingRepayTokenContract: orphanDebtContract,
+          amount: newDebtWalletHuman.toFixed(18),
+          assetDecimals: orphanDebtToken.decimals,
+          priceUsd: orphanDebtPriceUsd,
+          tokenSymbol: orphanDebtToken.symbol,
+          onBehalfOf: userAddress,
+          approve: approveToken
+        }
+      );
+      lastHash = repayHash;
+    }
+
+    // Update remaining debt
+    const latestProviderData = lendingProviderManager.getLendingProviderPositionData(orphanDebtSlot);
+    remainingDebtToRepay = parseFloat(latestProviderData.position[orphanDebtSlot].debt);
+    remainingDebtUsd = remainingDebtToRepay * orphanDebtPriceUsd;
+  }
+
+  // TIER 3: Loop to withdraw collateral, swap, and repay until orphan debt is fully repaid
+  const MAX_ITERATIONS = 20;
+
+  for (let iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
+    // Refresh on-chain position before reading (cached data may be stale after withdraw/repay)
+    await lendingProviderManager.checkProtocolPositionOnchain({ tokenContracts, userAddress });
+
+    const latestProviderData = lendingProviderManager.getLendingProviderPositionData(collateralSlot);
+    const latestPosition = latestProviderData.position;
+    const currentCollateral = parseFloat(latestPosition[collateralSlot].collateral);
+    const currentCollateralPriceUsd = parseFloat(latestPosition[collateralSlot].usdPrice);
+    const currentSameTokenDebt = parseFloat(latestPosition[collateralSlot].debt);
+    const currentOrphanDebt = parseFloat(latestPosition[orphanDebtSlot].debt);
+    const currentOrphanDebtPriceUsd = parseFloat(latestPosition[orphanDebtSlot].usdPrice);
+
+    // Exit if orphan debt is fully repaid
+    if (currentOrphanDebt <= 0) {
+      console.log(`[FixSingleCollateralBothDebt] TIER 3: Orphan debt fully repaid. Done.`);
+      break;
+    }
+
+    console.log(`[FixSingleCollateralBothDebt] TIER 3 Iteration ${iteration}: orphanDebt=${currentOrphanDebt.toFixed(6)}, collateral=${currentCollateral.toFixed(6)}`);
+
+    // Calculate max withdrawable (considering both debts)
+    const collateralUsd = currentCollateral * currentCollateralPriceUsd;
+    const totalDebtUsd = currentSameTokenDebt * currentCollateralPriceUsd + currentOrphanDebt * currentOrphanDebtPriceUsd;
+    const maxBorrowableUsd = collateralUsd * collateralLtv;
+    const excessUsd = (maxBorrowableUsd - totalDebtUsd) / collateralLtv;
+
+    if (excessUsd <= 0) {
+      console.log(`[FixSingleCollateralBothDebt] TIER 3: No excess collateral. Cannot withdraw. Breaking.`);
+      break;
+    }
+
+    // We want to withdraw 10% more than needed to repay remaining debt
+    const remainingDebtUsd = currentOrphanDebt * currentOrphanDebtPriceUsd;
+    const targetWithdrawUsd = remainingDebtUsd * 1.1;
+    const withdrawUsd = Math.min(targetWithdrawUsd, excessUsd);
+    const withdrawAmount = withdrawUsd / currentCollateralPriceUsd;
+
+    if (withdrawAmount <= 0) {
+      console.log(`[FixSingleCollateralBothDebt] TIER 3: Cannot withdraw more. Breaking.`);
+      break;
+    }
+
+    console.log(`[FixSingleCollateralBothDebt] TIER 3: Withdrawing ${withdrawAmount.toFixed(6)} ${collateralToken.symbol} (~$${withdrawUsd.toFixed(2)})...`);
+
+    const withdrawHash = await lendingProviderManager.withdrawCollateral(
+      orphanDebtSlot,
+      {
+        withdrawTokenContract: collateralContract,
+        amount: withdrawAmount.toFixed(6),
+        assetDecimals: collateralToken.decimals,
+        priceUsd: currentCollateralPriceUsd,
+        tokenSymbol: collateralToken.symbol,
+        to: userAddress
+      }
+    );
+    lastHash = withdrawHash;
+
+    // Swap withdrawn collateral to debt token
+    const withdrawnBalance = await collateralContract.balanceOf(userAddress);
+    if (withdrawnBalance > 0n) {
+      console.log(`[FixSingleCollateralBothDebt] TIER 3: Swapping withdrawn ${collateralToken.symbol} to ${orphanDebtToken.symbol}...`);
+
+      await executeSwap(
+        chain,
+        collateralToken.address,
+        orphanDebtToken.address,
+        withdrawnBalance.toString(),
+        signingWallet,
+        aggregator,
+        slippage,
+        false,
+        approveToken,
+        {
+          signalPrice,
+          swapDirection,
+          fromSymbol: collateralToken.symbol,
+          toSymbol: orphanDebtToken.symbol,
+          fromDecimals: collateralToken.decimals,
+          toDecimals: orphanDebtToken.decimals,
+          fromPriceUsd: currentCollateralPriceUsd,
+          toPriceUsd: currentOrphanDebtPriceUsd
+        }
+      );
+    }
+
+    // Repay with whatever we have
+    const debtWalletBalance = await orphanDebtContract.balanceOf(userAddress);
+    if (debtWalletBalance > 0n) {
+      const debtWalletHuman = ethers.formatUnits(debtWalletBalance, orphanDebtToken.decimals);
+
+      console.log(`[FixSingleCollateralBothDebt] TIER 3: Repaying ${debtWalletHuman} ${orphanDebtToken.symbol}...`);
+
+      const repayHash = await lendingProviderManager.repay(
+        orphanDebtSlot,
+        {
+          signingRepayTokenContract: orphanDebtContract,
+          amount: parseFloat(debtWalletHuman) >= currentOrphanDebt ? "max" : debtWalletHuman,
+          assetDecimals: orphanDebtToken.decimals,
+          priceUsd: currentOrphanDebtPriceUsd,
+          tokenSymbol: orphanDebtToken.symbol,
+          onBehalfOf: userAddress,
+          approve: approveToken
+        }
+      );
+      lastHash = repayHash;
+    } else {
+      console.log(`[FixSingleCollateralBothDebt] TIER 3: No ${orphanDebtToken.symbol} in wallet. Breaking.`);
+      break;
+    }
+  }
+
+  return lastHash;
+}
+
+// ============================================================================
+// SIGNAL-INDEPENDENT WRAPPER FUNCTIONS
+// These wrapper functions encode the direction in their name, making executeAction
+// decoupled from signal. The existing helper functions above are called internally.
+// ============================================================================
+
+/**
+ * Fix BOTH_COLLATERAL_NO_DEBT → TOKEN0_SUPPLY
+ * Withdraw token1 collateral, keep token0 collateral
+ */
+export async function fixBothCollateralNoDebtToToken0Supply(params) {
+  return fixBothCollateralNoDebt({ ...params, signal: 'TOKEN0_BUY' });
+}
+
+/**
+ * Fix BOTH_COLLATERAL_NO_DEBT → TOKEN1_SUPPLY
+ * Withdraw token0 collateral, keep token1 collateral
+ */
+export async function fixBothCollateralNoDebtToToken1Supply(params) {
+  return fixBothCollateralNoDebt({ ...params, signal: 'TOKEN1_BUY' });
+}
+
+/**
+ * Fix BOTH_COLLATERAL_TOKEN0_DEBT → TOKEN1
+ * Signal aligns with debt (TOKEN1_BUY): withdraw token0 collateral, keep token1 + token0 debt
+ */
+export async function fixBothCollateralToken0DebtToToken1(params) {
+  return fixBothCollateralSingleDebt({ ...params, debtSlot: 'token0', signal: 'TOKEN1_BUY' });
+}
+
+/**
+ * Fix BOTH_COLLATERAL_TOKEN0_DEBT → TOKEN0_SUPPLY
+ * Signal opposes debt (TOKEN0_BUY): withdraw collateral, swap, repay debt until debt=0
+ */
+export async function fixBothCollateralToken0DebtToToken0Supply(params) {
+  return fixBothCollateralSingleDebt({ ...params, debtSlot: 'token0', signal: 'TOKEN0_BUY' });
+}
+
+/**
+ * Fix BOTH_COLLATERAL_TOKEN1_DEBT → TOKEN0
+ * Signal aligns with debt (TOKEN0_BUY): withdraw token1 collateral, keep token0 + token1 debt
+ */
+export async function fixBothCollateralToken1DebtToToken0(params) {
+  return fixBothCollateralSingleDebt({ ...params, debtSlot: 'token1', signal: 'TOKEN0_BUY' });
+}
+
+/**
+ * Fix BOTH_COLLATERAL_TOKEN1_DEBT → TOKEN1_SUPPLY
+ * Signal opposes debt (TOKEN1_BUY): withdraw collateral, swap, repay debt until debt=0
+ */
+export async function fixBothCollateralToken1DebtToToken1Supply(params) {
+  return fixBothCollateralSingleDebt({ ...params, debtSlot: 'token1', signal: 'TOKEN1_BUY' });
+}
+
+/**
+ * Fix BOTH_DEBT_BOTH_COLLATERAL → BOTH_COLLATERAL_TOKEN0_DEBT
+ * Keep token0 debt (TOKEN1_BUY signal): repay token1 debt
+ */
+export async function fixBothDebtBothCollateralToToken0Debt(params) {
+  return fixBothDebtBothCollateral({ ...params, signal: 'TOKEN1_BUY' });
+}
+
+/**
+ * Fix BOTH_DEBT_BOTH_COLLATERAL → BOTH_COLLATERAL_TOKEN1_DEBT
+ * Keep token1 debt (TOKEN0_BUY signal): repay token0 debt
+ */
+export async function fixBothDebtBothCollateralToToken1Debt(params) {
+  return fixBothDebtBothCollateral({ ...params, signal: 'TOKEN0_BUY' });
 }

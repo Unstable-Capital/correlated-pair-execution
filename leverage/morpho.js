@@ -798,6 +798,156 @@ export async function loadMorphoPools(collateralAddress, loanAddress, chain) {
   return marketsWithState;
 }
 
+/**
+ * Load a single Morpho market by its unique key (faster than loadMorphoPools which fetches all)
+ * @param {string} marketUniqueKey - The market's unique key (hex string)
+ * @param {string} chain - Chain name (e.g., 'base', 'arbitrum')
+ * @returns {Promise<Object>} Market data needed for provider creation
+ */
+export async function loadMorphoMarketById(marketUniqueKey, chain) {
+  const numericChainId = chainId[chain];
+  if (!numericChainId) {
+    throw new Error(`[Morpho] Unsupported chain: ${chain}`);
+  }
+
+  // Fetch metadata via API SDK (single market)
+  const { markets: meta } = await apiSdk.getMarketsAssets({
+    chainId: numericChainId,
+    marketIds: [marketUniqueKey],
+  });
+
+  const market = meta.items?.[0];
+  if (!market) {
+    throw new Error(`[Morpho] Market not found: ${marketUniqueKey}`);
+  }
+
+  // Fetch on-chain data
+  const onChainMarket = await Market.fetch(
+    marketUniqueKey,
+    getBaseClient(),
+    { chainId: ChainId.BaseMainnet }
+  );
+
+  // Fetch APY details via GraphQL
+  const marketDetailsQuery = gql`
+    query MarketDetails($chainId: Int!, $marketUniqueKey: String!) {
+      marketByUniqueKey(chainId: $chainId, uniqueKey: $marketUniqueKey) {
+        state {
+          dailyNetBorrowApy
+          weeklyNetBorrowApy
+          biweeklyNetBorrowApy
+        }
+      }
+    }
+  `;
+
+  let graphState = {};
+  try {
+    const resp = await request(BLUE_API_URL, marketDetailsQuery, {
+      chainId: numericChainId,
+      marketUniqueKey,
+    });
+    graphState = resp.marketByUniqueKey?.state || {};
+  } catch (err) {
+    console.log(`[Morpho] Failed to fetch GraphQL market details for ${marketUniqueKey}`);
+  }
+
+  return {
+    id: market.uniqueKey,
+    collateralSymbol: market.collateralAsset?.symbol,
+    loanSymbol: market.loanAsset.symbol,
+    collateralAddress: market.collateralAsset?.address,
+    loanAddress: market.loanAsset.address,
+    collateralDecimals: market.collateralAsset?.decimals,
+    loanDecimals: market.loanAsset?.decimals,
+    collateralPriceUsd: market.collateralAsset?.priceUsd,
+    loanPriceUsd: market.loanAsset?.priceUsd,
+    collateralOraclePriceUsd: market.collateralAsset?.oraclePriceUsd,
+    loanOraclePriceUsd: market.loanAsset?.oraclePriceUsd,
+    totalSupplyAssets: formatBig(onChainMarket.totalSupplyAssets),
+    totalBorrowAssets: formatBig(onChainMarket.totalBorrowAssets),
+    totalSupplyShares: formatBig(onChainMarket.totalSupplyShares),
+    totalBorrowShares: formatBig(onChainMarket.totalBorrowShares),
+    supplyApy: formatPercent(onChainMarket.supplyApy),
+    borrowApy: formatPercent(onChainMarket.borrowApy),
+    lltv: formatWadPercent(onChainMarket.params.lltv),
+    dailyNetBorrowApy: graphState.dailyNetBorrowApy,
+    weeklyNetBorrowApy: graphState.weeklyNetBorrowApy,
+    biweeklyNetBorrowApy: graphState.biweeklyNetBorrowApy,
+    marketParams: {
+      loanToken: onChainMarket.params.loanToken,
+      collateralToken: onChainMarket.params.collateralToken,
+      oracle: onChainMarket.params.oracle,
+      irm: onChainMarket.params.irm,
+      lltv: formatBig(onChainMarket.params.lltv),
+    },
+  };
+}
+
+/**
+ * Load a single Morpho vault by its address (faster than loadMorphoVaults which fetches all)
+ * @param {string} vaultAddress - The vault's address
+ * @param {string} chain - Chain name
+ * @returns {Promise<Object>} Vault data needed for provider creation
+ */
+export async function loadMorphoVaultById(vaultAddress, chain) {
+  const numericChainId = chainId[chain];
+  if (!numericChainId) {
+    throw new Error(`[Morpho] Unsupported chain: ${chain}`);
+  }
+
+  const normalizedAddress = normalizeAddress(vaultAddress);
+
+  const vaultQuery = gql`
+    query VaultById($address: String!, $chainId: Int!) {
+      vaultByAddress(address: $address, chainId: $chainId) {
+        id
+        address
+        name
+        symbol
+        chain {
+          id
+          network
+        }
+        asset {
+          id
+          address
+          symbol
+          decimals
+          priceUsd
+        }
+        state {
+          id
+          totalAssets
+          totalSupply
+          apy
+          fee
+          curator
+          owner
+          guardian
+          pendingOwner
+          pendingGuardian
+          pendingTimelock
+          timelock
+          skimRecipient
+        }
+      }
+    }
+  `;
+
+  const resp = await request(BLUE_API_URL, vaultQuery, {
+    address: normalizedAddress,
+    chainId: numericChainId,
+  });
+
+  const vault = resp.vaultByAddress;
+  if (!vault) {
+    throw new Error(`[Morpho] Vault not found: ${vaultAddress}`);
+  }
+
+  return vault;
+}
+
 const isNotFoundError = (err) =>
   err?.response?.errors?.some((e) =>
     (e.message || "").toLowerCase().includes("no results matching")

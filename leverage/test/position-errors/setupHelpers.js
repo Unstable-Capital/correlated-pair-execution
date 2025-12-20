@@ -2,6 +2,19 @@ import { ethers } from "ethers";
 import { checkPosition } from "../../../services/utils.js";
 import { executeSwap, TradeDirection } from "../../../aggregator/swapUtils.js";
 import { deleverage, Market } from "../../common.js";
+import { determinePosition, determineAction, Signal, Position } from "../../../services/meanRevertSignal.js";
+import { executeAction } from "../../../services/actionExecutor.js";
+
+/**
+ * Custom error class for setup failures (distinct from test failures)
+ */
+export class SetupError extends Error {
+  constructor(message, cause = null) {
+    super(message);
+    this.name = "SetupError";
+    this.cause = cause;
+  }
+}
 
 /**
  * Initialize test position to clean slate (WETH-only in wallet)
@@ -18,6 +31,8 @@ import { deleverage, Market } from "../../common.js";
  * @param {Object} params.lendingProviderManager - Lending provider manager
  * @param {Object} params.signer - Ethers signer
  * @param {string} params.chain - Chain name
+ * @param {number} params.token0TargetLtv - Target LTV for token0 position
+ * @param {number} params.token1TargetLtv - Target LTV for token1 position
  * @returns {Promise<Object>} Final clean position
  */
 export async function initializeTestPosition({
@@ -27,6 +42,8 @@ export async function initializeTestPosition({
   lendingProviderManager,
   signer,
   chain,
+  token0TargetLtv = 0.75,
+  token1TargetLtv = 0.75,
 }) {
   console.log("\n[Setup] Initializing test position to clean slate...");
 
@@ -74,7 +91,7 @@ export async function initializeTestPosition({
       });
       console.log("[Setup] ✓ Withdrew token0 from earning market");
     } catch (error) {
-      console.error("[Setup] Error withdrawing token0 from earning market:", error.message);
+      throw new SetupError(`Failed to withdraw token0 from earning market: ${error.message}`, error);
     }
   }
 
@@ -91,7 +108,7 @@ export async function initializeTestPosition({
       });
       console.log("[Setup] ✓ Withdrew token1 from earning market");
     } catch (error) {
-      console.error("[Setup] Error withdrawing token1 from earning market:", error.message);
+      throw new SetupError(`Failed to withdraw token1 from earning market: ${error.message}`, error);
     }
   }
 
@@ -106,38 +123,112 @@ export async function initializeTestPosition({
   console.log(`  Token0: collateral=${currentPosition.token0.collateral}, debt=${currentPosition.token0.debt}, wallet=${currentPosition.token0.wallet}`);
   console.log(`  Token1: collateral=${currentPosition.token1.collateral}, debt=${currentPosition.token1.debt}, wallet=${currentPosition.token1.wallet}`);
 
-  // Step 4: Deleverage lending positions in a loop until no debt/collateral remains
-  console.log("\n[Setup] Step 2: Deleveraging lending positions...");
+  // Step 4: Clear lending positions in a loop until no debt/collateral remains
+  // Uses position detection to handle single market error positions correctly
+  console.log("\n[Setup] Step 2: Clearing lending positions...");
 
-  const MAX_DELEVERAGE_ITERATIONS = 10;
-  let deleverageIteration = 0;
+  // Single market error positions that need special handling via determineAction/executeAction
+  // Note: BOTH_DEBT_NO_COLLATERAL is excluded - it's impossible in practice
+  // (can't have debt without collateral, would be liquidated first)
+  const SINGLE_MARKET_ERROR_POSITIONS = new Set([
+    Position.BOTH_DEBT_BOTH_COLLATERAL,
+    Position.BOTH_DEBT_TOKEN0_COLLATERAL,
+    Position.BOTH_DEBT_TOKEN1_COLLATERAL,
+    Position.BOTH_COLLATERAL_TOKEN0_DEBT,
+    Position.BOTH_COLLATERAL_TOKEN1_DEBT,
+    Position.BOTH_COLLATERAL_NO_DEBT,
+    Position.TOKEN0_COLLATERAL_AND_DEBT,
+    Position.TOKEN1_COLLATERAL_AND_DEBT,
+  ]);
 
-  while (deleverageIteration < MAX_DELEVERAGE_ITERATIONS) {
-    deleverageIteration++;
+  // Regular leveraged positions that need deleverage
+  const LEVERAGED_POSITIONS = new Set([
+    Position.TOKEN0,
+    Position.TOKEN0_FULLY_LEVERAGED,
+    Position.TOKEN1,
+    Position.TOKEN1_FULLY_LEVERAGED,
+  ]);
 
-    // Check if any lending position remains
-    const hasToken0LendingPosition =
+  // Supply positions (collateral only, no debt) - need to withdraw collateral
+  const SUPPLY_POSITIONS = new Set([
+    Position.TOKEN0_SUPPLY,
+    Position.TOKEN1_SUPPLY,
+  ]);
+
+  // Use a consistent signal for error position handling
+  const CLEANUP_SIGNAL = Signal.TOKEN1_BUY;
+
+  const MAX_ITERATIONS = 15;
+  let iteration = 0;
+
+  // Update lendingProviderManager.totalPosition for determinePosition
+  lendingProviderManager.totalPosition = currentPosition;
+
+  while (iteration < MAX_ITERATIONS) {
+    iteration++;
+
+    // Check if any lending position remains (collateral OR debt)
+    const hasCollateral =
       parseFloat(currentPosition.token0.collateral) > 0 ||
+      parseFloat(currentPosition.token1.collateral) > 0;
+    const hasDebt =
+      parseFloat(currentPosition.token0.debt) > 0 ||
       parseFloat(currentPosition.token1.debt) > 0;
-    const hasToken1LendingPosition =
-      parseFloat(currentPosition.token1.collateral) > 0 ||
-      parseFloat(currentPosition.token0.debt) > 0;
 
-    if (!hasToken0LendingPosition && !hasToken1LendingPosition) {
-      console.log(`[Setup] All lending positions cleared after ${deleverageIteration - 1} iterations`);
+    if (!hasCollateral && !hasDebt) {
+      console.log(`[Setup] All lending positions cleared after ${iteration - 1} iterations`);
       break;
     }
 
-    console.log(`\n[Setup] Deleverage iteration ${deleverageIteration}...`);
-    console.log(`  token0 position: collateral=${currentPosition.token0.collateral}, debt=${currentPosition.token0.debt}`);
-    console.log(`  token1 position: collateral=${currentPosition.token1.collateral}, debt=${currentPosition.token1.debt}`);
+    // Determine current position type
+    const positionType = determinePosition(lendingProviderManager, token0TargetLtv, token1TargetLtv);
 
-    // Deleverage token0 position (if has token0 collateral or token1 debt)
-    if (hasToken0LendingPosition) {
-      console.log("[Setup] Deleveraging token0 position...");
-      try {
+    console.log(`\n[Setup] Iteration ${iteration}, position type: ${positionType}`);
+    console.log(`  token0: collateral=${currentPosition.token0.collateral}, debt=${currentPosition.token0.debt}`);
+    console.log(`  token1: collateral=${currentPosition.token1.collateral}, debt=${currentPosition.token1.debt}`);
+
+    try {
+      if (SINGLE_MARKET_ERROR_POSITIONS.has(positionType)) {
+        // Single market error position - use determineAction + executeAction
+        console.log(`[Setup] Detected single market error position, using error correction...`);
+
+        const action = determineAction(positionType, CLEANUP_SIGNAL, lendingProviderManager, {
+          token0: { wallet: currentPosition.token0.wallet },
+          token1: { wallet: currentPosition.token1.wallet },
+        });
+
+        console.log(`[Setup] Action determined: ${action}`);
+
+        await executeAction({
+          action,
+          tokenPair,
+          signer,
+          tokenContracts,
+          lendingProviderManager,
+          chain,
+          approveToken: true,
+          signalPrice: null,
+          checkPosition: async () => {
+            currentPosition = await checkPosition({
+              tokenContracts,
+              userAddress,
+              lendingProviderManager,
+            });
+            lendingProviderManager.totalPosition = currentPosition;
+            return currentPosition;
+          },
+          determinePosition: () => determinePosition(lendingProviderManager, token0TargetLtv, token1TargetLtv),
+          requireLido: true,
+        });
+
+        console.log(`[Setup] ✓ Error correction action completed`);
+      } else if (LEVERAGED_POSITIONS.has(positionType)) {
+        // Regular leveraged position - use deleverage
+        const collateralSlot = positionType.includes("TOKEN0") ? "token0" : "token1";
+        console.log(`[Setup] Deleveraging ${collateralSlot} position...`);
+
         await deleverage({
-          collateralSlot: "token0",
+          collateralSlot,
           tokenPair,
           userAddress,
           tokenContracts,
@@ -149,62 +240,91 @@ export async function initializeTestPosition({
           approveToken: true,
           signalPrice: null,
         });
-        console.log("[Setup] ✓ Deleveraged token0 position");
 
-        // Update position
-        currentPosition = await checkPosition({
-          tokenContracts,
-          userAddress,
-          lendingProviderManager,
-        });
-      } catch (error) {
-        console.error("[Setup] Error deleveraging token0:", error.message);
+        console.log(`[Setup] ✓ Deleveraged ${collateralSlot} position`);
+      } else if (SUPPLY_POSITIONS.has(positionType)) {
+        // Supply position (collateral only) - withdraw collateral
+        const collateralSlot = positionType === Position.TOKEN0_SUPPLY ? "token0" : "token1";
+        console.log(`[Setup] Withdrawing ${collateralSlot} collateral...`);
+
+        const token = tokenPair.get(collateralSlot);
+        const withdrawTokenContract = collateralSlot === "token0" ? tokenContracts.token0 : tokenContracts.token1;
+        await lendingProviderManager.withdrawCollateral(
+          collateralSlot === "token0" ? Market.TOKEN0 : Market.TOKEN1,
+          {
+            withdrawTokenContract,
+            amount: "max",
+            assetDecimals: token.decimals,
+            tokenSymbol: token.symbol,
+            priceUsd: Number(currentPosition[collateralSlot].usdPrice),
+          }
+        );
+
+        console.log(`[Setup] ✓ Withdrew ${collateralSlot} collateral`);
+      } else if (positionType === Position.NEUTRAL) {
+        // Already clean
+        console.log(`[Setup] Position is NEUTRAL, no action needed`);
+        break;
+      } else {
+        // Unknown position type - log warning and try generic deleverage
+        console.log(`[Setup] Warning: Unknown position type ${positionType}, attempting generic cleanup...`);
+
+        // Try deleveraging whichever side has collateral
+        if (parseFloat(currentPosition.token0.collateral) > 0) {
+          await deleverage({
+            collateralSlot: "token0",
+            tokenPair,
+            userAddress,
+            tokenContracts,
+            lendingProviderManager,
+            signingWallet: signer,
+            chain,
+            aggregator: "kyberswap",
+            slippage: "1.0",
+            approveToken: true,
+            signalPrice: null,
+          });
+        } else if (parseFloat(currentPosition.token1.collateral) > 0) {
+          await deleverage({
+            collateralSlot: "token1",
+            tokenPair,
+            userAddress,
+            tokenContracts,
+            lendingProviderManager,
+            signingWallet: signer,
+            chain,
+            aggregator: "kyberswap",
+            slippage: "1.0",
+            approveToken: true,
+            signalPrice: null,
+          });
+        }
       }
-    }
 
-    // Deleverage token1 position (if has token1 collateral or token0 debt)
-    if (hasToken1LendingPosition) {
-      console.log("[Setup] Deleveraging token1 position...");
-      try {
-        await deleverage({
-          collateralSlot: "token1",
-          tokenPair,
-          userAddress,
-          tokenContracts,
-          lendingProviderManager,
-          signingWallet: signer,
-          chain,
-          aggregator: "kyberswap",
-          slippage: "1.0",
-          approveToken: true,
-          signalPrice: null,
-        });
-        console.log("[Setup] ✓ Deleveraged token1 position");
-
-        // Update position
-        currentPosition = await checkPosition({
-          tokenContracts,
-          userAddress,
-          lendingProviderManager,
-        });
-      } catch (error) {
-        console.error("[Setup] Error deleveraging token1:", error.message);
-      }
+      // Update position after action
+      currentPosition = await checkPosition({
+        tokenContracts,
+        userAddress,
+        lendingProviderManager,
+      });
+      lendingProviderManager.totalPosition = currentPosition;
+    } catch (error) {
+      throw new SetupError(`Failed in cleanup iteration ${iteration}: ${error.message}`, error);
     }
   }
 
-  if (deleverageIteration >= MAX_DELEVERAGE_ITERATIONS) {
+  if (iteration >= MAX_ITERATIONS) {
     // Re-check if positions still remain after hitting max iterations
-    const hasRemainingToken0Position =
+    const hasRemainingCollateral =
       parseFloat(currentPosition.token0.collateral) > 0 ||
+      parseFloat(currentPosition.token1.collateral) > 0;
+    const hasRemainingDebt =
+      parseFloat(currentPosition.token0.debt) > 0 ||
       parseFloat(currentPosition.token1.debt) > 0;
-    const hasRemainingToken1Position =
-      parseFloat(currentPosition.token1.collateral) > 0 ||
-      parseFloat(currentPosition.token0.debt) > 0;
 
-    if (hasRemainingToken0Position || hasRemainingToken1Position) {
+    if (hasRemainingCollateral || hasRemainingDebt) {
       throw new Error(
-        `[Setup] Failed to fully deleverage after ${MAX_DELEVERAGE_ITERATIONS} iterations. ` +
+        `[Setup] Failed to clear lending positions after ${MAX_ITERATIONS} iterations. ` +
         `Remaining: token0 collateral=${currentPosition.token0.collateral}, debt=${currentPosition.token0.debt}, ` +
         `token1 collateral=${currentPosition.token1.collateral}, debt=${currentPosition.token1.debt}`
       );
@@ -212,72 +332,6 @@ export async function initializeTestPosition({
   }
 
   console.log("\n[Setup] Position after deleveraging:");
-  console.log(`  Token0: collateral=${currentPosition.token0.collateral}, debt=${currentPosition.token0.debt}, wallet=${currentPosition.token0.wallet}`);
-  console.log(`  Token1: collateral=${currentPosition.token1.collateral}, debt=${currentPosition.token1.debt}, wallet=${currentPosition.token1.wallet}`);
-
-  // Step 4b: Manual cleanup of any remaining dust positions after deleverage
-  // Repay any remaining token0 debt with wallet balance in ALL providers
-  if (parseFloat(currentPosition.token0.debt) > 0 && parseFloat(currentPosition.token0.wallet) > 0) {
-    console.log("\n[Setup] Step 2b: Repaying remaining token0 debt...");
-    // Find ALL providers with token0 debt
-    const providersWithDebt = Object.values(lendingProviderManager.providerMap).filter(
-      p => p.position && parseFloat(p.position.token0?.debt || 0) > 0
-    );
-    for (const providerWithDebt of providersWithDebt) {
-      try {
-        const debtAmount = providerWithDebt.position.token0?.debt || "0";
-        console.log(`[Setup] Repaying ${debtAmount} token0 debt from ${providerWithDebt.id}...`);
-        await providerWithDebt.repay({
-          signingRepayTokenContract: tokenContracts.token0,
-          amount: "max",
-          assetDecimals: currentPosition.token0.decimals,
-          tokenSymbol: currentPosition.token0.symbol,
-          priceUsd: Number(currentPosition.token0.usdPrice),
-          approve: true,
-        });
-        console.log(`[Setup] ✓ Repaid token0 debt from ${providerWithDebt.id}`);
-      } catch (error) {
-        console.error(`[Setup] Error repaying token0 debt from ${providerWithDebt.id}:`, error.message);
-      }
-    }
-    currentPosition = await checkPosition({
-      tokenContracts,
-      userAddress,
-      lendingProviderManager,
-    });
-  }
-
-  // Withdraw any remaining token1 collateral from ALL providers (only after debt is repaid)
-  if (parseFloat(currentPosition.token1.collateral) > 0 && parseFloat(currentPosition.token0.debt) === 0) {
-    console.log("\n[Setup] Step 2c: Withdrawing remaining token1 collateral...");
-    // Find ALL providers with token1 collateral
-    const providersWithCollateral = Object.values(lendingProviderManager.providerMap).filter(
-      p => p.position && parseFloat(p.position.token1?.collateral || 0) > 0
-    );
-    for (const providerWithCollateral of providersWithCollateral) {
-      try {
-        const collateralAmount = providerWithCollateral.position.token1?.collateral || "0";
-        console.log(`[Setup] Withdrawing ${collateralAmount} token1 collateral from ${providerWithCollateral.id}...`);
-        await providerWithCollateral.withdrawCollateral({
-          withdrawTokenContract: tokenContracts.token1,
-          amount: "max",
-          assetDecimals: currentPosition.token1.decimals,
-          tokenSymbol: currentPosition.token1.symbol,
-          priceUsd: Number(currentPosition.token1.usdPrice),
-        });
-        console.log(`[Setup] ✓ Withdrew token1 collateral from ${providerWithCollateral.id}`);
-      } catch (error) {
-        console.error(`[Setup] Error withdrawing token1 collateral from ${providerWithCollateral.id}:`, error.message);
-      }
-    }
-    currentPosition = await checkPosition({
-      tokenContracts,
-      userAddress,
-      lendingProviderManager,
-    });
-  }
-
-  console.log("\n[Setup] Position after manual cleanup:");
   console.log(`  Token0: collateral=${currentPosition.token0.collateral}, debt=${currentPosition.token0.debt}, wallet=${currentPosition.token0.wallet}`);
   console.log(`  Token1: collateral=${currentPosition.token1.collateral}, debt=${currentPosition.token1.debt}, wallet=${currentPosition.token1.wallet}`);
 
@@ -315,7 +369,7 @@ export async function initializeTestPosition({
       );
       console.log("[Setup] ✓ Swapped token1 to token0");
     } catch (error) {
-      console.error("[Setup] Error swapping token1 to token0:", error.message);
+      throw new SetupError(`Failed to swap token1 to token0: ${error.message}`, error);
     }
   }
 
@@ -339,11 +393,14 @@ export async function initializeTestPosition({
     parseFloat(finalPosition.token1.asset) === 0 &&
     parseFloat(finalPosition.token1.wallet) === 0;
 
-  if (isFinalClean) {
-    console.log("[Setup] ✓ Successfully cleaned up to WETH-only state");
-  } else {
-    console.log("[Setup] ⚠️  Warning: Some positions remain (not fully clean)");
+  if (!isFinalClean) {
+    throw new SetupError(
+      `Failed to achieve clean state - positions remain after cleanup. ` +
+      `Token0: collateral=${finalPosition.token0.collateral}, debt=${finalPosition.token0.debt}, asset=${finalPosition.token0.asset}. ` +
+      `Token1: collateral=${finalPosition.token1.collateral}, debt=${finalPosition.token1.debt}, asset=${finalPosition.token1.asset}, wallet=${finalPosition.token1.wallet}`
+    );
   }
 
+  console.log("[Setup] ✓ Successfully cleaned up to WETH-only state");
   return finalPosition;
 }

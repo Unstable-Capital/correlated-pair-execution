@@ -1,5 +1,20 @@
 import { ethers } from "ethers";
-import { leverage, deleverage, Market } from "../leverage/common.js";
+import {
+  leverage,
+  deleverage,
+  Market,
+  fixSameTokenCollateralAndDebt,
+  fixSingleCollateralBothDebt,
+  // Signal-independent wrapper functions
+  fixBothCollateralNoDebtToToken0Supply,
+  fixBothCollateralNoDebtToToken1Supply,
+  fixBothCollateralToken0DebtToToken1,
+  fixBothCollateralToken0DebtToToken0Supply,
+  fixBothCollateralToken1DebtToToken0,
+  fixBothCollateralToken1DebtToToken1Supply,
+  fixBothDebtBothCollateralToToken0Debt,
+  fixBothDebtBothCollateralToToken1Debt,
+} from "../leverage/common.js";
 
 /**
  * Execute a trading action and return updated position data
@@ -34,6 +49,7 @@ export async function executeAction({
   let updatedPosition;
 
   const Action = {
+    // Normal trading actions
     NO_ACTION: 'NO_ACTION',
     TOKEN0_LEVERAGE: 'TOKEN0_LEVERAGE',
     TOKEN1_LEVERAGE: 'TOKEN1_LEVERAGE',
@@ -43,6 +59,20 @@ export async function executeAction({
     TOKEN1_SUPPLY: 'TOKEN1_SUPPLY',
     TOKEN0_WITHDRAW: 'TOKEN0_WITHDRAW',
     TOKEN1_WITHDRAW: 'TOKEN1_WITHDRAW',
+    // Error-correcting actions - signal-independent
+    FIX_TOKEN0_COLLATERAL_AND_DEBT: 'FIX_TOKEN0_COLLATERAL_AND_DEBT',
+    FIX_TOKEN1_COLLATERAL_AND_DEBT: 'FIX_TOKEN1_COLLATERAL_AND_DEBT',
+    FIX_BOTH_DEBT_TOKEN0_COLLATERAL: 'FIX_BOTH_DEBT_TOKEN0_COLLATERAL',
+    FIX_BOTH_DEBT_TOKEN1_COLLATERAL: 'FIX_BOTH_DEBT_TOKEN1_COLLATERAL',
+    // Error-correcting actions - target encoded in name
+    FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN0_SUPPLY: 'FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN0_SUPPLY',
+    FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN1_SUPPLY: 'FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN1_SUPPLY',
+    FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN1: 'FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN1',
+    FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN0_SUPPLY: 'FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN0_SUPPLY',
+    FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN0: 'FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN0',
+    FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN1_SUPPLY: 'FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN1_SUPPLY',
+    FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN0_DEBT: 'FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN0_DEBT',
+    FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN1_DEBT: 'FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN1_DEBT',
   };
 
   let actionDesc;
@@ -65,7 +95,7 @@ export async function executeAction({
         signalPrice
       });
 
-      await lendingProviderManager.checkProtocolPosition();
+      await checkPosition();
       updatedPosition = determinePosition();
 
       console.log(`[Action Executor] Position after token0 leverage: ${updatedPosition}`);
@@ -89,7 +119,7 @@ export async function executeAction({
         signalPrice
       });
 
-      await lendingProviderManager.checkProtocolPosition();
+      await checkPosition();
       updatedPosition = determinePosition();
 
       console.log(`[Action Executor] Position after token1 leverage: ${updatedPosition}`);
@@ -113,7 +143,7 @@ export async function executeAction({
         signalPrice
       });
 
-      await lendingProviderManager.checkProtocolPosition();
+      await checkPosition();
       updatedPosition = determinePosition();
 
       console.log(`[Action Executor] Position after token0 deleverage: ${updatedPosition}`);
@@ -137,7 +167,7 @@ export async function executeAction({
         signalPrice
       });
 
-      await lendingProviderManager.checkProtocolPosition();
+      await checkPosition();
       updatedPosition = determinePosition();
 
       console.log(`[Action Executor] Position after token1 deleverage: ${updatedPosition}`);
@@ -172,7 +202,7 @@ export async function executeAction({
       lastHash = supply0Hash;
       console.log(`[Action Executor] Supplied ${token0WalletBalanceHuman} ${token0.symbol} to earning market`);
 
-      await lendingProviderManager.checkProtocolPosition();
+      await checkPosition();
       updatedPosition = determinePosition();
 
       console.log(`[Action Executor] Position after token0 supply: ${updatedPosition}`);
@@ -208,7 +238,7 @@ export async function executeAction({
       lastHash = supply1Hash;
       console.log(`[Action Executor] Supplied ${token1WalletBalanceHuman} ${token1.symbol} to earning market`);
 
-      await lendingProviderManager.checkProtocolPosition();
+      await checkPosition();
       updatedPosition = determinePosition();
 
       console.log(`[Action Executor] Position after token1 supply: ${updatedPosition}`);
@@ -237,7 +267,7 @@ export async function executeAction({
       lastHash = withdraw0Hash;
       console.log(`[Action Executor] Withdrew all ${token0.symbol} from earning market`);
 
-      await lendingProviderManager.checkProtocolPosition();
+      await checkPosition();
       updatedPosition = determinePosition();
 
       console.log(`[Action Executor] Position after token0 withdraw: ${updatedPosition}`);
@@ -266,10 +296,272 @@ export async function executeAction({
       lastHash = withdraw1Hash;
       console.log(`[Action Executor] Withdrew all ${token1.symbol} from earning market`);
 
-      await lendingProviderManager.checkProtocolPosition();
+      await checkPosition();
       updatedPosition = determinePosition();
 
       console.log(`[Action Executor] Position after token1 withdraw: ${updatedPosition}`);
+      break;
+    }
+
+    // ========================================================================
+    // ERROR-CORRECTING ACTIONS
+    // ========================================================================
+
+    case Action.FIX_TOKEN0_COLLATERAL_AND_DEBT: {
+      console.log(`[Action Executor] Fixing TOKEN0_COLLATERAL_AND_DEBT error position...`);
+
+      lastHash = await fixSameTokenCollateralAndDebt({
+        tokenSlot: 'token0',
+        tokenPair,
+        userAddress: signer.address,
+        tokenContracts,
+        lendingProviderManager,
+        signingWallet: signer,
+        chain,
+        aggregator: 'kyberswap',
+        slippage: '1.0',
+        approveToken: approveToken === true,
+        signalPrice
+      });
+
+      await checkPosition();
+      updatedPosition = determinePosition();
+      console.log(`[Action Executor] Position after fix: ${updatedPosition}`);
+      break;
+    }
+
+    case Action.FIX_TOKEN1_COLLATERAL_AND_DEBT: {
+      console.log(`[Action Executor] Fixing TOKEN1_COLLATERAL_AND_DEBT error position...`);
+
+      lastHash = await fixSameTokenCollateralAndDebt({
+        tokenSlot: 'token1',
+        tokenPair,
+        userAddress: signer.address,
+        tokenContracts,
+        lendingProviderManager,
+        signingWallet: signer,
+        chain,
+        aggregator: 'kyberswap',
+        slippage: '1.0',
+        approveToken: approveToken === true,
+        signalPrice
+      });
+
+      await checkPosition();
+      updatedPosition = determinePosition();
+      console.log(`[Action Executor] Position after fix: ${updatedPosition}`);
+      break;
+    }
+
+    case Action.FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN0_SUPPLY: {
+      console.log(`[Action Executor] Fixing BOTH_COLLATERAL_NO_DEBT → TOKEN0_SUPPLY...`);
+
+      lastHash = await fixBothCollateralNoDebtToToken0Supply({
+        tokenPair,
+        userAddress: signer.address,
+        tokenContracts,
+        lendingProviderManager,
+        approveToken: approveToken === true
+      });
+
+      await checkPosition();
+      updatedPosition = determinePosition();
+      console.log(`[Action Executor] Position after fix: ${updatedPosition}`);
+      break;
+    }
+
+    case Action.FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN1_SUPPLY: {
+      console.log(`[Action Executor] Fixing BOTH_COLLATERAL_NO_DEBT → TOKEN1_SUPPLY...`);
+
+      lastHash = await fixBothCollateralNoDebtToToken1Supply({
+        tokenPair,
+        userAddress: signer.address,
+        tokenContracts,
+        lendingProviderManager,
+        approveToken: approveToken === true
+      });
+
+      await checkPosition();
+      updatedPosition = determinePosition();
+      console.log(`[Action Executor] Position after fix: ${updatedPosition}`);
+      break;
+    }
+
+    case Action.FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN1: {
+      console.log(`[Action Executor] Fixing BOTH_COLLATERAL_TOKEN0_DEBT → TOKEN1...`);
+
+      lastHash = await fixBothCollateralToken0DebtToToken1({
+        tokenPair,
+        userAddress: signer.address,
+        tokenContracts,
+        lendingProviderManager,
+        signingWallet: signer,
+        chain,
+        aggregator: 'kyberswap',
+        slippage: '1.0',
+        approveToken: approveToken === true,
+        signalPrice
+      });
+
+      await checkPosition();
+      updatedPosition = determinePosition();
+      console.log(`[Action Executor] Position after fix: ${updatedPosition}`);
+      break;
+    }
+
+    case Action.FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN0_SUPPLY: {
+      console.log(`[Action Executor] Fixing BOTH_COLLATERAL_TOKEN0_DEBT → TOKEN0_SUPPLY...`);
+
+      lastHash = await fixBothCollateralToken0DebtToToken0Supply({
+        tokenPair,
+        userAddress: signer.address,
+        tokenContracts,
+        lendingProviderManager,
+        signingWallet: signer,
+        chain,
+        aggregator: 'kyberswap',
+        slippage: '1.0',
+        approveToken: approveToken === true,
+        signalPrice
+      });
+
+      await checkPosition();
+      updatedPosition = determinePosition();
+      console.log(`[Action Executor] Position after fix: ${updatedPosition}`);
+      break;
+    }
+
+    case Action.FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN0: {
+      console.log(`[Action Executor] Fixing BOTH_COLLATERAL_TOKEN1_DEBT → TOKEN0...`);
+
+      lastHash = await fixBothCollateralToken1DebtToToken0({
+        tokenPair,
+        userAddress: signer.address,
+        tokenContracts,
+        lendingProviderManager,
+        signingWallet: signer,
+        chain,
+        aggregator: 'kyberswap',
+        slippage: '1.0',
+        approveToken: approveToken === true,
+        signalPrice
+      });
+
+      await checkPosition();
+      updatedPosition = determinePosition();
+      console.log(`[Action Executor] Position after fix: ${updatedPosition}`);
+      break;
+    }
+
+    case Action.FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN1_SUPPLY: {
+      console.log(`[Action Executor] Fixing BOTH_COLLATERAL_TOKEN1_DEBT → TOKEN1_SUPPLY...`);
+
+      lastHash = await fixBothCollateralToken1DebtToToken1Supply({
+        tokenPair,
+        userAddress: signer.address,
+        tokenContracts,
+        lendingProviderManager,
+        signingWallet: signer,
+        chain,
+        aggregator: 'kyberswap',
+        slippage: '1.0',
+        approveToken: approveToken === true,
+        signalPrice
+      });
+
+      await checkPosition();
+      updatedPosition = determinePosition();
+      console.log(`[Action Executor] Position after fix: ${updatedPosition}`);
+      break;
+    }
+
+    case Action.FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN0_DEBT: {
+      console.log(`[Action Executor] Fixing BOTH_DEBT_BOTH_COLLATERAL → BOTH_COLLATERAL_TOKEN0_DEBT...`);
+
+      lastHash = await fixBothDebtBothCollateralToToken0Debt({
+        tokenPair,
+        userAddress: signer.address,
+        tokenContracts,
+        lendingProviderManager,
+        signingWallet: signer,
+        chain,
+        aggregator: 'kyberswap',
+        slippage: '1.0',
+        approveToken: approveToken === true,
+        signalPrice
+      });
+
+      await checkPosition();
+      updatedPosition = determinePosition();
+      console.log(`[Action Executor] Position after fix: ${updatedPosition}`);
+      break;
+    }
+
+    case Action.FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN1_DEBT: {
+      console.log(`[Action Executor] Fixing BOTH_DEBT_BOTH_COLLATERAL → BOTH_COLLATERAL_TOKEN1_DEBT...`);
+
+      lastHash = await fixBothDebtBothCollateralToToken1Debt({
+        tokenPair,
+        userAddress: signer.address,
+        tokenContracts,
+        lendingProviderManager,
+        signingWallet: signer,
+        chain,
+        aggregator: 'kyberswap',
+        slippage: '1.0',
+        approveToken: approveToken === true,
+        signalPrice
+      });
+
+      await checkPosition();
+      updatedPosition = determinePosition();
+      console.log(`[Action Executor] Position after fix: ${updatedPosition}`);
+      break;
+    }
+
+    case Action.FIX_BOTH_DEBT_TOKEN0_COLLATERAL: {
+      console.log(`[Action Executor] Fixing BOTH_DEBT_TOKEN0_COLLATERAL error position...`);
+
+      lastHash = await fixSingleCollateralBothDebt({
+        collateralSlot: 'token0',
+        tokenPair,
+        userAddress: signer.address,
+        tokenContracts,
+        lendingProviderManager,
+        signingWallet: signer,
+        chain,
+        aggregator: 'kyberswap',
+        slippage: '1.0',
+        approveToken: approveToken === true,
+        signalPrice
+      });
+
+      await checkPosition();
+      updatedPosition = determinePosition();
+      console.log(`[Action Executor] Position after fix: ${updatedPosition}`);
+      break;
+    }
+
+    case Action.FIX_BOTH_DEBT_TOKEN1_COLLATERAL: {
+      console.log(`[Action Executor] Fixing BOTH_DEBT_TOKEN1_COLLATERAL error position...`);
+
+      lastHash = await fixSingleCollateralBothDebt({
+        collateralSlot: 'token1',
+        tokenPair,
+        userAddress: signer.address,
+        tokenContracts,
+        lendingProviderManager,
+        signingWallet: signer,
+        chain,
+        aggregator: 'kyberswap',
+        slippage: '1.0',
+        approveToken: approveToken === true,
+        signalPrice
+      });
+
+      await checkPosition();
+      updatedPosition = determinePosition();
+      console.log(`[Action Executor] Position after fix: ${updatedPosition}`);
       break;
     }
 

@@ -246,11 +246,20 @@ export async function aaveWithdraw({
   
   console.log(`[Aave Withdraw] Withdrawing to: ${withdrawTo}`);
 
+  // Debug: Log actual values being passed to withdraw
+  const tokenAddress = withdrawTokenContract?.target || withdrawTokenContract?.address;
+  console.log(`[Aave Withdraw] Token address: ${tokenAddress}`);
+  console.log(`[Aave Withdraw] Pool address: ${signingAavePool?.target || signingAavePool?.address}`);
+
+  if (!tokenAddress) {
+    throw new Error('[Aave Withdraw] withdrawTokenContract has no .target or .address property');
+  }
+
   let lastHash = '';
   try {
     // Withdraw tokens from Aave (no approval needed for withdrawals)
     console.log('[Aave Withdraw] Withdrawing tokens from Aave...');
-    const withdrawTx = await signingAavePool.withdraw(withdrawTokenContract.target, amountInWei, withdrawTo);
+    const withdrawTx = await signingAavePool.withdraw(tokenAddress, amountInWei, withdrawTo);
     console.log('[Aave Withdraw] Withdraw transaction sent:', withdrawTx.hash);
     
     // Wait for withdrawal confirmation

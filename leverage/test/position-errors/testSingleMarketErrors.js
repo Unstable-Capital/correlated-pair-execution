@@ -3,11 +3,11 @@ import { ethers } from "ethers";
 import { initializeTokenContracts } from "../../../config/tokenConfig.js";
 import { LendingProviderManager } from "../../providers.js";
 import { address } from "../../../config/addressConfig.js";
-import { checkWalletPosition, buildSigningWallet } from "../../../services/utils.js";
+import { checkPosition, buildSigningWallet } from "../../../services/utils.js";
 import { determinePosition, determineAction, Signal, Position } from "../../../services/meanRevertSignal.js";
 import { executeAction } from "../../../services/actionExecutor.js";
 import { executeSwap, TradeDirection } from "../../../aggregator/swapUtils.js";
-import { initializeTestPosition } from "./setupHelpers.js";
+import { initializeTestPosition, SetupError } from "./setupHelpers.js";
 import { TokenPair } from "../../../config/tokenPair.js";
 
 const CHAIN = "arbitrum";
@@ -50,11 +50,12 @@ const BEST_MARKETS = {
 };
 
 // Single market error positions (Aave-specific)
+// Note: BOTH_DEBT_NO_COLLATERAL is excluded - it's impossible in practice
+// (can't have debt without collateral, would be liquidated first)
 const SINGLE_MARKET_ERROR_POSITIONS = [
   Position.BOTH_DEBT_BOTH_COLLATERAL,
   Position.BOTH_DEBT_TOKEN0_COLLATERAL,
   Position.BOTH_DEBT_TOKEN1_COLLATERAL,
-  Position.BOTH_DEBT_NO_COLLATERAL,
   Position.BOTH_COLLATERAL_TOKEN0_DEBT,
   Position.BOTH_COLLATERAL_TOKEN1_DEBT,
   Position.BOTH_COLLATERAL_NO_DEBT,
@@ -66,8 +67,9 @@ const SINGLE_MARKET_ERROR_POSITIONS = [
  * Test single market error positions in Aave
  * These error states only occur in Aave because it's the only provider
  * that allows both tokens as collateral and both tokens as debt in the same pool.
+ * @param {Object|null} filter - Optional filter to run specific test(s)
  */
-async function testSingleMarketErrors() {
+async function testSingleMarketErrors(filter = null) {
   console.log("\n=== Test: Single Market Error Positions (Aave) ===\n");
 
   // Step 1: Initialize
@@ -96,26 +98,17 @@ async function testSingleMarketErrors() {
     }
   );
 
-  // Check wallet position first (required for LendingProviderManager.build)
-  const walletPosition = await checkWalletPosition({
-    tokenContracts,
-    userAddress: signer.address,
-  });
-
-  const lendingProviderManager = await LendingProviderManager.build({
+  const lendingProviderManager = await LendingProviderManager.buildTest({
     chain: CHAIN,
     tokenContracts,
     signingWallet: signer,
     safetyMarginPercent: 1.5,
     roundingMarginPercent: 0.1,
     targetNumTrades: 10,
-    walletPosition,
     userAddress: signer.address,
+    bestMarkets: BEST_MARKETS,
   });
-
-  // Manually set best markets to only use Aave
-  lendingProviderManager.bestMarkets = BEST_MARKETS;
-  console.log("[Test] Set best markets to Aave-only for single market testing");
+  console.log("[Test] Using Aave-only markets for single market testing");
 
   // Get Aave provider
   const aaveProviderId = BEST_MARKETS.bestLending.token0.id;
@@ -130,7 +123,17 @@ async function testSingleMarketErrors() {
   // Test each single market error position
   const testResults = [];
 
-  for (const errorPosition of SINGLE_MARKET_ERROR_POSITIONS) {
+  // Determine which positions to test
+  const positionsToTest = filter !== null
+    ? [SINGLE_MARKET_ERROR_POSITIONS[filter.value]]
+    : SINGLE_MARKET_ERROR_POSITIONS;
+
+  if (filter !== null) {
+    console.log(`[Test] Running single test: ${positionsToTest[0]} (index ${filter.value})\n`);
+  }
+
+  // Run single market error tests
+  for (const errorPosition of positionsToTest) {
     console.log(`\n${"=".repeat(60)}`);
     console.log(`[Test] Testing error position: ${errorPosition}`);
     console.log("=".repeat(60));
@@ -145,9 +148,17 @@ async function testSingleMarketErrors() {
         aaveProvider,
       });
       testResults.push({ position: errorPosition, success: true, ...result });
+      console.log(`\n[Result] ✓ PASS: ${errorPosition} → ${result.finalPosition}`);
     } catch (error) {
-      console.error(`[Test] ✗ Error testing ${errorPosition}:`, error.message);
-      testResults.push({ position: errorPosition, success: false, error: error.message });
+      const isSetupError = error instanceof SetupError;
+      const errorType = isSetupError ? "SETUP" : "TEST";
+      console.error(`\n[Result] ✗ FAIL: ${errorPosition} [${errorType}] ${error.message}`);
+      testResults.push({
+        position: errorPosition,
+        success: false,
+        error: error.message,
+        errorType,
+      });
     }
   }
 
@@ -159,8 +170,8 @@ async function testSingleMarketErrors() {
   for (const result of testResults) {
     const status = result.success ? "✓ PASS" : "✗ FAIL";
     const details = result.success
-      ? `(${result.iterations} iterations)`
-      : `(${result.error})`;
+      ? `→ ${result.finalPosition}`
+      : `[${result.errorType}] ${result.error}`;
     console.log(`  ${status}: ${result.position} ${details}`);
   }
 
@@ -177,7 +188,50 @@ async function testSingleMarketErrors() {
 }
 
 /**
- * Test a single error position: setup, detect, and unwind
+ * Get expected result position(s) after fixing an error position
+ * The error-correcting functions loop internally until they reach their target state
+ * Returns an array of acceptable positions (some positions may result in either
+ * leveraged or supply-only states depending on amounts involved)
+ */
+function getExpectedResult(errorPosition, signal) {
+  // Based on the summary tables in common.js
+  switch (errorPosition) {
+    case Position.TOKEN0_COLLATERAL_AND_DEBT:
+      return [Position.TOKEN0_SUPPLY];
+    case Position.TOKEN1_COLLATERAL_AND_DEBT:
+      return [Position.TOKEN1_SUPPLY];
+    case Position.BOTH_COLLATERAL_NO_DEBT:
+      return signal === Signal.TOKEN1_BUY || signal === Signal.TOKEN0_MEAN_REVERT
+        ? [Position.TOKEN1_SUPPLY]
+        : [Position.TOKEN0_SUPPLY];
+    case Position.BOTH_COLLATERAL_TOKEN0_DEBT:
+      // Signal aligns (TOKEN1_BUY) → TOKEN1 or TOKEN1_SUPPLY (if debt fully repaid)
+      // Signal opposes (TOKEN0_BUY) → TOKEN0_SUPPLY
+      return signal === Signal.TOKEN1_BUY || signal === Signal.TOKEN0_MEAN_REVERT
+        ? [Position.TOKEN1, Position.TOKEN1_SUPPLY]
+        : [Position.TOKEN0_SUPPLY];
+    case Position.BOTH_COLLATERAL_TOKEN1_DEBT:
+      // Signal aligns (TOKEN0_BUY) → TOKEN0 or TOKEN0_SUPPLY (if debt fully repaid)
+      // Signal opposes (TOKEN1_BUY) → TOKEN1_SUPPLY
+      return signal === Signal.TOKEN0_BUY || signal === Signal.TOKEN1_MEAN_REVERT
+        ? [Position.TOKEN0, Position.TOKEN0_SUPPLY]
+        : [Position.TOKEN1_SUPPLY];
+    case Position.BOTH_DEBT_BOTH_COLLATERAL:
+      // Reduces to BOTH_COLLATERAL_TOKEN0_DEBT or BOTH_COLLATERAL_TOKEN1_DEBT
+      return signal === Signal.TOKEN1_BUY || signal === Signal.TOKEN0_MEAN_REVERT
+        ? [Position.BOTH_COLLATERAL_TOKEN0_DEBT]
+        : [Position.BOTH_COLLATERAL_TOKEN1_DEBT];
+    case Position.BOTH_DEBT_TOKEN0_COLLATERAL:
+      return [Position.TOKEN0_COLLATERAL_AND_DEBT];
+    case Position.BOTH_DEBT_TOKEN1_COLLATERAL:
+      return [Position.TOKEN1_COLLATERAL_AND_DEBT];
+    default:
+      return null;
+  }
+}
+
+/**
+ * Test a single error position: setup, detect, and fix
  */
 async function testSingleErrorPosition({
   errorPosition,
@@ -196,6 +250,8 @@ async function testSingleErrorPosition({
     lendingProviderManager,
     signer,
     chain: CHAIN,
+    token0TargetLtv: BEST_MARKETS.bestLending.token0.targetLtv,
+    token1TargetLtv: BEST_MARKETS.bestLending.token1.targetLtv,
   });
 
   const initialWethBalance = parseFloat(initialPosition.token0.wallet);
@@ -218,9 +274,12 @@ async function testSingleErrorPosition({
 
   // Step 3: Verify position detection
   console.log("\n[Test] Verifying position detection...");
-  await lendingProviderManager.checkProtocolPosition();
-
-  const setupPosition = lendingProviderManager.totalPosition;
+  const setupPosition = await checkPosition({
+    tokenContracts,
+    userAddress: signer.address,
+    lendingProviderManager,
+  });
+  lendingProviderManager.totalPosition = setupPosition;
 
   console.log("[Test] Position after setup:");
   console.log(`  Token0 (WETH): collateral=${setupPosition.token0.collateral}, debt=${setupPosition.token0.debt}`);
@@ -235,87 +294,64 @@ async function testSingleErrorPosition({
   console.log(`[Test] Detected position: ${detectedPosition}`);
 
   if (detectedPosition !== errorPosition) {
-    console.log(`[Test] ⚠️  Warning: Expected ${errorPosition}, got ${detectedPosition}`);
-  } else {
-    console.log(`[Test] ✓ Confirmed error position: ${errorPosition}`);
+    throw new Error(`Position setup failed: Expected ${errorPosition}, got ${detectedPosition}`);
+  }
+  console.log(`[Test] ✓ Confirmed error position: ${errorPosition}`);
+
+  // Step 4: Determine action and expected result
+  const signal = Signal.TOKEN1_BUY; // Use consistent signal for predictable results
+  const action = determineAction(detectedPosition, signal, lendingProviderManager, null);
+  const expectedResult = getExpectedResult(errorPosition, signal);
+
+  console.log(`\n[Test] Fixing error position...`);
+  console.log(`[Test] Signal: ${signal}`);
+  console.log(`[Test] Action: ${action}`);
+  console.log(`[Test] Expected result(s): ${expectedResult.join(" or ")}`);
+
+  if (action === "NO_ACTION") {
+    throw new Error("No action determined for error position");
   }
 
-  // Step 4: Unwind until no longer an error position
-  console.log("\n[Test] Unwinding error position...");
+  // Step 5: Execute the error-correcting action (loops internally)
+  // Note: signal is no longer needed for executeAction - direction is encoded in action name
+  const result = await executeAction({
+    action,
+    tokenPair,
+    signer,
+    tokenContracts,
+    lendingProviderManager,
+    chain: CHAIN,
+    approveToken: true,
+    signalPrice: null,
+    checkPosition: async () => {
+      const pos = await checkPosition({
+        tokenContracts,
+        userAddress: signer.address,
+        lendingProviderManager,
+      });
+      lendingProviderManager.totalPosition = pos;
+      return pos;
+    },
+    determinePosition: () =>
+      determinePosition(
+        lendingProviderManager,
+        BEST_MARKETS.bestLending.token0.targetLtv,
+        BEST_MARKETS.bestLending.token1.targetLtv
+      ),
+    requireLido: true,
+  });
 
-  let currentPositionEnum = detectedPosition;
-  let iteration = 0;
-  const MAX_ITERATIONS = 20;
+  const finalPosition = result.position;
+  console.log(`\n[Test] Final position: ${finalPosition}`);
 
-  while (isSingleMarketError(currentPositionEnum) && iteration < MAX_ITERATIONS) {
-    iteration++;
-    console.log(`\n[Test] --- Unwinding iteration ${iteration} ---`);
-    console.log(`[Test] Current position: ${currentPositionEnum}`);
-
-    // Alternate signals to trigger different unwinding paths
-    const signal = iteration % 2 === 0 ? Signal.TOKEN1_BUY : Signal.TOKEN0_BUY;
-    const action = determineAction(
-      currentPositionEnum,
-      signal,
-      lendingProviderManager,
-      null
-    );
-
-    console.log(`[Test] Signal: ${signal}, Action: ${action}`);
-
-    if (action === "NO_ACTION") {
-      console.log("[Test] No action determined, stopping unwinding");
-      break;
-    }
-
-    // Execute action using new interface
-    const result = await executeAction({
-      action,
-      tokenPair,
-      signer,
-      tokenContracts,
-      lendingProviderManager,
-      chain: CHAIN,
-      approveToken: true,
-      signalPrice: null,
-      checkPosition: async () => {
-        await lendingProviderManager.checkProtocolPosition();
-        return lendingProviderManager.totalPosition;
-      },
-      determinePosition: () =>
-        determinePosition(
-          lendingProviderManager,
-          BEST_MARKETS.bestLending.token0.targetLtv,
-          BEST_MARKETS.bestLending.token1.targetLtv
-        ),
-      requireLido: true,
-    });
-
-    currentPositionEnum = result.position;
-
-    console.log(`[Test] Position after action: ${currentPositionEnum}`);
+  // Step 6: Assert expected result (check if final position is in the list of acceptable results)
+  if (!expectedResult.includes(finalPosition)) {
+    throw new Error(`Assertion failed: Expected one of [${expectedResult.join(", ")}], got ${finalPosition}`);
   }
 
-  if (iteration >= MAX_ITERATIONS) {
-    throw new Error("Unwinding loop exceeded maximum iterations");
-  }
+  console.log(`[Test] ✓ Assertion passed: ${errorPosition} → ${finalPosition}`);
 
-  // Verify final position is no longer an error
-  if (isSingleMarketError(currentPositionEnum)) {
-    throw new Error(`Failed to unwind - still in error position: ${currentPositionEnum}`);
-  }
-
-  console.log(`\n[Test] ✓ Successfully unwound ${errorPosition} in ${iteration} iterations`);
-  console.log(`[Test] Final position: ${currentPositionEnum}`);
-
-  return { iterations: iteration, finalPosition: currentPositionEnum };
-}
-
-/**
- * Check if position is a single market error position
- */
-function isSingleMarketError(position) {
-  return SINGLE_MARKET_ERROR_POSITIONS.includes(position);
+  return { finalPosition };
 }
 
 /**
@@ -335,12 +371,14 @@ async function setupErrorPosition({
   );
 
   // For positions requiring wstETH, swap some WETH first
+  // Note: TOKEN0_COLLATERAL_AND_DEBT also needs wstETH because we must first
+  // supply wstETH as collateral to borrow WETH, then swap collateral types
   const needsWsteth =
     errorPosition.includes("TOKEN1_COLLATERAL") ||
     errorPosition.includes("BOTH_COLLATERAL") ||
     errorPosition.includes("TOKEN1_DEBT") ||
     errorPosition.includes("BOTH_DEBT") ||
-    errorPosition.includes("TOKEN1_COLLATERAL_AND_DEBT");
+    errorPosition.includes("COLLATERAL_AND_DEBT"); // Catches both TOKEN0 and TOKEN1
 
   let wstethBalanceWei = 0n;
   let wethAfterSwapWei = wethBalanceWei;
@@ -417,11 +455,6 @@ async function setupErrorPosition({
       });
       break;
 
-    case Position.BOTH_DEBT_NO_COLLATERAL:
-      // No collateral, both tokens as debt (requires prior collateral setup and removal)
-      // This is a dangerous state and hard to create - skip or handle specially
-      throw new Error("BOTH_DEBT_NO_COLLATERAL is an invalid state - cannot have debt without collateral");
-
     case Position.BOTH_COLLATERAL_TOKEN0_DEBT:
       // Supply both tokens as collateral, borrow token0 only
       await setupBothCollateralToken0Debt({
@@ -486,7 +519,12 @@ async function setupErrorPosition({
   }
 
   // Refresh position data after setup
-  await lendingProviderManager.checkProtocolPosition();
+  const refreshedPosition = await checkPosition({
+    tokenContracts,
+    userAddress: signer.address,
+    lendingProviderManager,
+  });
+  lendingProviderManager.totalPosition = refreshedPosition;
 }
 
 // Helper functions to setup each error position
@@ -936,8 +974,40 @@ async function setupToken1CollateralAndDebt({
   console.log("[Setup] ✓ TOKEN1_COLLATERAL_AND_DEBT setup complete");
 }
 
+// Parse command line arguments
+// Usage: node testSingleMarketErrors.js [position_name_or_index]
+// Examples:
+//   node testSingleMarketErrors.js                    # Run all tests
+//   node testSingleMarketErrors.js 1                  # Run test at index 1
+//   node testSingleMarketErrors.js BOTH_DEBT_TOKEN0_COLLATERAL  # Run specific position
+function getTestFilter() {
+  const arg = process.argv[2];
+  if (!arg) return null;
+
+  // Check if it's an index
+  const index = parseInt(arg, 10);
+  if (!isNaN(index) && index >= 0 && index < SINGLE_MARKET_ERROR_POSITIONS.length) {
+    return { type: 'index', value: index };
+  }
+
+  // Check if it's a position name
+  const positionName = arg.toUpperCase();
+  const matchIndex = SINGLE_MARKET_ERROR_POSITIONS.findIndex(p => p === positionName);
+  if (matchIndex !== -1) {
+    return { type: 'name', value: matchIndex };
+  }
+
+  console.error(`\n[Error] Invalid argument: "${arg}"`);
+  console.error(`\nAvailable positions:`);
+  SINGLE_MARKET_ERROR_POSITIONS.forEach((pos, i) => {
+    console.error(`  ${i}: ${pos}`);
+  });
+  process.exit(1);
+}
+
 // Run test
-testSingleMarketErrors().catch((error) => {
+const filter = getTestFilter();
+testSingleMarketErrors(filter).catch((error) => {
   console.error("\n[Test] Error:", error);
   process.exit(1);
 });

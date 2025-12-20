@@ -3,11 +3,11 @@ import { ethers } from "ethers";
 import { initializeTokenContracts } from "../../../config/tokenConfig.js";
 import { LendingProviderManager } from "../../providers.js";
 import { address } from "../../../config/addressConfig.js";
-import { checkPosition, checkWalletPosition, buildSigningWallet } from "../../../services/utils.js";
+import { checkPosition, buildSigningWallet } from "../../../services/utils.js";
 import { determinePosition, determineAction, Signal } from "../../../services/meanRevertSignal.js";
 import { executeAction } from "../../../services/actionExecutor.js";
 import { executeSwap, TradeDirection } from "../../../aggregator/swapUtils.js";
-import { initializeTestPosition } from "./setupHelpers.js";
+import { initializeTestPosition, SetupError } from "./setupHelpers.js";
 import { TokenPair } from "../../../config/tokenPair.js";
 
 const CHAIN = "base";
@@ -51,13 +51,15 @@ const BEST_MARKETS = {
  * Test: Complex multi-market error state
  * Prerequisites: Only WETH in wallet, no positions in any markets
  * Setup:
- *   1. Swap all WETH to wstETH
- *   2. Supply part of wstETH to Aave as collateral
- *   3. Borrow WETH from Aave
- *   4. Supply part of wstETH to Morpho lending and borrow WETH
- *   5. Supply all WETH to Morpho earning vault
- * Result: Positions in 3 markets (Aave wstETH lending+earning, Morpho wstETH lending, Morpho WETH earning)
- * Expected: Should unwind to only Aave position (single market)
+ *   1. Swap 50% WETH to wstETH (keep 50% WETH for Aave collateral)
+ *   2. Supply WETH to Aave as collateral, borrow wstETH (matches bestLending.token1 = Aave)
+ *   3. Supply wstETH to Morpho lending as collateral, borrow WETH (matches bestLending.token0 = Morpho)
+ *   4. Supply remaining WETH to Morpho earning vault
+ * Result: Positions in 2 lending markets + 1 earning market
+ *   - Aave: WETH collateral (token0), wstETH debt (token1)
+ *   - Morpho lending: wstETH collateral (token1), WETH debt (token0)
+ *   - Morpho earning: WETH asset
+ * Expected: Should unwind all multi-market positions
  */
 async function testMultiMarketError() {
   console.log("\n=== Test: Multi-Market Error Position ===\n");
@@ -88,27 +90,16 @@ async function testMultiMarketError() {
     }
   );
 
-  // Check wallet position first (required for LendingProviderManager.build)
-  const walletPosition = await checkWalletPosition({
-    tokenContracts,
-    userAddress: signer.address,
-  });
-
-  const lendingProviderManager = await LendingProviderManager.build({
+  const lendingProviderManager = await LendingProviderManager.buildTest({
     chain: CHAIN,
     tokenContracts,
     signingWallet: signer,
     safetyMarginPercent: 1.5,
     roundingMarginPercent: 0.1,
     targetNumTrades: 10,
-    walletPosition,
     userAddress: signer.address,
-    skipValidation: true, // Skip validation because we override bestMarkets below
+    bestMarkets: BEST_MARKETS,
   });
-
-  // Manually set best markets from log
-  lendingProviderManager.bestMarkets = BEST_MARKETS;
-  console.log("[Test] Set best markets from prior run");
 
   // Step 2: Initialize to clean state (WETH-only in wallet)
   const initialPosition = await initializeTestPosition({
@@ -118,6 +109,8 @@ async function testMultiMarketError() {
     lendingProviderManager,
     signer,
     chain: CHAIN,
+    token0TargetLtv: BEST_MARKETS.bestLending.token0.targetLtv,
+    token1TargetLtv: BEST_MARKETS.bestLending.token1.targetLtv,
   });
 
   // Verify clean state
@@ -144,15 +137,17 @@ async function testMultiMarketError() {
   // Step 3: Setup complex multi-market error state
   console.log("\n[Test] Step 3: Setting up complex multi-market error state...");
 
-  // 3a: Swap all WETH to wstETH
-  console.log(`[Test] 3a: Swapping all ${initialWethBalance} WETH to wstETH...`);
+  // 3a: Swap 50% WETH to wstETH
+  console.log(`[Test] 3a: Swapping 50% of ${initialWethBalance} WETH to wstETH...`);
   const initialWethBalanceWei = ethers.parseUnits(initialPosition.token0.wallet.toString(), initialPosition.token0.decimals);
 
+  // Swap 50% of WETH to wstETH (keep 50% WETH for Aave collateral)
+  const wethForSwapWei = (initialWethBalanceWei * 50n) / 100n;
   await executeSwap(
     CHAIN,
     tokenContracts.addresses.token0, // WETH
     tokenContracts.addresses.token1, // wstETH
-    initialWethBalanceWei.toString(),
+    wethForSwapWei.toString(),
     signer,
     'kyberswap',
     '0.5',
@@ -169,46 +164,50 @@ async function testMultiMarketError() {
     }
   );
 
-  // Check wstETH balance after swap
+  // Check balances after swap
   const wstethBalanceWei = await tokenContracts.token1.balanceOf(signer.address);
   const wstethBalance = ethers.formatUnits(wstethBalanceWei, initialPosition.token1.decimals);
-  console.log(`[Test] ✓ Swapped to ${wstethBalance} wstETH`);
+  const wethRemainingWei = await tokenContracts.token0.balanceOf(signer.address);
+  const wethRemaining = ethers.formatUnits(wethRemainingWei, initialPosition.token0.decimals);
+  console.log(`[Test] ✓ Swapped to ${wstethBalance} wstETH, kept ${wethRemaining} WETH`);
 
-  // Calculate split: 40% to Aave, 30% to Morpho lending, 30% keep for later
-  const wstethForAaveWei = (wstethBalanceWei * 40n) / 100n;
-  const wstethForMorphoWei = (wstethBalanceWei * 30n) / 100n;
-  const wstethForAave = ethers.formatUnits(wstethForAaveWei, initialPosition.token1.decimals);
+  // Split: 60% wstETH to Morpho, 60% remaining WETH to Aave
+  const wstethForMorphoWei = (wstethBalanceWei * 60n) / 100n;
+  const wethForAaveWei = (wethRemainingWei * 60n) / 100n;
   const wstethForMorpho = ethers.formatUnits(wstethForMorphoWei, initialPosition.token1.decimals);
+  const wethForAave = ethers.formatUnits(wethForAaveWei, initialPosition.token0.decimals);
 
-  // 3b: Supply wstETH to Aave as collateral (explicitly use Aave provider)
-  console.log(`[Test] 3b: Supplying ${wstethForAave} wstETH to Aave...`);
+  // 3b: Supply WETH to Aave as collateral (token0 collateral → borrow token1)
+  // This matches bestLending.token1 = Aave
+  console.log(`[Test] 3b: Supplying ${wethForAave} WETH to Aave as collateral...`);
   const aaveProviderId = BEST_MARKETS.bestLending.token1.id; // aave:base:WETH:wstETH
   const aaveProvider = lendingProviderManager.providerMap[aaveProviderId];
   await aaveProvider.supplyCollateral({
-    signingSupplyTokenContract: tokenContracts.token1,
-    amount: wstethForAave,
-    assetDecimals: initialPosition.token1.decimals,
-    priceUsd: Number(initialPosition.token1.usdPrice),
-    tokenSymbol: initialPosition.token1.symbol,
+    signingSupplyTokenContract: tokenContracts.token0, // WETH
+    amount: wethForAave,
+    assetDecimals: initialPosition.token0.decimals,
+    priceUsd: Number(initialPosition.token0.usdPrice),
+    tokenSymbol: initialPosition.token0.symbol,
     approve: true,
   });
 
-  // 3c: Borrow WETH from Aave (50% of collateral value at trading LTV)
+  // 3c: Borrow wstETH from Aave (50% of collateral value at trading LTV)
   const aaveTradingLtv = BEST_MARKETS.bestLending.token1.tradingLtv;
-  const wstethValueUsd = parseFloat(wstethForAave) * Number(initialPosition.token1.usdPrice);
-  const maxBorrowUsd = wstethValueUsd * aaveTradingLtv * 0.5; // Use 50% of max to be safe
-  const wethToBorrow = Number((maxBorrowUsd / Number(initialPosition.token0.usdPrice)).toFixed(18));
+  const wethValueUsd = parseFloat(wethForAave) * Number(initialPosition.token0.usdPrice);
+  const maxBorrowUsd = wethValueUsd * aaveTradingLtv * 0.5; // Use 50% of max to be safe
+  const wstethToBorrow = Number((maxBorrowUsd / Number(initialPosition.token1.usdPrice)).toFixed(18));
 
-  console.log(`[Test] 3c: Borrowing ${wethToBorrow.toFixed(6)} WETH from Aave...`);
+  console.log(`[Test] 3c: Borrowing ${wstethToBorrow.toFixed(6)} wstETH from Aave...`);
   await aaveProvider.borrow({
-    borrowTokenContract: tokenContracts.token0,
-    amount: wethToBorrow.toFixed(18),
-    assetDecimals: initialPosition.token0.decimals,
-    tokenSymbol: initialPosition.token0.symbol,
-    priceUsd: Number(initialPosition.token0.usdPrice),
+    borrowTokenContract: tokenContracts.token1, // wstETH
+    amount: wstethToBorrow.toFixed(18),
+    assetDecimals: initialPosition.token1.decimals,
+    tokenSymbol: initialPosition.token1.symbol,
+    priceUsd: Number(initialPosition.token1.usdPrice),
   });
 
-  // 3d: Supply wstETH to Morpho lending market as collateral (explicitly use Morpho provider)
+  // 3d: Supply wstETH to Morpho lending market as collateral (token1 collateral → borrow token0)
+  // This matches bestLending.token0 = Morpho
   console.log(`[Test] 3d: Supplying ${wstethForMorpho} wstETH to Morpho lending...`);
   const morphoLendingProviderId = BEST_MARKETS.bestLending.token0.id; // morpho lending market
   const morphoLendingProvider = lendingProviderManager.providerMap[morphoLendingProviderId];
@@ -261,6 +260,8 @@ async function testMultiMarketError() {
     userAddress: signer.address,
     lendingProviderManager,
   });
+  // Update totalPosition with full data including wallet for determinePosition
+  lendingProviderManager.totalPosition = setupPosition;
 
   console.log("[Test] Aggregated position after setup:");
   console.log(`  Token0 (WETH): collateral=${setupPosition.token0.collateral}, debt=${setupPosition.token0.debt}, asset=${setupPosition.token0.asset}, wallet=${setupPosition.token0.wallet}`);
@@ -289,10 +290,9 @@ async function testMultiMarketError() {
   }
 
   const detectedPosition = determinePosition(
-    setupPosition,
+    lendingProviderManager,
     BEST_MARKETS.bestLending.token0.targetLtv,
-    BEST_MARKETS.bestLending.token1.targetLtv,
-    lendingProviderManager
+    BEST_MARKETS.bestLending.token1.targetLtv
   );
 
   console.log(`\n[Test] Detected position enum: ${detectedPosition}`);
@@ -361,8 +361,14 @@ async function testMultiMarketError() {
       approveToken: true,
       signalPrice: null,
       checkPosition: async () => {
-        await lendingProviderManager.checkProtocolPosition();
-        return lendingProviderManager.totalPosition;
+        // Use full checkPosition with wallet data and on-chain protocol positions
+        const pos = await checkPosition({
+          tokenContracts,
+          userAddress: signer.address,
+          lendingProviderManager,
+        });
+        lendingProviderManager.totalPosition = pos;
+        return pos;
       },
       determinePosition: () =>
         determinePosition(
@@ -407,6 +413,8 @@ async function testMultiMarketError() {
     userAddress: signer.address,
     lendingProviderManager,
   });
+  // Update totalPosition with full data including wallet for determinePosition
+  lendingProviderManager.totalPosition = finalPosition;
 
   console.log("[Test] Final aggregated position:");
   console.log(`  Token0 (WETH): collateral=${finalPosition.token0.collateral}, debt=${finalPosition.token0.debt}, asset=${finalPosition.token0.asset}, wallet=${finalPosition.token0.wallet}`);
@@ -438,10 +446,9 @@ async function testMultiMarketError() {
   }
 
   const finalPositionEnum = determinePosition(
-    finalPosition,
+    lendingProviderManager,
     BEST_MARKETS.bestLending.token0.targetLtv,
-    BEST_MARKETS.bestLending.token1.targetLtv,
-    lendingProviderManager
+    BEST_MARKETS.bestLending.token1.targetLtv
   );
 
   console.log(`\n[Test] Final position enum: ${finalPositionEnum}`);
@@ -459,7 +466,14 @@ async function testMultiMarketError() {
 }
 
 // Run test
-testMultiMarketError().catch((error) => {
-  console.error("\n[Test] Error:", error);
-  process.exit(1);
-});
+testMultiMarketError()
+  .then(() => {
+    console.log("\n[Result] ✓ PASS: Multi-market error test completed successfully");
+    process.exit(0);
+  })
+  .catch((error) => {
+    const isSetupError = error instanceof SetupError;
+    const errorType = isSetupError ? "SETUP" : "TEST";
+    console.error(`\n[Result] ✗ FAIL: [${errorType}] ${error.message}`);
+    process.exit(1);
+  });
