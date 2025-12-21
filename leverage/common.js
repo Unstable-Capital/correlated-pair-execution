@@ -1180,13 +1180,17 @@ export async function fixBothDebtBothCollateral({
       const unwantedWithdrawAmount = unwantedWithdrawUsd / unwantedCollateralPriceUsd;
 
       if (unwantedWithdrawAmount > 0) {
-        console.log(`[FixBothDebtBothCollateral] Withdrawing ${unwantedWithdrawAmount.toFixed(6)} ${unwantedCollateralToken.symbol} (unwanted collateral)...`);
+        // Use "max" if withdrawing >= collateral (collateral compounds by block)
+        const useMax = unwantedWithdrawAmount >= unwantedCollateral;
+        // Use full precision string for amount (toFixed with asset decimals)
+        const withdrawAmountStr = useMax ? "max" : unwantedWithdrawAmount.toFixed(unwantedCollateralToken.decimals);
+        console.log(`[FixBothDebtBothCollateral] Withdrawing ${useMax ? "max" : unwantedWithdrawAmount.toFixed(6)} ${unwantedCollateralToken.symbol} (unwanted collateral)...`);
 
         const withdrawHash = await lendingProviderManager.withdrawCollateral(
           wantedCollateralSlot,
           {
             withdrawTokenContract: unwantedCollateralContract,
-            amount: unwantedWithdrawAmount >= unwantedCollateral ? "max" : unwantedWithdrawAmount.toFixed(6),
+            amount: withdrawAmountStr,
             assetDecimals: unwantedCollateralToken.decimals,
             priceUsd: unwantedCollateralPriceUsd,
             tokenSymbol: unwantedCollateralToken.symbol,
@@ -1204,14 +1208,20 @@ export async function fixBothDebtBothCollateral({
       const wantedWithdrawUsd = Math.min(remainingExcessUsd / wantedLtv * wantedLtv, wantedCollateralUsd);
       const wantedWithdrawAmount = wantedWithdrawUsd / wantedCollateralPriceUsd;
 
-      if (wantedWithdrawAmount > 0) {
-        console.log(`[FixBothDebtBothCollateral] Also withdrawing ${wantedWithdrawAmount.toFixed(6)} ${wantedCollateralToken.symbol} (wanted collateral)...`);
+      // Minimum amount that won't round to 0 wei (1 wei = 10^-decimals)
+      const minWantedWithdrawAmount = 1 / Math.pow(10, wantedCollateralToken.decimals);
+      if (wantedWithdrawAmount >= minWantedWithdrawAmount) {
+        // Use "max" if withdrawing >= collateral (collateral compounds by block)
+        const useMax = wantedWithdrawAmount >= wantedCollateral;
+        // Use full precision string for amount (toFixed with asset decimals)
+        const withdrawAmountStr = useMax ? "max" : wantedWithdrawAmount.toFixed(wantedCollateralToken.decimals);
+        console.log(`[FixBothDebtBothCollateral] Also withdrawing ${useMax ? "max" : wantedWithdrawAmount.toFixed(6)} ${wantedCollateralToken.symbol} (wanted collateral)...`);
 
         const withdrawHash = await lendingProviderManager.withdrawCollateral(
           unwantedDebtSlot,
           {
             withdrawTokenContract: wantedCollateralContract,
-            amount: wantedWithdrawAmount >= wantedCollateral ? "max" : wantedWithdrawAmount.toFixed(6),
+            amount: withdrawAmountStr,
             assetDecimals: wantedCollateralToken.decimals,
             priceUsd: wantedCollateralPriceUsd,
             tokenSymbol: wantedCollateralToken.symbol,

@@ -7,7 +7,7 @@ import { checkPosition, buildSigningWallet } from "../../../services/utils.js";
 import { determinePosition, determineAction, Signal, Position } from "../../../services/meanRevertSignal.js";
 import { executeAction } from "../../../services/actionExecutor.js";
 import { executeSwap, TradeDirection } from "../../../aggregator/swapUtils.js";
-import { initializeTestPosition, SetupError } from "./setupHelpers.js";
+import { cleanupAllPositions, CleanupError } from "./setupHelpers.js";
 import { TokenPair } from "../../../config/tokenPair.js";
 
 const CHAIN = "arbitrum";
@@ -150,8 +150,8 @@ async function testSingleMarketErrors(filter = null) {
       testResults.push({ position: errorPosition, success: true, ...result });
       console.log(`\n[Result] ✓ PASS: ${errorPosition} → ${result.finalPosition}`);
     } catch (error) {
-      const isSetupError = error instanceof SetupError;
-      const errorType = isSetupError ? "SETUP" : "TEST";
+      const isCleanupError = error instanceof CleanupError;
+      const errorType = isCleanupError ? "CLEANUP" : "TEST";
       console.error(`\n[Result] ✗ FAIL: ${errorPosition} [${errorType}] ${error.message}`);
       testResults.push({
         position: errorPosition,
@@ -243,7 +243,7 @@ async function testSingleErrorPosition({
 }) {
   // Step 1: Initialize to clean state
   console.log("\n[Test] Initializing to clean state...");
-  const initialPosition = await initializeTestPosition({
+  const initialPosition = await cleanupAllPositions({
     tokenContracts,
     tokenPair,
     userAddress: signer.address,
