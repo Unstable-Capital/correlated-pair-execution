@@ -345,7 +345,7 @@ Examples:
       console.error(`[Main] Missing Uniswap Subgraph URL for chain ${chain}`);
       process.exit(1);
     }
-    if (!address[chain]?.aave?.poolProxy) {
+    if (!address[chain] || !address[chain].aave || !address[chain].aave.poolProxy) {
       console.error(`[Main] Missing Aave pool proxy address for chain ${chain}`);
       process.exit(1);
     }

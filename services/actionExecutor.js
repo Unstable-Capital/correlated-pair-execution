@@ -187,13 +187,18 @@ export async function executeAction({
       const token0WalletBalanceHuman = ethers.formatUnits(token0Balance, token0.decimals);
       const totalPos = lendingProviderManager.totalPosition;
 
+      // Validate price data is available
+      if (!totalPos || !totalPos.token0 || totalPos.token0.usdPrice == null) {
+        throw new Error('[Action Executor] Missing token0 price data for supply operation');
+      }
+
       const supply0Hash = await lendingProviderManager.supply(
         Market.TOKEN0,
         {
           amount: token0WalletBalanceHuman,
           assetDecimals: token0.decimals,
           tokenSymbol: token0.symbol,
-          priceUsd: Number(totalPos.token0?.usdPrice || 0),
+          priceUsd: Number(totalPos.token0.usdPrice),
           receiver: signer.address,
           approve: approveToken === true
         }
@@ -223,13 +228,18 @@ export async function executeAction({
       const token1WalletBalanceHuman = ethers.formatUnits(token1Balance, token1.decimals);
       const totalPos = lendingProviderManager.totalPosition;
 
+      // Validate price data is available
+      if (!totalPos || !totalPos.token1 || totalPos.token1.usdPrice == null) {
+        throw new Error('[Action Executor] Missing token1 price data for supply operation');
+      }
+
       const supply1Hash = await lendingProviderManager.supply(
         Market.TOKEN1,
         {
           amount: token1WalletBalanceHuman,
           assetDecimals: token1.decimals,
           tokenSymbol: token1.symbol,
-          priceUsd: Number(totalPos.token1?.usdPrice || 0),
+          priceUsd: Number(totalPos.token1.usdPrice),
           receiver: signer.address,
           approve: approveToken === true
         }
@@ -252,6 +262,11 @@ export async function executeAction({
       const token0 = tokenPair.get('token0');
       const totalPos = lendingProviderManager.totalPosition;
 
+      // Validate price data is available
+      if (!totalPos || !totalPos.token0 || totalPos.token0.usdPrice == null) {
+        throw new Error('[Action Executor] Missing token0 price data for withdraw operation');
+      }
+
       const withdraw0Hash = await lendingProviderManager.withdraw(
         Market.TOKEN0,
         {
@@ -260,7 +275,7 @@ export async function executeAction({
           sharesAmount: "max",
           assetDecimals: token0.decimals,
           tokenSymbol: token0.symbol,
-          priceUsd: Number(totalPos.token0?.usdPrice || 0)
+          priceUsd: Number(totalPos.token0.usdPrice)
         }
       );
 
@@ -281,6 +296,11 @@ export async function executeAction({
       const token1 = tokenPair.get('token1');
       const totalPos = lendingProviderManager.totalPosition;
 
+      // Validate price data is available
+      if (!totalPos || !totalPos.token1 || totalPos.token1.usdPrice == null) {
+        throw new Error('[Action Executor] Missing token1 price data for withdraw operation');
+      }
+
       const withdraw1Hash = await lendingProviderManager.withdraw(
         Market.TOKEN1,
         {
@@ -289,7 +309,7 @@ export async function executeAction({
           sharesAmount: "max",
           assetDecimals: token1.decimals,
           tokenSymbol: token1.symbol,
-          priceUsd: Number(totalPos.token1?.usdPrice || 0)
+          priceUsd: Number(totalPos.token1.usdPrice)
         }
       );
 

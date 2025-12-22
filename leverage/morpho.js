@@ -608,7 +608,12 @@ export async function loadMorphoVaults(assetAddress, chain) {
   try {
     const variables = { asset: [normalizedAsset], chainIds: [numericChainId] };
     const resp = await request(BLUE_API_URL, vaultsByAssetQuery, variables);
-    const vaults = resp?.vaults?.items ?? [];
+
+    if (!resp || !resp.vaults) {
+      console.log(`[${context}] No vault data returned from API for asset ${assetAddress} on ${chain}`);
+      return [];
+    }
+    const vaults = resp.vaults.items || [];
 
     if (!vaults.length) {
       console.log(
@@ -701,7 +706,12 @@ export async function loadMorphoPools(collateralAddress, loanAddress, chain) {
   const { markets } = await apiSdk.getWhitelistedMarketIds({
     chainId: numericChainId,
   });
-  const marketIds = markets.items?.map((m) => m.uniqueKey) ?? [];
+
+  if (!markets || !markets.items) {
+    console.log(`[Morpho] No whitelisted markets returned from API`);
+    return [];
+  }
+  const marketIds = markets.items.map((m) => m.uniqueKey);
 
   // 2) fetch metadata (symbols, decimals, prices) for a subset
   const { markets: meta } = await apiSdk.getMarketsAssets({
@@ -709,14 +719,25 @@ export async function loadMorphoPools(collateralAddress, loanAddress, chain) {
     marketIds,
   });
 
+  if (!meta || !meta.items) {
+    console.log(`[Morpho] No market metadata returned from API`);
+    return [];
+  }
+
   const normalizedCollateral = normalizeAddress(collateralAddress);
   const normalizedLoan = normalizeAddress(loanAddress);
-  const filteredMarkets =
-    meta.items?.filter((market) => {
-      const collateral = normalizeAddress(market.collateralAsset?.address);
-      const loan = normalizeAddress(market.loanAsset.address);
-      return collateral === normalizedCollateral && loan === normalizedLoan;
-    }) ?? [];
+  const filteredMarkets = meta.items.filter((market) => {
+    // Skip markets with missing collateral asset data
+    if (!market.collateralAsset || !market.collateralAsset.address) {
+      return false;
+    }
+    if (!market.loanAsset || !market.loanAsset.address) {
+      return false;
+    }
+    const collateral = normalizeAddress(market.collateralAsset.address);
+    const loan = normalizeAddress(market.loanAsset.address);
+    return collateral === normalizedCollateral && loan === normalizedLoan;
+  });
 
   if (filteredMarkets.length === 0) {
     console.log(

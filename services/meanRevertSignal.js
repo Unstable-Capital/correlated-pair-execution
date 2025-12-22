@@ -724,10 +724,15 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
     position = determinePosition(lendingProviderManager, token0TargetLTV, token1TargetLTV);
     const signal = determineSignal(thresholdHigh, thresholdLow, mu, currentValue);
 
+    // Validate position data has required wallet fields
+    if (!positionData.token0 || !positionData.token1) {
+      throw new Error('[Mean Revert] Position data missing token0 or token1');
+    }
+
     // Get wallet position for determineAction
     const walletPosition = {
-      token0: { wallet: positionData.token0?.wallet || 0 },
-      token1: { wallet: positionData.token1?.wallet || 0 }
+      token0: { wallet: positionData.token0.wallet ?? 0 },
+      token1: { wallet: positionData.token1.wallet ?? 0 }
     };
 
     const action = determineAction(position, signal, lendingProviderManager, walletPosition);

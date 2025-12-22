@@ -79,18 +79,18 @@ export async function cleanupAllPositions({
     await provider.fetchPosition({ tokenContracts, userAddress });
     const pos = provider.position;
 
-    if (!pos) {
+    if (!pos || !pos.token0 || !pos.token1) {
       console.log(`[Cleanup] Provider ${providerId}: No position data, skipping`);
       continue;
     }
 
     // Check if this provider has any position
-    const token0Collateral = parseFloat(pos.token0?.collateral || 0);
-    const token0Debt = parseFloat(pos.token0?.debt || 0);
-    const token0Asset = parseFloat(pos.token0?.asset || 0);
-    const token1Collateral = parseFloat(pos.token1?.collateral || 0);
-    const token1Debt = parseFloat(pos.token1?.debt || 0);
-    const token1Asset = parseFloat(pos.token1?.asset || 0);
+    const token0Collateral = parseFloat(pos.token0.collateral ?? 0);
+    const token0Debt = parseFloat(pos.token0.debt ?? 0);
+    const token0Asset = parseFloat(pos.token0.asset ?? 0);
+    const token1Collateral = parseFloat(pos.token1.collateral ?? 0);
+    const token1Debt = parseFloat(pos.token1.debt ?? 0);
+    const token1Asset = parseFloat(pos.token1.asset ?? 0);
 
     const hasPosition = token0Collateral > 0 || token0Debt > 0 || token0Asset > 0 ||
                         token1Collateral > 0 || token1Debt > 0 || token1Asset > 0;
@@ -111,6 +111,9 @@ export async function cleanupAllPositions({
     try {
       // Step 2a: Withdraw from earning vaults first
       if (isEarningProvider && token0Asset > 0) {
+        if (pos.token0.usdPrice == null) {
+          throw new CleanupError(`[Cleanup] Provider ${providerId}: Missing token0 price data for withdrawal`);
+        }
         console.log(`[Cleanup] Withdrawing ${token0Asset} token0 from earning vault...`);
         await provider.withdraw({
           receiver: userAddress,
@@ -118,12 +121,15 @@ export async function cleanupAllPositions({
           sharesAmount: "max",
           assetDecimals: tokenPair.get('token0').decimals,
           tokenSymbol: tokenPair.get('token0').symbol,
-          priceUsd: Number(pos.token0?.usdPrice || 0),
+          priceUsd: Number(pos.token0.usdPrice),
         });
         console.log(`[Cleanup] ✓ Withdrew token0 from earning vault`);
       }
 
       if (isEarningProvider && token1Asset > 0) {
+        if (pos.token1.usdPrice == null) {
+          throw new CleanupError(`[Cleanup] Provider ${providerId}: Missing token1 price data for withdrawal`);
+        }
         console.log(`[Cleanup] Withdrawing ${token1Asset} token1 from earning vault...`);
         await provider.withdraw({
           receiver: userAddress,
@@ -131,7 +137,7 @@ export async function cleanupAllPositions({
           sharesAmount: "max",
           assetDecimals: tokenPair.get('token1').decimals,
           tokenSymbol: tokenPair.get('token1').symbol,
-          priceUsd: Number(pos.token1?.usdPrice || 0),
+          priceUsd: Number(pos.token1.usdPrice),
         });
         console.log(`[Cleanup] ✓ Withdrew token1 from earning vault`);
       }
@@ -254,12 +260,21 @@ async function cleanupProviderLendingPosition({
     await provider.fetchPosition({ tokenContracts, userAddress });
     const pos = provider.position;
 
-    const token0Collateral = parseFloat(pos.token0?.collateral || 0);
-    const token0Debt = parseFloat(pos.token0?.debt || 0);
-    const token1Collateral = parseFloat(pos.token1?.collateral || 0);
-    const token1Debt = parseFloat(pos.token1?.debt || 0);
-    const token0Price = parseFloat(pos.token0?.usdPrice || 0);
-    const token1Price = parseFloat(pos.token1?.usdPrice || 0);
+    if (!pos || !pos.token0 || !pos.token1) {
+      throw new Error(`[Cleanup] Provider ${providerId}: Invalid position structure after fetch`);
+    }
+
+    const token0Collateral = parseFloat(pos.token0.collateral ?? 0);
+    const token0Debt = parseFloat(pos.token0.debt ?? 0);
+    const token1Collateral = parseFloat(pos.token1.collateral ?? 0);
+    const token1Debt = parseFloat(pos.token1.debt ?? 0);
+
+    // Price data is required for cleanup operations
+    if (pos.token0.usdPrice == null || pos.token1.usdPrice == null) {
+      throw new Error(`[Cleanup] Provider ${providerId}: Missing price data for cleanup`);
+    }
+    const token0Price = parseFloat(pos.token0.usdPrice);
+    const token1Price = parseFloat(pos.token1.usdPrice);
 
     // Check if clean
     if (token0Collateral === 0 && token0Debt === 0 && token1Collateral === 0 && token1Debt === 0) {

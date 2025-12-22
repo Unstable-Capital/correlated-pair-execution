@@ -116,8 +116,11 @@ async function testMultiMarketError() {
   });
 
   // Verify clean state (exact zero checks)
-  const token0Price = Number(initialPosition.token0.usdPrice) || 0;
-  const token1Price = Number(initialPosition.token1.usdPrice) || 0;
+  if (initialPosition.token0.usdPrice == null || initialPosition.token1.usdPrice == null) {
+    throw new Error("[Test] Missing price data in initial position - cannot proceed with test");
+  }
+  const token0Price = Number(initialPosition.token0.usdPrice);
+  const token1Price = Number(initialPosition.token1.usdPrice);
 
   const isClean =
     parseFloat(initialPosition.token0.collateral) === 0 &&
