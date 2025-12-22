@@ -8,6 +8,10 @@ import { logTrade } from "../services/logger.js";
 
 const RAY = 1e27;
 
+// Gas buffer multiplier for Aave pool operations
+// Aave uses proxy/delegate call patterns that can cause gas estimation to be inaccurate
+const AAVE_GAS_BUFFER_MULTIPLIER = 1.3;
+
 /**
  * Initialize Aave contracts for a given pool proxy address
  * @param {string} poolProxyAddress - Aave pool proxy address
@@ -185,7 +189,12 @@ export async function aaveSupply({
     // Step 2: Supply tokens to Aave
     console.log('[Aave Supply] Supplying tokens to Aave...');
     const signerAddress = signingAavePool.runner.address;
-    const supplyTx = await signingAavePool.supply(signingSupplyTokenContract.target, amountInWei, signerAddress, referralCode);
+
+    // Estimate gas with buffer for Aave's proxy pattern
+    const estimatedGas = await signingAavePool.supply.estimateGas(signingSupplyTokenContract.target, amountInWei, signerAddress, referralCode);
+    const gasLimit = Math.ceil(Number(estimatedGas) * AAVE_GAS_BUFFER_MULTIPLIER);
+
+    const supplyTx = await signingAavePool.supply(signingSupplyTokenContract.target, amountInWei, signerAddress, referralCode, { gasLimit });
     console.log('[Aave Supply] Supply transaction sent:', supplyTx.hash);
 
     // Wait for supply confirmation
@@ -246,20 +255,37 @@ export async function aaveWithdraw({
   
   console.log(`[Aave Withdraw] Withdrawing to: ${withdrawTo}`);
 
-  // Debug: Log actual values being passed to withdraw
-  const tokenAddress = withdrawTokenContract?.target || withdrawTokenContract?.address;
-  console.log(`[Aave Withdraw] Token address: ${tokenAddress}`);
-  console.log(`[Aave Withdraw] Pool address: ${signingAavePool?.target || signingAavePool?.address}`);
-
+  // Validate required contract parameters
+  if (!withdrawTokenContract) {
+    throw new Error('[Aave Withdraw] withdrawTokenContract is required');
+  }
+  const tokenAddress = withdrawTokenContract.target || withdrawTokenContract.address;
   if (!tokenAddress) {
     throw new Error('[Aave Withdraw] withdrawTokenContract has no .target or .address property');
   }
+
+  if (!signingAavePool) {
+    throw new Error('[Aave Withdraw] signingAavePool is required');
+  }
+  const poolAddress = signingAavePool.target || signingAavePool.address;
+  if (!poolAddress) {
+    throw new Error('[Aave Withdraw] signingAavePool has no .target or .address property');
+  }
+
+  // Debug: Log actual values being passed to withdraw
+  console.log(`[Aave Withdraw] Token address: ${tokenAddress}`);
+  console.log(`[Aave Withdraw] Pool address: ${poolAddress}`);
 
   let lastHash = '';
   try {
     // Withdraw tokens from Aave (no approval needed for withdrawals)
     console.log('[Aave Withdraw] Withdrawing tokens from Aave...');
-    const withdrawTx = await signingAavePool.withdraw(tokenAddress, amountInWei, withdrawTo);
+
+    // Estimate gas with buffer for Aave's proxy pattern
+    const estimatedGas = await signingAavePool.withdraw.estimateGas(tokenAddress, amountInWei, withdrawTo);
+    const gasLimit = Math.ceil(Number(estimatedGas) * AAVE_GAS_BUFFER_MULTIPLIER);
+
+    const withdrawTx = await signingAavePool.withdraw(tokenAddress, amountInWei, withdrawTo, { gasLimit });
     console.log('[Aave Withdraw] Withdraw transaction sent:', withdrawTx.hash);
     
     // Wait for withdrawal confirmation
@@ -322,7 +348,12 @@ export async function aaveBorrow({
   try {
     // Borrow tokens from Aave (no approval needed for borrowing)
     console.log('[Aave Borrow] Borrowing tokens from Aave...');
-    const borrowTx = await signingAavePool.borrow(borrowTokenContract.target, amountInWei, interestRateMode, referralCode, borrowOnBehalfOf);
+
+    // Estimate gas with buffer for Aave's proxy pattern
+    const estimatedGas = await signingAavePool.borrow.estimateGas(borrowTokenContract.target, amountInWei, interestRateMode, referralCode, borrowOnBehalfOf);
+    const gasLimit = Math.ceil(Number(estimatedGas) * AAVE_GAS_BUFFER_MULTIPLIER);
+
+    const borrowTx = await signingAavePool.borrow(borrowTokenContract.target, amountInWei, interestRateMode, referralCode, borrowOnBehalfOf, { gasLimit });
     console.log('[Aave Borrow] Borrow transaction sent:', borrowTx.hash);
     
     // Wait for borrow confirmation
@@ -406,7 +437,12 @@ export async function aaveRepay({
 
     // Now execute the repayment
     console.log('[Aave Repay] Executing repayment...');
-    const repayTx = await signingAavePool.repay(signingRepayTokenContract.target, amountInWei, interestRateMode, repayOnBehalfOf);
+
+    // Estimate gas with buffer for Aave's proxy pattern
+    const estimatedGas = await signingAavePool.repay.estimateGas(signingRepayTokenContract.target, amountInWei, interestRateMode, repayOnBehalfOf);
+    const gasLimit = Math.ceil(Number(estimatedGas) * AAVE_GAS_BUFFER_MULTIPLIER);
+
+    const repayTx = await signingAavePool.repay(signingRepayTokenContract.target, amountInWei, interestRateMode, repayOnBehalfOf, { gasLimit });
     console.log('[Aave Repay] Repay transaction sent:', repayTx.hash);
     
     // Wait for repay confirmation

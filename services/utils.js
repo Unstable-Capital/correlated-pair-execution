@@ -109,6 +109,12 @@ export async function checkPosition({ tokenContracts, userAddress, lendingProvid
     // Aggregate provider and wallet positions
     // Position by provider is stored in the `lendingProviderManager.providerMap`
     const total = lendingProviderManager.totalPosition;
+
+    // Validate totalPosition has required structure
+    if (!total || !total.token0 || !total.token1) {
+      throw new Error('[Position Check] Invalid totalPosition structure from LendingProviderManager');
+    }
+
     position.token0.collateral = Number(total.token0.collateral);
     position.token0.debt = Number(total.token0.debt);
     position.token0.asset = Number(total.token0.asset);

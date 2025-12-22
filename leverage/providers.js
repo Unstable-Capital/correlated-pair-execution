@@ -587,9 +587,12 @@ class MorphoLendingProvider extends BaseProvider {
     const collateralAmount = ethers.formatUnits(collateralWei, collateralDecimals);
     const debtAmount = ethers.formatUnits(borrowAssetsWei, loanDecimals);
 
-    // Use pre-fetched prices
-    const token0Usd = prices?.token0Usd ?? "0";
-    const token1Usd = prices?.token1Usd ?? "0";
+    // Validate pre-fetched prices - required for accurate position calculation
+    if (!prices || prices.token0Usd == null || prices.token1Usd == null) {
+      throw new Error(`[Morpho Lending] Missing required price data for onchain position fetch: ${JSON.stringify(prices)}`);
+    }
+    const token0Usd = prices.token0Usd;
+    const token1Usd = prices.token1Usd;
 
     const token0Collateral = this.collateralSlot === "token0" ? collateralAmount : "0";
     const token0Debt = loanSlot === "token0" ? debtAmount : "0";
@@ -843,14 +846,33 @@ class MorphoEarningProvider extends BaseProvider {
       assetsWei = await this.signingVaultContract.convertToAssets(sharesBI);
     }
 
-    const assetInfo = this.vault?.asset || {};
-    const decimals = assetInfo.decimals ?? 18;
+    // Validate vault metadata is available
+    if (!this.vault || !this.vault.asset) {
+      throw new Error("[Morpho Earning] Vault asset metadata missing for onchain position fetch");
+    }
+    const assetInfo = this.vault.asset;
+    if (assetInfo.decimals == null) {
+      throw new Error("[Morpho Earning] Asset decimals missing in vault metadata");
+    }
+    const decimals = assetInfo.decimals;
     const asset = ethers.formatUnits(assetsWei, decimals);
 
-    // Use pre-fetched price for the asset slot
-    const usdPrice = this.assetSlot === "token0" ? (prices?.token0Usd ?? "0") : (prices?.token1Usd ?? "0");
+    // Validate pre-fetched prices - required for accurate position calculation
+    if (!prices) {
+      throw new Error("[Morpho Earning] Missing required price data for onchain position fetch");
+    }
+    const priceValue = this.assetSlot === "token0" ? prices.token0Usd : prices.token1Usd;
+    if (priceValue == null) {
+      throw new Error(`[Morpho Earning] Missing price for ${this.assetSlot} in onchain position fetch`);
+    }
+    const usdPrice = priceValue;
     const usdNet = (Number(asset) * Number(usdPrice)).toString();
-    const symbol = assetInfo.symbol || this.assetSymbol || this.assetSlot;
+
+    // Symbol should be available from vault metadata
+    if (!assetInfo.symbol && !this.assetSymbol) {
+      throw new Error("[Morpho Earning] Asset symbol missing in vault metadata");
+    }
+    const symbol = assetInfo.symbol || this.assetSymbol;
 
     logProviderTokenPosition(this.id, symbol, {
       usdPrice,

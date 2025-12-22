@@ -20,11 +20,19 @@ export class Executor extends EventEmitter {
   constructor(swaps, lido, signalFn, config) {
     super();
     this.config = config;
+
+    // Validate required config
+    if (!config || config.binSize == null) {
+      throw new Error('[Executor] config.binSize is required');
+    }
+
     this.binSize = this.config.binSize; // initialized as a separate instance variable for easy reference
     this.binSizeMs = this.binSize * 1000;
-    this.binOffsetSec = Number(this.config.binOffsetSec || 0) % this.binSize;
+    // binOffsetSec defaults to 0 if not provided (optional config)
+    this.binOffsetSec = Number(this.config.binOffsetSec ?? 0) % this.binSize;
     this.requireLido = this.config.requireLido;
-    this.queueName = String(this.config.queueName || 'runSignal');
+    // queueName defaults to 'runSignal' if not provided (optional config)
+    this.queueName = String(this.config.queueName ?? 'runSignal');
     
     console.log(
       `[Executor] Initializing with ${swaps.length} swaps and ${lido.length} Lido records. Lido required: ${this.requireLido}`
