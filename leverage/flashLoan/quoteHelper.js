@@ -1,0 +1,200 @@
+/**
+ * Flash Loan Quote Helper
+ *
+ * Provides optimized swap quotes for flash loan execution.
+ * Integrates with existing aggregator infrastructure to compare quotes
+ * across multiple DEX aggregators and returns contract-consumable data.
+ */
+
+import { ethers } from 'ethers';
+import { getComparedQuotes } from '../../aggregator/swapUtils.js';
+
+/**
+ * @typedef {Object} SwapQuote
+ * @property {string} protocol - Aggregator protocol name
+ * @property {string} amountReturned - Expected output amount (wei string)
+ * @property {string} minOutputAmount - Minimum output with slippage (wei string)
+ * @property {string} routerAddress - DEX aggregator router address
+ * @property {string} calldata - Encoded swap calldata for contract
+ * @property {number} estimatedGas - Estimated gas for swap
+ * @property {number} slippage - Slippage used for this quote
+ * @property {Object} rawQuote - Raw quote data from aggregator
+ */
+
+/**
+ * @typedef {Object} OptimizedQuoteResult
+ * @property {SwapQuote} best - Best quote by net value
+ * @property {SwapQuote[]} all - All valid quotes sorted by net value
+ * @property {Object} meta - Quote metadata
+ */
+
+/**
+ * Get optimized swap quote for flash loan execution
+ *
+ * Compares quotes across multiple aggregators and returns the best one
+ * with contract-consumable calldata.
+ *
+ * @param {Object} params
+ * @param {string} params.chain - Chain name (e.g., 'base', 'arbitrum')
+ * @param {string} params.fromToken - Input token address
+ * @param {string} params.toToken - Output token address
+ * @param {string} params.amount - Input amount in wei
+ * @param {string} params.recipient - Address that will receive swap output (flash loan contract)
+ * @param {string[]} [params.protocols=null] - Specific protocols to use, or null for all
+ * @param {number} [params.slippage=null] - Override slippage (percent), or null for adaptive
+ * @param {import('ethers').Provider} [params.provider=null] - Provider for gas price lookup
+ * @param {Object} [params.meta={}] - Token metadata for USD calculations
+ * @returns {Promise<OptimizedQuoteResult>}
+ */
+export async function getOptimizedQuote({
+  chain,
+  fromToken,
+  toToken,
+  amount,
+  recipient,
+  protocols = null,
+  slippage = null,
+  provider = null,
+  meta = {}
+}) {
+  console.log(`[FlashLoan Quote] Getting optimized quote for ${amount} wei ${fromToken} → ${toToken} on ${chain}`);
+
+  // Use shared quote comparison logic
+  const { quotes, gasPrice, nativeTokenPriceUsd } = await getComparedQuotes({
+    chain,
+    fromToken,
+    toToken,
+    amount,
+    userAddress: recipient,
+    provider,
+    protocols,
+    slippage,
+    meta,
+    logComparison: false // We'll log our own format
+  });
+
+  // Transform quotes to flash-loan-specific format with calldata
+  const flashLoanQuotes = quotes
+    .filter(q => q.quote?.rawQuote?.data) // Must have calldata
+    .map(q => {
+      const slippageBps = Math.floor(q.quotedSlippage * 100);
+      const minOutputAmount = q.amountReturned * BigInt(10000 - slippageBps) / BigInt(10000);
+
+      // For swap target, use routerAddress (not tokenApprovalAddress which is for approvals)
+      // Different aggregators structure this differently:
+      // - Odos: rawQuote.transaction.to
+      // - Paraswap: rawQuote.to (tokenApprovalAddress is separate transfer proxy!)
+      // - Kyberswap: rawQuote.routerAddress
+      const swapTarget = q.quote.routerAddress
+        || q.quote.rawQuote.to
+        || q.quote.rawQuote.transaction?.to
+        || q.quote.rawQuote.routerAddress;
+
+      return {
+        protocol: q.protocol,
+        amountReturned: q.amountReturned.toString(),
+        minOutputAmount: minOutputAmount.toString(),
+        routerAddress: swapTarget,
+        calldata: q.quote.rawQuote.data || q.quote.rawQuote.transaction?.data,
+        estimatedGas: Number(q.estimatedGas),
+        gasCostWei: q.gasCostWei,
+        slippage: q.quotedSlippage,
+        outputValueUsd: q.outputValueUsd,
+        gasCostUsd: q.gasCostUsd,
+        netValueUsd: q.netValueUsd,
+        rawQuote: q.quote.rawQuote
+      };
+    });
+
+  if (flashLoanQuotes.length === 0) {
+    throw new Error('No valid quotes with calldata received from any adapter');
+  }
+
+  // Log comparison
+  _logQuoteComparison(flashLoanQuotes, meta);
+
+  return {
+    best: flashLoanQuotes[0],
+    all: flashLoanQuotes,
+    meta: {
+      chain,
+      fromToken,
+      toToken,
+      amount,
+      recipient,
+      gasPrice: gasPrice.toString(),
+      nativeTokenPriceUsd,
+      timestamp: Date.now()
+    }
+  };
+}
+
+/**
+ * Get contract-ready swap parameters from a quote
+ *
+ * @param {SwapQuote} quote - Quote from getOptimizedQuote
+ * @returns {Object} Parameters ready for contract call
+ */
+export function getContractSwapParams(quote) {
+  return {
+    swapTarget: quote.routerAddress,
+    swapCalldata: quote.calldata,
+    minOutputAmount: quote.minOutputAmount
+  };
+}
+
+/**
+ * Encode Morpho market parameters for contract
+ *
+ * @param {Object} params
+ * @param {string} params.loanToken - Loan token address
+ * @param {string} params.collateralToken - Collateral token address
+ * @param {string} params.oracle - Oracle address
+ * @param {string} params.irm - Interest rate model address
+ * @param {string} params.lltv - LLTV in wei (e.g., "860000000000000000" for 86%)
+ * @returns {string} ABI-encoded market params
+ */
+export function encodeMorphoMarketParams({ loanToken, collateralToken, oracle, irm, lltv }) {
+  const abiCoder = ethers.AbiCoder.defaultAbiCoder();
+  return abiCoder.encode(
+    ['tuple(address,address,address,address,uint256)'],
+    [[loanToken, collateralToken, oracle, irm, lltv]]
+  );
+}
+
+// ============================================================
+// INTERNAL HELPERS
+// ============================================================
+
+function _logQuoteComparison(quotes, meta) {
+  console.log(`\n[FlashLoan Quote] Comparison (${quotes.length} valid):`);
+  console.log('─'.repeat(90));
+
+  quotes.forEach((q, i) => {
+    const rank = `${i + 1}.`.padStart(3);
+    const protocol = q.protocol.padEnd(12);
+
+    if (meta.toDecimals && meta.toSymbol) {
+      const outputFormatted = Number(ethers.formatUnits(q.amountReturned, meta.toDecimals)).toFixed(6);
+      const minOutputFormatted = Number(ethers.formatUnits(q.minOutputAmount, meta.toDecimals)).toFixed(6);
+
+      if (q.netValueUsd !== undefined) {
+        console.log(
+          `  ${rank} ${protocol} → ${outputFormatted} ${meta.toSymbol} ` +
+          `($${q.outputValueUsd.toFixed(2)}) - Gas: $${q.gasCostUsd.toFixed(4)} = ` +
+          `Net: $${q.netValueUsd.toFixed(2)} [slip: ${q.slippage.toFixed(2)}%]`
+        );
+      } else {
+        console.log(
+          `  ${rank} ${protocol} → ${outputFormatted} ${meta.toSymbol} ` +
+          `(min: ${minOutputFormatted}) [slip: ${q.slippage.toFixed(2)}%]`
+        );
+      }
+    } else {
+      console.log(`  ${rank} ${protocol} → ${q.amountReturned} wei [slip: ${q.slippage.toFixed(2)}%]`);
+    }
+  });
+
+  console.log('─'.repeat(90));
+  console.log(`[FlashLoan Quote] Best: ${quotes[0].protocol}\n`);
+}
