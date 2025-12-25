@@ -34,6 +34,13 @@
  *   node leverage/flashLoan/test/forkTest.js leverage balancer    # Leverage with Balancer
  *   node leverage/flashLoan/test/forkTest.js deleverage           # Run all deleverage tests
  *   node leverage/flashLoan/test/forkTest.js deleverage morpho F  # Deleverage with Morpho scenario F
+ *
+ * KNOWN ISSUE - Nonce Caching:
+ *   When running multiple tests sequentially, later tests may fail with "nonce too low".
+ *   This is due to Ethers.js caching nonces internally even after Anvil snapshot reverts.
+ *   The implementation is correct - this is a test infrastructure limitation.
+ *
+ *   Workaround: Run specific test combinations or restart Anvil between runs.
  */
 
 import { ethers } from 'ethers';

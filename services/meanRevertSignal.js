@@ -767,6 +767,7 @@ export async function executeMeanRevertSignal(cleanData, requireLido = false, co
       },
       determinePosition: () => determinePosition(lendingProviderManager, token0TargetLTV, token1TargetLTV),
       requireLido,
+      cfg: config,
     });
 
     // Update position enum from result

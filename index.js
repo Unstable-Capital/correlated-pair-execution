@@ -24,6 +24,7 @@ import { parseWalletsFromEnv } from './services/wallets.js';
 import { poolAbi } from './config/websocketConfig.js';
 import { checkPosition, checkWalletPosition } from "./services/utils.js";
 import { TokenPair } from "./config/tokenPair.js";
+import { checkFlashLoanLiquidityForToken, useFlashLoan, FlashLoanExecutor } from "./leverage/flashLoan/index.js";
 
 // Format program start timestamp for outermost folder: YYYYMMDD_HHMMSS
 function formatStartTimestamp(d = new Date()) {
@@ -40,8 +41,11 @@ function formatStartTimestamp(d = new Date()) {
 // ---- Required keys and CSV header mapping ----
 const REQUIRED_KEYS = [
   'chain','token0','token1','poolAddress','timeWindowDays','highPercentile','lowPercentile','binSize','walletIndex',
-  'requireLido','safetyMarginPercent','roundingMarginPercent','targetNumTrades','approveToken','rollingRateLimitPeriodSec','rollingRateLimitNumRequest','logFile'
+  'requireLido','safetyMarginPercent','roundingMarginPercent','targetNumTrades','approveToken','rollingRateLimitPeriodSec','rollingRateLimitNumRequest','logFile','flashLoan'
 ];
+
+// Valid flash loan options
+const VALID_FLASH_LOAN_OPTIONS = ['token0', 'token1', 'both', 'none'];
 
 // ---- CSV utilities / parsers ----
 function parseBool(value, fieldName) {
@@ -119,6 +123,18 @@ function csvToConfig(config, csvPath) {
     config.rollingRateLimitPeriodSec.push(Number(r[col('rollingRateLimitPeriodSec')]));
     config.rollingRateLimitNumRequest.push(Number(r[col('rollingRateLimitNumRequest')]));
     try { config.logFile.push(parseBool(r[col('logFile')], 'logFile')); } catch { console.error(`[Main] Invalid boolean at row ${rowIdx + 2} for log-file`); process.exit(1); }
+    // Parse flashLoan (token0/token1/both/none)
+    const rawFlashLoan = r[col('flashLoan')];
+    if (rawFlashLoan == null) {
+      console.error(`[Main] Missing flashLoan at row ${rowIdx + 2}: must be token0/token1/both/none`);
+      process.exit(1);
+    }
+    const flashLoanVal = rawFlashLoan.toLowerCase().trim();
+    if (!VALID_FLASH_LOAN_OPTIONS.includes(flashLoanVal)) {
+      console.error(`[Main] Invalid flashLoan '${flashLoanVal}' at row ${rowIdx + 2}: must be token0/token1/both/none`);
+      process.exit(1);
+    }
+    config.flashLoan.push(flashLoanVal);
   }
 }
 
@@ -169,6 +185,7 @@ function parseValidateArgs() {
     timeWindowDays: [], highPercentile: [], lowPercentile: [], binSize: [], walletIndex: [],
     requireLido: [], safetyMarginPercent: [], roundingMarginPercent: [], targetNumTrades: [],
     approveToken: [], rollingRateLimitPeriodSec: [], rollingRateLimitNumRequest: [], logFile: [],
+    flashLoan: [],
     // read config from CSV file (global)
     configCsv: false,
     configCsvPath: 'config.csv',
@@ -240,6 +257,16 @@ function parseValidateArgs() {
           config.logFile.push(parseBool(v, '--log-file'));
         }
         break;
+      case '--flash-loan':
+        {
+          const v = args[++i].toLowerCase().trim();
+          if (!VALID_FLASH_LOAN_OPTIONS.includes(v)) {
+            console.error(`[Main] Invalid --flash-loan value: must be token0/token1/both/none`);
+            process.exit(1);
+          }
+          config.flashLoan.push(v);
+        }
+        break;
       case '--wallet-index':
         config.walletIndex.push(Number(args[++i]));
         break;
@@ -265,19 +292,20 @@ Options:
   --bin-size <sec>                              Bin size in seconds (repeat per pair)
   --wallet-index <int>                          Wallet index from WALLETS_JSON (repeat per pair)
   --log-file <true|false>                       Enable per-pair log file (repeat per pair)
+  --flash-loan <token0|token1|both|none>        Flash loan mode for leverage/deleverage (repeat per pair)
   --config-csv [path]          Read pairs from CSV (default: ./config.csv); no other args allowed
   --help                       Show this help message
 
 Examples:
   # Base WETH/wstETH pair (mirrors config.csv values)
-  node index.js --chain base --wallet-index 0 --token0 0x4200000000000000000000000000000000000006 --token1 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --time-window-days 7 --high-percentile 85 --low-percentile 15 --bin-size 120 --require-lido true --safety-margin-percent 1.5 --rounding-margin-percent 0.1 --target-num-trades 10 --approve-token false --rolling-rate-limit-period-sec 1 --rolling-rate-limit-num-request 15 --log-file true
+  node index.js --chain base --wallet-index 0 --token0 0x4200000000000000000000000000000000000006 --token1 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --time-window-days 7 --high-percentile 85 --low-percentile 15 --bin-size 120 --require-lido true --safety-margin-percent 1.5 --rounding-margin-percent 0.1 --target-num-trades 10 --approve-token false --rolling-rate-limit-period-sec 1 --rolling-rate-limit-num-request 15 --log-file true --flash-loan both
 
   # Arbitrum USDC/USDT pair (mirrors config.csv values, no Lido)
-  node index.js --chain arbitrum --wallet-index 0 --token0 0xaf88d065e77c8cC2239327C5EDb3A432268e5831 --token1 0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9 --pool-address 0xbE3aD6a5669Dc0B8b12FeBC03608860C31E2eef6 --time-window-days 7 --high-percentile 85 --low-percentile 15 --bin-size 120 --require-lido false --safety-margin-percent 1.5 --rounding-margin-percent 0.1 --target-num-trades 10 --approve-token false --rolling-rate-limit-period-sec 1 --rolling-rate-limit-num-request 15 --log-file true
+  node index.js --chain arbitrum --wallet-index 0 --token0 0xaf88d065e77c8cC2239327C5EDb3A432268e5831 --token1 0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9 --pool-address 0xbE3aD6a5669Dc0B8b12FeBC03608860C31E2eef6 --time-window-days 7 --high-percentile 85 --low-percentile 15 --bin-size 120 --require-lido false --safety-margin-percent 1.5 --rounding-margin-percent 0.1 --target-num-trades 10 --approve-token false --rolling-rate-limit-period-sec 1 --rolling-rate-limit-num-request 15 --log-file true --flash-loan none
 
   # Two pairs, same wallet different chains
-  node index.js --chain arbitrum --wallet-index 0 --token0 0xaf88d065e77c8cC2239327C5EDb3A432268e5831 --token1 0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9 --pool-address 0xbE3aD6a5669Dc0B8b12FeBC03608860C31E2eef6 --time-window-days 7 --high-percentile 85 --low-percentile 15 --bin-size 120 --require-lido false --safety-margin-percent 1.5 --rounding-margin-percent 0.1 --target-num-trades 10 --approve-token false --rolling-rate-limit-period-sec 1 --rolling-rate-limit-num-request 15 --log-file true \\
-                --chain base     --wallet-index 0 --token0 0x4200000000000000000000000000000000000006 --token1 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --time-window-days 7 --high-percentile 85 --low-percentile 15 --bin-size 120 --require-lido true --safety-margin-percent 1.5 --rounding-margin-percent 0.1 --target-num-trades 10 --approve-token false --rolling-rate-limit-period-sec 1 --rolling-rate-limit-num-request 15 --log-file true
+  node index.js --chain arbitrum --wallet-index 0 --token0 0xaf88d065e77c8cC2239327C5EDb3A432268e5831 --token1 0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9 --pool-address 0xbE3aD6a5669Dc0B8b12FeBC03608860C31E2eef6 --time-window-days 7 --high-percentile 85 --low-percentile 15 --bin-size 120 --require-lido false --safety-margin-percent 1.5 --rounding-margin-percent 0.1 --target-num-trades 10 --approve-token false --rolling-rate-limit-period-sec 1 --rolling-rate-limit-num-request 15 --log-file true --flash-loan none \\
+                --chain base     --wallet-index 0 --token0 0x4200000000000000000000000000000000000006 --token1 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --time-window-days 7 --high-percentile 85 --low-percentile 15 --bin-size 120 --require-lido true --safety-margin-percent 1.5 --rounding-margin-percent 0.1 --target-num-trades 10 --approve-token false --rolling-rate-limit-period-sec 1 --rolling-rate-limit-num-request 15 --log-file true --flash-loan both
         `);
         process.exit(0);
     }
@@ -321,6 +349,7 @@ Examples:
   ensureAll(config.requireLido, v => typeof v === 'boolean', 'Error: require-lido must be true/false');
   ensureAll(config.approveToken, v => typeof v === 'boolean', 'Error: approve-token must be true/false');
   ensureAll(config.logFile, v => typeof v === 'boolean', 'Error: log-file must be true/false');
+  ensureAll(config.flashLoan, v => VALID_FLASH_LOAN_OPTIONS.includes(v), 'Error: flash-loan must be token0/token1/both/none');
 
   // Enforce rolling rate limiter identical across pairs
   const rlPeriodArrPA = config.rollingRateLimitPeriodSec.map(Number);
@@ -443,6 +472,7 @@ async function main() {
       binSize: config.binSize[i],
       binOffsetSec: Math.floor((config.binSize[i] || 60) / pairCount * i) % (config.binSize[i] || 60),
       logFile: config.logFile[i],
+      flashLoan: config.flashLoan[i],
       queueName: `runSignal-${i}`, // debouncing signal queue for each pair
     };
 
@@ -618,6 +648,111 @@ async function main() {
 
       const targetLtvs = cfg.lendingProviderManager.getActiveMarketTargetLtv();
       console.log(`[Main] Target LTVs derived: ${targetLtvs.token0 * 100}% / ${targetLtvs.token1 * 100}%`);
+
+      // ========== Flash Loan Startup Liquidity Check ==========
+      if (cfg.flashLoan !== 'none') {
+        console.log(`[Main] Flash loan mode: ${cfg.flashLoan}`);
+
+        // Initialize flash loan executor if configured
+        const flashLoanExecutorAddress = process.env.FLASH_LOAN_EXECUTOR_ADDRESS;
+        if (!flashLoanExecutorAddress) {
+          console.error('[Main] FLASH_LOAN_EXECUTOR_ADDRESS not set in environment but flashLoan is enabled');
+          process.exit(1);
+        }
+
+        cfg.flashLoanExecutor = new FlashLoanExecutor(flashLoanExecutorAddress, cfg.signer);
+        console.log(`[Main] FlashLoanExecutor initialized at ${flashLoanExecutorAddress}`);
+
+        // Check liquidity for configured tokens
+        const tokensToCheck = [];
+        if (useFlashLoan(cfg.flashLoan, 'token0')) {
+          tokensToCheck.push({ slot: 'token0', address: cfg.tokenContracts.addresses.token0 });
+        }
+        if (useFlashLoan(cfg.flashLoan, 'token1')) {
+          tokensToCheck.push({ slot: 'token1', address: cfg.tokenContracts.addresses.token1 });
+        }
+
+        // Calculate max trade size for each token
+        // maxTradeSize = maxLeverage × netTotalAssetUSD (in token terms)
+        const totalPos = cfg.lendingProviderManager.totalPosition;
+        for (const { slot, address: tokenAddress } of tokensToCheck) {
+          const tradingLtv = tradingLtvs[slot];
+          if (!tradingLtv) {
+            console.error(`[Main] No trading LTV for ${slot}, cannot check flash loan liquidity`);
+            process.exit(1);
+          }
+
+          const maxLeverage = 1 / (1 - tradingLtv);
+          const tokenPos = totalPos[slot];
+          const otherSlot = slot === 'token0' ? 'token1' : 'token0';
+          const otherPos = totalPos[otherSlot];
+
+          // Validate price data exists
+          if (tokenPos?.usdPrice == null) {
+            console.error(`[Main] Missing USD price for ${slot}, cannot check flash loan liquidity`);
+            process.exit(1);
+          }
+          if (otherPos?.usdPrice == null) {
+            console.error(`[Main] Missing USD price for ${otherSlot}, cannot check flash loan liquidity`);
+            process.exit(1);
+          }
+
+          // Calculate net USD value
+          const tokenPriceUsd = Number(tokenPos.usdPrice);
+          const walletBalance = await cfg.tokenContracts[slot].balanceOf(cfg.signer.address);
+          const walletBalanceNum = Number(ethers.formatUnits(
+            walletBalance,
+            slot === 'token0' ? cfg.tokenContracts.token0Decimals : cfg.tokenContracts.token1Decimals
+          ));
+
+          // Position fields may be undefined/null if no position exists - use ?? for nullish only
+          const netTokenValue = walletBalanceNum +
+            Number(tokenPos.collateral ?? 0) +
+            Number(tokenPos.asset ?? 0) -
+            Number(tokenPos.debt ?? 0);
+
+          const netUsd = netTokenValue * tokenPriceUsd;
+          const maxTradeSizeUsd = maxLeverage * netUsd * tradingLtv;
+
+          // Convert to debt token (the other slot) for flash loan
+          const debtPriceUsd = Number(otherPos.usdPrice);
+          if (debtPriceUsd <= 0) {
+            console.error(`[Main] Invalid debt price for ${otherSlot}: ${debtPriceUsd}`);
+            process.exit(1);
+          }
+          const maxTradeSize = maxTradeSizeUsd / debtPriceUsd;
+
+          if (!Number.isFinite(maxTradeSize) || maxTradeSize <= 0) {
+            console.error(`[Main] Invalid max trade size for ${slot}: ${maxTradeSize}`);
+            process.exit(1);
+          }
+
+          const otherDecimals = otherSlot === 'token0' ? cfg.tokenContracts.token0Decimals : cfg.tokenContracts.token1Decimals;
+          const maxTradeSizeWei = ethers.parseUnits(maxTradeSize.toFixed(otherDecimals), otherDecimals);
+
+          console.log(`[Main] ${slot}: Max trade size = ${maxTradeSize.toFixed(6)} ${otherSlot} ($${maxTradeSizeUsd.toFixed(2)})`);
+
+          // Check liquidity
+          const debtTokenAddress = cfg.tokenContracts.addresses[otherSlot];
+          const liquidityResult = await checkFlashLoanLiquidityForToken(
+            debtTokenAddress,
+            maxTradeSizeWei.toString(),
+            cfg.chain,
+            cfg.signer.provider,
+            otherDecimals
+          );
+
+          if (!liquidityResult.available) {
+            console.error(`[Main] Insufficient flash loan liquidity for ${slot}: ${liquidityResult.error}`);
+            process.exit(1);
+          }
+
+          console.log(`[Main] ${slot}: ${liquidityResult.provider} has sufficient liquidity (${ethers.formatUnits(liquidityResult.liquidity, otherDecimals)} ${otherSlot})`);
+        }
+
+        console.log(`[Main] Flash loan startup liquidity check passed`);
+      }
+      // ========== End Flash Loan Startup Check ==========
 
       if (!cfg.approveToken) {
         try {

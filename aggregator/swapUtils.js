@@ -16,6 +16,276 @@ const SLIPPAGE_ADJUSTMENT = {
 };
 
 /**
+ * @typedef {Object} ComparedQuote
+ * @property {string} protocol - Adapter protocol name
+ * @property {Object} quote - Raw quote from adapter
+ * @property {bigint} amountReturned - Quoted output amount
+ * @property {bigint} expectedOutput - Output adjusted for historical slippage
+ * @property {number} quotedSlippage - Slippage used for this quote
+ * @property {number|null} historicalSlippage - Historical slippage for this adapter
+ * @property {bigint} estimatedGas - Estimated gas units
+ * @property {bigint} gasCostWei - Gas cost in wei
+ * @property {number} [outputValueUsd] - Output value in USD (if meta provided)
+ * @property {number} [gasCostUsd] - Gas cost in USD (if meta provided)
+ * @property {number} [netValueUsd] - Net value in USD (if meta provided)
+ * @property {bigint} [netValue] - Net value in wei (fallback)
+ */
+
+/**
+ * @typedef {Object} ComparedQuotesResult
+ * @property {ComparedQuote[]} quotes - Sorted quotes (best first)
+ * @property {bigint} gasPrice - Current gas price
+ * @property {number|null} nativeTokenPriceUsd - ETH price in USD
+ * @property {number|null} amountInUsd - Input amount in USD
+ */
+
+/**
+ * Get quotes from multiple adapters, compare them, and return sorted by net value.
+ *
+ * This is the core quote comparison logic used by both executeSwap and flash loan operations.
+ *
+ * @param {Object} params
+ * @param {string} params.chain - Network key (e.g. 'base')
+ * @param {string} params.fromToken - Input token address
+ * @param {string} params.toToken - Output token address
+ * @param {string} params.amount - Input amount (wei string)
+ * @param {string} params.userAddress - Address that will receive output (wallet or contract)
+ * @param {import('ethers').Provider} params.provider - Provider for gas/price lookups
+ * @param {string|string[]|null} [params.protocols=null] - Specific protocols or null for all
+ * @param {number|null} [params.slippage=null] - Override slippage or null for adaptive
+ * @param {Object} [params.meta={}] - Token metadata for USD calculations
+ * @param {boolean} [params.logComparison=true] - Whether to log the comparison table
+ * @returns {Promise<ComparedQuotesResult>}
+ */
+export async function getComparedQuotes({
+  chain,
+  fromToken,
+  toToken,
+  amount,
+  userAddress,
+  provider,
+  protocols = null,
+  slippage = null,
+  meta = {},
+  logComparison = true
+}) {
+  const historyManager = getSlippageHistoryManager();
+
+  // Determine baseline slippage
+  let baselineSlippage;
+  if (slippage !== null) {
+    baselineSlippage = typeof slippage === 'string' ? parseFloat(slippage) : slippage;
+  } else {
+    baselineSlippage = getBaselineSlippage(chain, fromToken, toToken, 0.5);
+  }
+
+  // Filter adapters
+  let allowedAdapters = adapters;
+  if (protocols !== null) {
+    const protocolArray = Array.isArray(protocols) ? protocols : [protocols];
+    const normalizedProtocols = protocolArray.map(p => p.toLowerCase());
+    allowedAdapters = adapters.filter(a => normalizedProtocols.includes(a.name.toLowerCase()));
+    if (allowedAdapters.length === 0) {
+      throw new Error(`No adapters found for protocols: ${protocolArray.join(', ')}`);
+    }
+  }
+
+  // Get gas price
+  let gasPrice = BigInt(0);
+  if (provider) {
+    try {
+      const feeData = await provider.getFeeData();
+      if (feeData.gasPrice) {
+        gasPrice = feeData.gasPrice;
+      } else if (feeData.maxFeePerGas && feeData.maxPriorityFeePerGas) {
+        const latestBlock = await provider.getBlock('latest');
+        gasPrice = latestBlock?.baseFeePerGas
+          ? latestBlock.baseFeePerGas + feeData.maxPriorityFeePerGas
+          : feeData.maxFeePerGas;
+      }
+    } catch {
+      // Keep gasPrice as 0
+    }
+  }
+
+  // Get ETH price
+  let nativeTokenPriceUsd = meta.nativeTokenPriceUsd || null;
+  if (!nativeTokenPriceUsd && provider && chainlinkEthUsdFeed[chain]) {
+    try {
+      const priceFeed = new ethers.Contract(
+        chainlinkEthUsdFeed[chain],
+        chainlinkAggregatorV3Abi,
+        provider
+      );
+      const roundData = await priceFeed.latestRoundData();
+      const decimals = await priceFeed.decimals();
+      nativeTokenPriceUsd = Number(ethers.formatUnits(roundData.answer, decimals));
+    } catch {
+      // Keep as null
+    }
+  }
+
+  // Calculate input USD
+  let amountInUsd = null;
+  if (meta.fromPriceUsd && meta.fromDecimals) {
+    const fromAmountFormatted = Number(ethers.formatUnits(amount, meta.fromDecimals));
+    amountInUsd = fromAmountFormatted * Number(meta.fromPriceUsd);
+  }
+
+  // Fetch quotes from all adapters
+  const quotePromises = allowedAdapters.map(async (adapter) => {
+    try {
+      const adapterSlippage = getAdapterAdjustedSlippage(
+        adapter.name,
+        baselineSlippage,
+        historyManager,
+        chain,
+        fromToken,
+        toToken,
+        amountInUsd
+      );
+
+      const quote = await getQuote({
+        protocol: adapter.name,
+        chain: chain,
+        from: fromToken,
+        to: toToken,
+        amount: amount,
+        extra: {
+          userAddress: userAddress,
+          slippage: adapterSlippage.toString()
+        }
+      });
+
+      // Validate required field - amountReturned must exist
+      if (!quote.amountReturned) {
+        if (logComparison) {
+          console.warn(`[Quote] ${adapter.name} returned no amountReturned, skipping`);
+        }
+        return null;
+      }
+
+      // estimatedGas is optional - use ?? for nullish coalescing (0 is valid)
+      const estimatedGas = BigInt(quote.estimatedGas ?? '0');
+      const gasCostWei = estimatedGas * gasPrice;
+      const historicalSlippage = historyManager.getHistoricalSlippage(
+        adapter.name, chain, fromToken, toToken, amountInUsd
+      );
+
+      return {
+        protocol: adapter.name,
+        quote: quote,
+        amountReturned: BigInt(quote.amountReturned),
+        quotedSlippage: adapterSlippage,
+        historicalSlippage: historicalSlippage,
+        estimatedGas,
+        gasCostWei
+      };
+    } catch (error) {
+      if (logComparison) {
+        console.warn(`[Quote] Failed to get quote from ${adapter.name}:`, error.message);
+      }
+      return null;
+    }
+  });
+
+  const quoteResults = await Promise.all(quotePromises);
+  const validQuotes = quoteResults.filter(q => q !== null && q.amountReturned > 0n);
+
+  if (validQuotes.length === 0) {
+    throw new Error('No valid quotes received from any adapter');
+  }
+
+  // Calculate net values
+  const nativeTokenAddress = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+  const isOutputNative = toToken.toLowerCase() === nativeTokenAddress.toLowerCase() ||
+                         (meta.toSymbol && (meta.toSymbol === 'ETH' || meta.toSymbol === 'WETH'));
+
+  validQuotes.forEach(q => {
+    // Adjust for historical slippage
+    let adjustedOutput = q.amountReturned;
+    if (q.historicalSlippage !== null && q.historicalSlippage > 0) {
+      const slippageFactor = BigInt(Math.floor((1 - q.historicalSlippage / 100) * 10000));
+      adjustedOutput = (q.amountReturned * slippageFactor) / 10000n;
+    }
+    q.expectedOutput = adjustedOutput;
+
+    // Calculate net value
+    if (nativeTokenPriceUsd && meta.toPriceUsd) {
+      const outputValueUsd = Number(ethers.formatUnits(q.expectedOutput, meta.toDecimals || 18)) * Number(meta.toPriceUsd);
+      const gasCostUsd = Number(ethers.formatUnits(q.gasCostWei, 18)) * nativeTokenPriceUsd;
+      q.outputValueUsd = outputValueUsd;
+      q.gasCostUsd = gasCostUsd;
+      q.netValueUsd = outputValueUsd - gasCostUsd;
+    } else if (isOutputNative) {
+      q.netValue = q.expectedOutput - q.gasCostWei;
+    } else {
+      q.netValue = q.expectedOutput;
+    }
+  });
+
+  // Sort by net value (descending)
+  validQuotes.sort((a, b) => {
+    const aValue = a.netValueUsd !== undefined ? a.netValueUsd : Number(a.netValue);
+    const bValue = b.netValueUsd !== undefined ? b.netValueUsd : Number(b.netValue);
+    return bValue - aValue;
+  });
+
+  // Log comparison
+  if (logComparison) {
+    logQuoteComparison(validQuotes, meta);
+  }
+
+  return {
+    quotes: validQuotes,
+    gasPrice,
+    nativeTokenPriceUsd,
+    amountInUsd
+  };
+}
+
+/**
+ * Log quote comparison table
+ */
+function logQuoteComparison(quotes, meta) {
+  console.log(`\n[Swap] Quotes comparison (${quotes.length} received):`);
+  console.log('─'.repeat(95));
+
+  if (meta.toSymbol && meta.toDecimals) {
+    quotes.forEach((q, i) => {
+      const quotedAmount = ethers.formatUnits(q.amountReturned, meta.toDecimals);
+      const gasCostEth = ethers.formatUnits(q.gasCostWei, 18);
+
+      if (q.netValueUsd !== undefined) {
+        const rank = `${i + 1}.`.padStart(3);
+        const protocol = q.protocol.padEnd(10);
+        const quotedStr = `${Number(quotedAmount).toFixed(6)} ${meta.toSymbol}`.padEnd(18);
+        const outputUsd = `$${q.outputValueUsd.toFixed(2)}`.padStart(8);
+        const gasUsdStr = q.gasCostUsd < 0.01 ? q.gasCostUsd.toFixed(4) : q.gasCostUsd.toFixed(2);
+        const gasUsd = `$${gasUsdStr}`.padStart(8);
+        const netUsd = `$${q.netValueUsd.toFixed(2)}`.padStart(8);
+        let adjNote = '';
+        if (q.historicalSlippage !== null && q.historicalSlippage > 0) {
+          adjNote = ` [adj: -${q.historicalSlippage.toFixed(2)}%]`;
+        }
+        console.log(`  ${rank} ${protocol} → ${quotedStr} (${outputUsd}) - Gas: ${gasUsd} = Net: ${netUsd}${adjNote}`);
+      } else {
+        const outputStr = `${Number(quotedAmount).toFixed(6)} ${meta.toSymbol}`;
+        const gasStr = `${Number(gasCostEth).toFixed(6)} ETH`;
+        console.log(`  ${i + 1}. ${q.protocol.padEnd(10)} → ${outputStr.padEnd(20)} (gas: ${gasStr})`);
+      }
+    });
+  } else {
+    quotes.forEach((q, i) => {
+      const gasCostEth = ethers.formatUnits(q.gasCostWei, 18);
+      console.log(`  ${i + 1}. ${q.protocol.padEnd(10)} → ${q.amountReturned.toString().padEnd(25)} (gas: ${Number(gasCostEth).toFixed(6)} ETH)`);
+    });
+  }
+
+  console.log('─'.repeat(95) + '\n');
+}
+
+/**
  * Execute a swap through the best available adapter from the specified protocols.
  * @param {string} chain - Network key (e.g. `base`).
  * @param {string} fromToken - Input token address.
@@ -37,222 +307,19 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
     if (removeApproval) console.log(`[Swap] Will remove existing token approval`);
     if (approveToken) console.log(`[Swap] Will approve token before swap`);
 
-    // Get baseline slippage from config or use provided value
-    let baselineSlippage;
-    if (slippage !== null) {
-      baselineSlippage = typeof slippage === 'string' ? parseFloat(slippage) : slippage;
-      console.log(`[Swap] Using provided slippage: ${baselineSlippage}%`);
-    } else {
-      baselineSlippage = getBaselineSlippage(chain, fromToken, toToken, 0.5);
-      console.log(`[Swap] Using baseline slippage from config: ${baselineSlippage}%`);
-    }
-
-    // Filter adapters based on protocols parameter
-    let allowedAdapters = adapters;
-    if (protocols !== null) {
-      const protocolArray = Array.isArray(protocols) ? protocols : [protocols];
-      const normalizedProtocols = protocolArray.map(p => p.toLowerCase());
-      allowedAdapters = adapters.filter(a => normalizedProtocols.includes(a.name.toLowerCase()));
-
-      if (allowedAdapters.length === 0) {
-        throw new Error(`No adapters found for protocols: ${protocolArray.join(', ')}`);
-      }
-      console.log(`[Swap] Using adapters: ${allowedAdapters.map(a => a.name).join(', ')}`);
-    } else {
-      console.log(`[Swap] Using all available adapters: ${allowedAdapters.map(a => a.name).join(', ')}`);
-    }
-
-    // Get current gas price for gas cost calculation
-    // On EIP-1559 chains, use baseFee + priorityFee for more accurate estimate
-    // (maxFeePerGas is the ceiling, not the expected cost)
-    const feeData = await signingWallet.provider.getFeeData();
-    let gasPrice;
-    if (feeData.gasPrice) {
-      // Legacy chain or node returning legacy pricing
-      gasPrice = feeData.gasPrice;
-    } else if (feeData.maxFeePerGas && feeData.maxPriorityFeePerGas) {
-      // EIP-1559 chain: estimate effective gas price using baseFee + priorityFee
-      try {
-        const latestBlock = await signingWallet.provider.getBlock('latest');
-        if (latestBlock?.baseFeePerGas) {
-          gasPrice = latestBlock.baseFeePerGas + feeData.maxPriorityFeePerGas;
-        } else {
-          // Fallback: use maxFeePerGas if baseFee unavailable
-          gasPrice = feeData.maxFeePerGas;
-        }
-      } catch {
-        gasPrice = feeData.maxFeePerGas;
-      }
-    } else {
-      gasPrice = BigInt(0);
-    }
-    console.log(`[Swap] Current gas price: ${ethers.formatUnits(gasPrice, 'gwei')} gwei`);
-
-    // Fetch ETH price from Chainlink if not provided in meta
-    let nativeTokenPriceUsd = meta.nativeTokenPriceUsd;
-    if (!nativeTokenPriceUsd && chainlinkEthUsdFeed[chain]) {
-      try {
-        const priceFeed = new ethers.Contract(
-          chainlinkEthUsdFeed[chain],
-          chainlinkAggregatorV3Abi,
-          signingWallet.provider
-        );
-        const roundData = await priceFeed.latestRoundData();
-        const decimals = await priceFeed.decimals();
-        nativeTokenPriceUsd = Number(ethers.formatUnits(roundData.answer, decimals));
-        console.log(`[Swap] Fetched ETH price from Chainlink: $${nativeTokenPriceUsd.toFixed(2)}`);
-      } catch (error) {
-        console.warn(`[Swap] Failed to fetch ETH price from Chainlink:`, error.message);
-      }
-    }
-
-    // Calculate input amount in USD for bucket-based tracking
-    let amountInUsd = null;
-    if (meta.fromPriceUsd && meta.fromDecimals) {
-      const fromAmountFormatted = Number(ethers.formatUnits(amount, meta.fromDecimals));
-      amountInUsd = fromAmountFormatted * Number(meta.fromPriceUsd);
-    }
-
-    // Get quotes from allowed adapters with adapter-specific slippage
-    console.log(`[Swap] Fetching quotes...`);
-    const quotePromises = allowedAdapters.map(async (adapter) => {
-      try {
-        // Get adapter-specific adjusted slippage (with bucket awareness)
-        const adapterSlippage = getAdapterAdjustedSlippage(
-          adapter.name,
-          baselineSlippage,
-          historyManager,
-          chain,
-          fromToken,
-          toToken,
-          amountInUsd
-        );
-
-        const quote = await getQuote({
-          protocol: adapter.name,
-          chain: chain,
-          from: fromToken,
-          to: toToken,
-          amount: amount,
-          extra: {
-            userAddress: signingWallet.address,
-            slippage: adapterSlippage.toString()
-          }
-        });
-        const estimatedGas = BigInt(quote.estimatedGas || '0');
-        const gasCostWei = estimatedGas * gasPrice;
-
-        // Get historical actual slippage for this adapter (bucket-aware)
-        const historicalSlippage = historyManager.getHistoricalSlippage(
-          adapter.name,
-          chain,
-          fromToken,
-          toToken,
-          amountInUsd
-        );
-
-        return {
-          protocol: adapter.name,
-          quote: quote,
-          amountReturned: BigInt(quote.amountReturned || '0'),
-          quotedSlippage: adapterSlippage,
-          historicalSlippage: historicalSlippage,
-          estimatedGas,
-          gasCostWei
-        };
-      } catch (error) {
-        console.warn(`[Swap] Failed to get quote from ${adapter.name}:`, error.message);
-        return null;
-      }
+    // Get compared quotes from all adapters
+    const { quotes: validQuotes, gasPrice, nativeTokenPriceUsd, amountInUsd } = await getComparedQuotes({
+      chain,
+      fromToken,
+      toToken,
+      amount,
+      userAddress: signingWallet.address,
+      provider: signingWallet.provider,
+      protocols,
+      slippage,
+      meta,
+      logComparison: true
     });
-
-    const quoteResults = await Promise.all(quotePromises);
-    const validQuotes = quoteResults.filter(q => q !== null && q.amountReturned > 0n);
-
-    if (validQuotes.length === 0) {
-      throw new Error('No valid quotes received from any adapter');
-    }
-
-    // Calculate net value for each quote accounting for historical slippage and gas costs
-    const nativeTokenAddress = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
-    const isOutputNative = toToken.toLowerCase() === nativeTokenAddress.toLowerCase() ||
-                           (meta.toSymbol && (meta.toSymbol === 'ETH' || meta.toSymbol === 'WETH'));
-
-    validQuotes.forEach(q => {
-      // Adjust quoted output by historical slippage
-      let adjustedOutput = q.amountReturned;
-      if (q.historicalSlippage !== null && q.historicalSlippage > 0) {
-        // Expected actual output = quoted output × (1 - historical_slippage/100)
-        const slippageFactor = BigInt(Math.floor((1 - q.historicalSlippage / 100) * 10000));
-        adjustedOutput = (q.amountReturned * slippageFactor) / 10000n;
-        q.expectedOutput = adjustedOutput;
-      } else {
-        q.expectedOutput = q.amountReturned;
-      }
-
-      if (nativeTokenPriceUsd && meta.toPriceUsd) {
-        // Calculate net value in USD using expected (adjusted) output
-        const outputValueUsd = Number(ethers.formatUnits(q.expectedOutput, meta.toDecimals || 18)) * Number(meta.toPriceUsd);
-        const gasCostUsd = Number(ethers.formatUnits(q.gasCostWei, 18)) * Number(nativeTokenPriceUsd);
-        q.outputValueUsd = outputValueUsd;
-        q.gasCostUsd = gasCostUsd;
-        q.netValueUsd = outputValueUsd - gasCostUsd;
-      } else if (isOutputNative) {
-        // Output is native token, subtract gas cost directly
-        q.netValue = q.expectedOutput - q.gasCostWei;
-      } else {
-        // Can't accurately compare with gas costs, use adjusted output
-        q.netValue = q.expectedOutput;
-      }
-    });
-
-    // Sort quotes by best net value (descending)
-    validQuotes.sort((a, b) => {
-      const aValue = a.netValueUsd !== undefined ? a.netValueUsd : Number(a.netValue);
-      const bValue = b.netValueUsd !== undefined ? b.netValueUsd : Number(b.netValue);
-      return bValue - aValue;
-    });
-
-    // Log all quotes in a concise, human-readable format
-    console.log(`\n[Swap] Quotes comparison (${validQuotes.length} received):`);
-    console.log('─'.repeat(95));
-
-    if (meta.toSymbol && meta.toDecimals) {
-      validQuotes.forEach((q, i) => {
-        const quotedAmount = ethers.formatUnits(q.amountReturned, meta.toDecimals);
-        const expectedAmount = ethers.formatUnits(q.expectedOutput, meta.toDecimals);
-        const gasCostEth = ethers.formatUnits(q.gasCostWei, 18);
-
-        if (q.netValueUsd !== undefined) {
-          const rank = `${i + 1}.`.padStart(3);
-          const protocol = q.protocol.padEnd(10);
-          const quotedStr = `${Number(quotedAmount).toFixed(6)} ${meta.toSymbol}`.padEnd(18);
-          const outputUsd = `$${q.outputValueUsd.toFixed(2)}`.padStart(8);
-          // Show more precision for gas if it's very small
-          const gasUsdStr = q.gasCostUsd < 0.01 ? q.gasCostUsd.toFixed(4) : q.gasCostUsd.toFixed(2);
-          const gasUsd = `$${gasUsdStr}`.padStart(8);
-          const netUsd = `$${q.netValueUsd.toFixed(2)}`.padStart(8);
-
-          // Show historical adjustment if applied
-          let adjNote = '';
-          if (q.historicalSlippage !== null && q.historicalSlippage > 0) {
-            adjNote = ` [adj: -${q.historicalSlippage.toFixed(2)}%]`;
-          }
-
-          console.log(`  ${rank} ${protocol} → ${quotedStr} (${outputUsd}) - Gas: ${gasUsd} = Net: ${netUsd}${adjNote}`);
-        } else {
-          const outputStr = `${Number(quotedAmount).toFixed(6)} ${meta.toSymbol}`;
-          const gasStr = `${Number(gasCostEth).toFixed(6)} ETH`;
-          console.log(`  ${i + 1}. ${q.protocol.padEnd(10)} → ${outputStr.padEnd(20)} (gas: ${gasStr})`);
-        }
-      });
-    } else {
-      validQuotes.forEach((q, i) => {
-        const gasCostEth = ethers.formatUnits(q.gasCostWei, 18);
-        console.log(`  ${i + 1}. ${q.protocol.padEnd(10)} → ${q.amountReturned.toString().padEnd(25)} (gas: ${Number(gasCostEth).toFixed(6)} ETH)`);
-      });
-    }
-    console.log('─'.repeat(95) + '\n');
 
     // Try each quote in order until one succeeds
     let lastError;

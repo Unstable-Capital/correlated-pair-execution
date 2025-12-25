@@ -15,6 +15,8 @@ import {
   fixBothDebtBothCollateralToToken0Debt,
   fixBothDebtBothCollateralToToken1Debt,
 } from "../leverage/common.js";
+import { flashLoanLeverage, flashLoanDeleverage } from "../leverage/flashLoanLeverage.js";
+import { useFlashLoan } from "../leverage/flashLoan/index.js";
 
 /**
  * Execute a trading action and return updated position data
@@ -30,6 +32,7 @@ import {
  * @param {Function} params.checkPosition - Function to check position
  * @param {Function} params.determinePosition - Function to determine position
  * @param {boolean} params.requireLido - Whether lido is required
+ * @param {Object} params.cfg - Full config object (for flash loan settings)
  * @returns {Promise<{position, lastHash}>} Updated position enum and last tx hash
  */
 export async function executeAction({
@@ -44,6 +47,7 @@ export async function executeAction({
   checkPosition,
   determinePosition,
   requireLido = false,
+  cfg = null,
 }) {
   let lastHash = '';
   let updatedPosition;
@@ -81,19 +85,33 @@ export async function executeAction({
       actionDesc = requireLido ? 'LONG wstETH (leverage token0)' : 'LONG token0 (leverage token0)';
       console.log(`[Action Executor] ${actionDesc}`);
 
-      await leverage({
-        targetSlot: 'token0',
-        tokenPair,
-        userAddress: signer.address,
-        tokenContracts,
-        lendingProviderManager,
-        signingWallet: signer,
-        chain,
-        aggregator: 'kyberswap',
-        slippage: '0.5',
-        approveToken: approveToken === true,
-        signalPrice
-      });
+      if (cfg && useFlashLoan(cfg.flashLoan, 'token0') && cfg.flashLoanExecutor) {
+        console.log(`[Action Executor] Using flash loan for token0 leverage`);
+        await flashLoanLeverage({
+          targetSlot: 'token0',
+          tokenPair,
+          tokenContracts,
+          lendingProviderManager,
+          signingWallet: signer,
+          chain,
+          flashLoanExecutorAddress: cfg.flashLoanExecutor.contractAddress,
+          signalPrice,
+        });
+      } else {
+        await leverage({
+          targetSlot: 'token0',
+          tokenPair,
+          userAddress: signer.address,
+          tokenContracts,
+          lendingProviderManager,
+          signingWallet: signer,
+          chain,
+          aggregator: 'kyberswap',
+          slippage: '0.5',
+          approveToken: approveToken === true,
+          signalPrice
+        });
+      }
 
       await checkPosition();
       updatedPosition = determinePosition();
@@ -105,19 +123,33 @@ export async function executeAction({
       actionDesc = requireLido ? 'LONG ETH (leverage token1)' : 'LONG token1 (leverage token1)';
       console.log(`[Action Executor] ${actionDesc}`);
 
-      await leverage({
-        targetSlot: 'token1',
-        tokenPair,
-        userAddress: signer.address,
-        tokenContracts,
-        lendingProviderManager,
-        signingWallet: signer,
-        chain,
-        aggregator: 'kyberswap',
-        slippage: '0.5',
-        approveToken: approveToken === true,
-        signalPrice
-      });
+      if (cfg && useFlashLoan(cfg.flashLoan, 'token1') && cfg.flashLoanExecutor) {
+        console.log(`[Action Executor] Using flash loan for token1 leverage`);
+        await flashLoanLeverage({
+          targetSlot: 'token1',
+          tokenPair,
+          tokenContracts,
+          lendingProviderManager,
+          signingWallet: signer,
+          chain,
+          flashLoanExecutorAddress: cfg.flashLoanExecutor.contractAddress,
+          signalPrice,
+        });
+      } else {
+        await leverage({
+          targetSlot: 'token1',
+          tokenPair,
+          userAddress: signer.address,
+          tokenContracts,
+          lendingProviderManager,
+          signingWallet: signer,
+          chain,
+          aggregator: 'kyberswap',
+          slippage: '0.5',
+          approveToken: approveToken === true,
+          signalPrice
+        });
+      }
 
       await checkPosition();
       updatedPosition = determinePosition();
@@ -129,19 +161,33 @@ export async function executeAction({
       actionDesc = requireLido ? 'Deleverage token0 (close/reduce wstETH position)' : 'Deleverage token0 (close/reduce token0 position)';
       console.log(`[Action Executor] ${actionDesc}`);
 
-      await deleverage({
-        collateralSlot: 'token0',
-        tokenPair,
-        userAddress: signer.address,
-        tokenContracts,
-        lendingProviderManager,
-        signingWallet: signer,
-        chain,
-        aggregator: 'kyberswap',
-        slippage: '1.0',
-        approveToken: approveToken === true,
-        signalPrice
-      });
+      if (cfg && useFlashLoan(cfg.flashLoan, 'token0') && cfg.flashLoanExecutor) {
+        console.log(`[Action Executor] Using flash loan for token0 deleverage`);
+        await flashLoanDeleverage({
+          collateralSlot: 'token0',
+          tokenPair,
+          tokenContracts,
+          lendingProviderManager,
+          signingWallet: signer,
+          chain,
+          flashLoanExecutorAddress: cfg.flashLoanExecutor.contractAddress,
+          signalPrice,
+        });
+      } else {
+        await deleverage({
+          collateralSlot: 'token0',
+          tokenPair,
+          userAddress: signer.address,
+          tokenContracts,
+          lendingProviderManager,
+          signingWallet: signer,
+          chain,
+          aggregator: 'kyberswap',
+          slippage: '1.0',
+          approveToken: approveToken === true,
+          signalPrice
+        });
+      }
 
       await checkPosition();
       updatedPosition = determinePosition();
@@ -153,19 +199,33 @@ export async function executeAction({
       actionDesc = requireLido ? 'Deleverage token1 (close/reduce ETH position)' : 'Deleverage token1 (close/reduce token1 position)';
       console.log(`[Action Executor] ${actionDesc}`);
 
-      await deleverage({
-        collateralSlot: 'token1',
-        tokenPair,
-        userAddress: signer.address,
-        tokenContracts,
-        lendingProviderManager,
-        signingWallet: signer,
-        chain,
-        aggregator: 'kyberswap',
-        slippage: '1.0',
-        approveToken: approveToken === true,
-        signalPrice
-      });
+      if (cfg && useFlashLoan(cfg.flashLoan, 'token1') && cfg.flashLoanExecutor) {
+        console.log(`[Action Executor] Using flash loan for token1 deleverage`);
+        await flashLoanDeleverage({
+          collateralSlot: 'token1',
+          tokenPair,
+          tokenContracts,
+          lendingProviderManager,
+          signingWallet: signer,
+          chain,
+          flashLoanExecutorAddress: cfg.flashLoanExecutor.contractAddress,
+          signalPrice,
+        });
+      } else {
+        await deleverage({
+          collateralSlot: 'token1',
+          tokenPair,
+          userAddress: signer.address,
+          tokenContracts,
+          lendingProviderManager,
+          signingWallet: signer,
+          chain,
+          aggregator: 'kyberswap',
+          slippage: '1.0',
+          approveToken: approveToken === true,
+          signalPrice
+        });
+      }
 
       await checkPosition();
       updatedPosition = determinePosition();
