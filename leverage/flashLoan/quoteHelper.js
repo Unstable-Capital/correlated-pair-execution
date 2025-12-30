@@ -44,6 +44,10 @@ import { getComparedQuotes } from '../../aggregator/swapUtils.js';
  * @param {number} [params.slippage=null] - Override slippage (percent), or null for adaptive
  * @param {import('ethers').Provider} [params.provider=null] - Provider for gas price lookup
  * @param {Object} [params.meta={}] - Token metadata for USD calculations
+ * @param {string} [params.slippageMethod='adaptive'] - Slippage method: 'adaptive' or 'targetBps'
+ * @param {number} [params.meanPrice=null] - Mean price for targetBps mode
+ * @param {number} [params.executionFloorBps=null] - Execution floor in basis points for targetBps mode
+ * @param {string} [params.action=null] - Trading action for directional target (TOKEN0_LEVERAGE, TOKEN1_LEVERAGE, TOKEN0_DELEVERAGE, TOKEN1_DELEVERAGE)
  * @returns {Promise<OptimizedQuoteResult>}
  */
 export async function getOptimizedQuote({
@@ -55,9 +59,13 @@ export async function getOptimizedQuote({
   protocols = null,
   slippage = null,
   provider = null,
-  meta = {}
+  meta = {},
+  slippageMethod = 'adaptive',
+  meanPrice = null,
+  executionFloorBps = null,
+  action = null,
 }) {
-  console.log(`[FlashLoan Quote] Getting optimized quote for ${amount} wei ${fromToken} → ${toToken} on ${chain}`);
+  console.log(`[FlashLoan Quote] Getting optimized quote for ${amount} wei ${fromToken} → ${toToken} on ${chain}${slippageMethod === 'targetBps' ? ` (targetBps mode)` : ''}`);
 
   // Use shared quote comparison logic
   const { quotes, gasPrice, nativeTokenPriceUsd } = await getComparedQuotes({
@@ -70,31 +78,48 @@ export async function getOptimizedQuote({
     protocols,
     slippage,
     meta,
-    logComparison: false // We'll log our own format
+    logComparison: false, // We'll log our own format
+    slippageMethod,
+    meanPrice,
+    executionFloorBps,
+    action,
   });
 
   // Transform quotes to flash-loan-specific format with calldata
   const flashLoanQuotes = quotes
-    .filter(q => q.quote?.rawQuote?.data) // Must have calldata
+    .filter(q => q.quote?.rawQuote?.data || q.quote?.rawQuote?.transaction?.data) // Must have calldata
     .map(q => {
       const slippageBps = Math.floor(q.quotedSlippage * 100);
       const minOutputAmount = q.amountReturned * BigInt(10000 - slippageBps) / BigInt(10000);
 
-      // For swap target, use routerAddress (not tokenApprovalAddress which is for approvals)
-      // Different aggregators structure this differently:
+      // For swap target (the contract to call), use routerAddress:
       // - Odos: rawQuote.transaction.to
-      // - Paraswap: rawQuote.to (tokenApprovalAddress is separate transfer proxy!)
+      // - Paraswap: rawQuote.to (Augustus)
       // - Kyberswap: rawQuote.routerAddress
       const swapTarget = q.quote.routerAddress
         || q.quote.rawQuote.to
         || q.quote.rawQuote.transaction?.to
         || q.quote.rawQuote.routerAddress;
 
+      // For approval target (where to approve tokens), use tokenApprovalAddress if available:
+      // - ParaSwap: tokenTransferProxy (separate from Augustus!)
+      // - KyberSwap: same as router
+      // - Odos: same as router
+      const approvalTarget = q.quote.tokenApprovalAddress
+        || q.quote.rawQuote.tokenApprovalAddress
+        || swapTarget;
+
+      // Debug log for approval/swap targets
+      if (approvalTarget !== swapTarget) {
+        console.log(`[FlashLoan Quote] ${q.protocol}: separate targets - approval=${approvalTarget}, swap=${swapTarget}`);
+      }
+
       return {
         protocol: q.protocol,
         amountReturned: q.amountReturned.toString(),
         minOutputAmount: minOutputAmount.toString(),
         routerAddress: swapTarget,
+        approvalTarget: approvalTarget,
         calldata: q.quote.rawQuote.data || q.quote.rawQuote.transaction?.data,
         estimatedGas: Number(q.estimatedGas),
         gasCostWei: q.gasCostWei,
@@ -138,6 +163,7 @@ export async function getOptimizedQuote({
 export function getContractSwapParams(quote) {
   return {
     swapTarget: quote.routerAddress,
+    approvalTarget: quote.approvalTarget,
     swapCalldata: quote.calldata,
     minOutputAmount: quote.minOutputAmount
   };

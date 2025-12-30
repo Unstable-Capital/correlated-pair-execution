@@ -47,6 +47,9 @@ const REQUIRED_KEYS = [
 // Valid flash loan options
 const VALID_FLASH_LOAN_OPTIONS = ['token0', 'token1', 'both', 'none'];
 
+// Valid slippage method options
+const VALID_SLIPPAGE_METHODS = ['adaptive', 'targetBps'];
+
 // ---- CSV utilities / parsers ----
 function parseBool(value, fieldName) {
   const v = String(value).trim().toLowerCase();
@@ -135,6 +138,37 @@ function csvToConfig(config, csvPath) {
       process.exit(1);
     }
     config.flashLoan.push(flashLoanVal);
+
+    // Parse slippageMethod (optional - defaults to 'adaptive')
+    const slippageMethodCol = colIdx['slippageMethod'];
+    if (slippageMethodCol !== undefined && slippageMethodCol !== -1) {
+      const rawSlippageMethod = r[slippageMethodCol]?.toLowerCase().trim() || 'adaptive';
+      if (!VALID_SLIPPAGE_METHODS.includes(rawSlippageMethod)) {
+        console.error(`[Main] Invalid slippageMethod '${rawSlippageMethod}' at row ${rowIdx + 2}: must be adaptive/targetBps`);
+        process.exit(1);
+      }
+      config.slippageMethod.push(rawSlippageMethod);
+    } else {
+      config.slippageMethod.push('adaptive');
+    }
+
+    // Parse signalBps (optional - required only for targetBps mode)
+    const signalBpsCol = colIdx['signalBps'];
+    if (signalBpsCol !== undefined && signalBpsCol !== -1) {
+      const rawSignalBps = r[signalBpsCol]?.trim();
+      config.signalBps.push(rawSignalBps ? Number(rawSignalBps) : null);
+    } else {
+      config.signalBps.push(null);
+    }
+
+    // Parse executionFloorBps (optional - required only for targetBps mode)
+    const executionFloorBpsCol = colIdx['executionFloorBps'];
+    if (executionFloorBpsCol !== undefined && executionFloorBpsCol !== -1) {
+      const rawExecutionFloorBps = r[executionFloorBpsCol]?.trim();
+      config.executionFloorBps.push(rawExecutionFloorBps ? Number(rawExecutionFloorBps) : null);
+    } else {
+      config.executionFloorBps.push(null);
+    }
   }
 }
 
@@ -186,6 +220,8 @@ function parseValidateArgs() {
     requireLido: [], safetyMarginPercent: [], roundingMarginPercent: [], targetNumTrades: [],
     approveToken: [], rollingRateLimitPeriodSec: [], rollingRateLimitNumRequest: [], logFile: [],
     flashLoan: [],
+    // Slippage configuration (optional - defaults to adaptive mode)
+    slippageMethod: [], signalBps: [], executionFloorBps: [],
     // read config from CSV file (global)
     configCsv: false,
     configCsvPath: 'config.csv',
@@ -270,6 +306,22 @@ function parseValidateArgs() {
       case '--wallet-index':
         config.walletIndex.push(Number(args[++i]));
         break;
+      case '--slippage-method':
+        {
+          const v = args[++i].toLowerCase().trim();
+          if (!VALID_SLIPPAGE_METHODS.includes(v)) {
+            console.error(`[Main] Invalid --slippage-method value: must be adaptive/targetBps`);
+            process.exit(1);
+          }
+          config.slippageMethod.push(v);
+        }
+        break;
+      case '--signal-bps':
+        config.signalBps.push(Number(args[++i]));
+        break;
+      case '--execution-floor-bps':
+        config.executionFloorBps.push(Number(args[++i]));
+        break;
       case '--help':
         console.log(`
 Usage: node index.js [options]
@@ -293,6 +345,9 @@ Options:
   --wallet-index <int>                          Wallet index from WALLETS_JSON (repeat per pair)
   --log-file <true|false>                       Enable per-pair log file (repeat per pair)
   --flash-loan <token0|token1|both|none>        Flash loan mode for leverage/deleverage (repeat per pair)
+  --slippage-method <adaptive|targetBps>        Slippage calculation method (repeat per pair, default: adaptive)
+  --signal-bps <number>                         BPS deviation from mean to trigger signal (repeat per pair, required for targetBps)
+  --execution-floor-bps <number>                BPS deviation from mean for minimum execution price (repeat per pair, required for targetBps)
   --config-csv [path]          Read pairs from CSV (default: ./config.csv); no other args allowed
   --help                       Show this help message
 
@@ -350,6 +405,37 @@ Examples:
   ensureAll(config.approveToken, v => typeof v === 'boolean', 'Error: approve-token must be true/false');
   ensureAll(config.logFile, v => typeof v === 'boolean', 'Error: log-file must be true/false');
   ensureAll(config.flashLoan, v => VALID_FLASH_LOAN_OPTIONS.includes(v), 'Error: flash-loan must be token0/token1/both/none');
+
+  // Fill in defaults for optional slippage configuration (for CLI mode without explicit values)
+  while (config.slippageMethod.length < commonLength) {
+    config.slippageMethod.push('adaptive');
+  }
+  while (config.signalBps.length < commonLength) {
+    config.signalBps.push(null);
+  }
+  while (config.executionFloorBps.length < commonLength) {
+    config.executionFloorBps.push(null);
+  }
+
+  // Validate slippage configuration
+  ensureAll(config.slippageMethod, v => VALID_SLIPPAGE_METHODS.includes(v), 'Error: slippage-method must be adaptive/targetBps');
+
+  // Validate targetBps requirements
+  for (let i = 0; i < commonLength; i++) {
+    if (config.slippageMethod[i] === 'targetBps') {
+      if (config.signalBps[i] == null || !Number.isFinite(config.signalBps[i]) || config.signalBps[i] <= 0) {
+        console.error(`Error: signalBps is required and must be > 0 for pair ${i} when using targetBps slippage method`);
+        process.exit(1);
+      }
+      if (config.executionFloorBps[i] == null || !Number.isFinite(config.executionFloorBps[i]) || config.executionFloorBps[i] <= 0) {
+        console.error(`Error: executionFloorBps is required and must be > 0 for pair ${i} when using targetBps slippage method`);
+        process.exit(1);
+      }
+      if (config.executionFloorBps[i] > config.signalBps[i]) {
+        console.warn(`Warning: executionFloorBps (${config.executionFloorBps[i]}) > signalBps (${config.signalBps[i]}) for pair ${i} - execution band is wider than signal band`);
+      }
+    }
+  }
 
   // Enforce rolling rate limiter identical across pairs
   const rlPeriodArrPA = config.rollingRateLimitPeriodSec.map(Number);
@@ -474,6 +560,10 @@ async function main() {
       logFile: config.logFile[i],
       flashLoan: config.flashLoan[i],
       queueName: `runSignal-${i}`, // debouncing signal queue for each pair
+      // Slippage configuration
+      slippageMethod: config.slippageMethod[i],
+      signalBps: config.signalBps[i],
+      executionFloorBps: config.executionFloorBps[i],
     };
 
     // Initialize token contracts to derive symbol-based paths

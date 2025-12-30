@@ -21,6 +21,10 @@ export const Market = {
  * @param {string} [params.slippage='0.5'] - Slippage percentage string.
  * @param {boolean} [params.approveToken=false] - Whether swaps should auto-approve.
  * @param {number|null} [params.signalPrice=null] - Latest signal price for logging.
+ * @param {string} [params.slippageMethod='adaptive'] - 'adaptive' or 'targetBps'.
+ * @param {number|null} [params.meanPrice=null] - Mean price for targetBps mode.
+ * @param {number|null} [params.executionFloorBps=null] - Execution floor BPS.
+ * @param {string|null} [params.action=null] - Trading action for directional target (TOKEN0_LEVERAGE, TOKEN1_LEVERAGE).
  * @returns {Promise<string>} Final transaction hash from the last step.
  */
 export async function leverage({
@@ -34,7 +38,12 @@ export async function leverage({
   aggregator = 'kyberswap',
   slippage = '0.5',
   approveToken = false,
-  signalPrice = null
+  signalPrice = null,
+  // Slippage configuration for targetBps mode
+  slippageMethod = 'adaptive',
+  meanPrice = null,
+  executionFloorBps = null,
+  action = null,
 }) {
   // Get token metadata from TokenPair (static)
   const targetToken = tokenPair.get(targetSlot);
@@ -99,7 +108,12 @@ export async function leverage({
             fromDecimals: borrowToken.decimals,
             toDecimals: targetToken.decimals,
             fromPriceUsd: Number(borrowPriceUsd),
-            toPriceUsd: Number(targetPriceUsd)
+            toPriceUsd: Number(targetPriceUsd),
+            // Slippage configuration for targetBps mode
+            slippageMethod,
+            meanPrice,
+            executionFloorBps,
+            action,
           }
         );
       }
@@ -173,7 +187,12 @@ export async function leverage({
           fromDecimals: borrowToken.decimals,
           toDecimals: targetToken.decimals,
           fromPriceUsd: Number(borrowPriceUsd),
-          toPriceUsd: Number(targetPriceUsd)
+          toPriceUsd: Number(targetPriceUsd),
+          // Slippage configuration for targetBps mode
+          slippageMethod,
+          meanPrice,
+          executionFloorBps,
+          action,
         }
       );
     } else {
@@ -229,6 +248,10 @@ export async function leverage({
  * @param {string} [params.slippage='1.0'] - Slippage percentage string.
  * @param {boolean} [params.approveToken=false] - Whether swaps should auto-approve.
  * @param {number|null} [params.signalPrice=null] - Latest signal price for logging.
+ * @param {string} [params.slippageMethod='adaptive'] - 'adaptive' or 'targetBps'.
+ * @param {number|null} [params.meanPrice=null] - Mean price for targetBps mode.
+ * @param {number|null} [params.executionFloorBps=null] - Execution floor BPS.
+ * @param {string|null} [params.action=null] - Trading action for directional target (TOKEN0_DELEVERAGE, TOKEN1_DELEVERAGE).
  * @returns {Promise<string>} Final transaction hash from the last step.
  */
 export async function deleverage({
@@ -242,7 +265,12 @@ export async function deleverage({
   aggregator = 'kyberswap',
   slippage = '1.0',
   approveToken = false,
-  signalPrice = null
+  signalPrice = null,
+  // Slippage configuration for targetBps mode
+  slippageMethod = 'adaptive',
+  meanPrice = null,
+  executionFloorBps = null,
+  action = null,
 }) {
   // Get token metadata from TokenPair (static)
   const collateralToken = tokenPair.get(collateralSlot);
@@ -336,7 +364,12 @@ export async function deleverage({
             fromDecimals: collateralToken.decimals,
             toDecimals: debtToken.decimals,
             fromPriceUsd: collateralPriceUsd,
-            toPriceUsd: debtPriceUsd
+            toPriceUsd: debtPriceUsd,
+            // Slippage configuration for targetBps mode
+            slippageMethod,
+            meanPrice,
+            executionFloorBps,
+            action,
           }
         );
       }
@@ -450,7 +483,12 @@ export async function deleverage({
           fromDecimals: collateralToken.decimals,
           toDecimals: debtToken.decimals,
           fromPriceUsd: collateralPriceUsd,
-          toPriceUsd: debtPriceUsd
+          toPriceUsd: debtPriceUsd,
+          // Slippage configuration for targetBps mode
+          slippageMethod,
+          meanPrice,
+          executionFloorBps,
+          action,
         }
       );
     } else {

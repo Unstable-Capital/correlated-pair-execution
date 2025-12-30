@@ -34,6 +34,10 @@ import {
  * @param {string} params.chain - Chain name
  * @param {string} params.flashLoanExecutorAddress - FlashLoanExecutor contract address
  * @param {number} params.signalPrice - Current signal price (optional)
+ * @param {string} params.slippageMethod - 'adaptive' or 'targetBps' (optional)
+ * @param {number} params.meanPrice - Mean price for targetBps mode (optional)
+ * @param {number} params.executionFloorBps - Execution floor BPS (optional)
+ * @param {string} params.action - Trading action: TOKEN0_LEVERAGE or TOKEN1_LEVERAGE (optional, derived from targetSlot if not provided)
  * @returns {Promise<{txHash: string, receipt: Object}>}
  */
 export async function flashLoanLeverage({
@@ -45,8 +49,20 @@ export async function flashLoanLeverage({
   chain,
   flashLoanExecutorAddress,
   signalPrice = null,
+  // Slippage configuration for targetBps mode
+  slippageMethod = 'adaptive',
+  meanPrice = null,
+  executionFloorBps = null,
+  action = null,
+  // Force specific flash loan provider ('balancer' or 'morpho')
+  forceFlashLoanProvider = null,
+  // Specific aggregator protocols to use (e.g., ['KyberSwap'])
+  protocols = null,
 }) {
   console.log(`[FlashLoan Leverage] Starting leverage for ${targetSlot}...`);
+
+  // Derive action from targetSlot if not provided
+  const leverageAction = action || (targetSlot === 'token0' ? 'TOKEN0_LEVERAGE' : 'TOKEN1_LEVERAGE');
 
   // Get token info
   const debtSlot = targetSlot === 'token0' ? 'token1' : 'token0';
@@ -171,14 +187,29 @@ export async function flashLoanLeverage({
   }
 
   // Select flash loan provider
-  const providerResult = await selectBestFlashLoanProvider(
-    debtToken,
-    flashLoanAmountWei.toString(),
-    chain,
-    signingWallet.provider,
-    debtDecimals
-  );
-  console.log(`[FlashLoan Leverage] Using ${providerResult.providerName} flash loan provider`);
+  const { FlashLoanProvider } = await import('./flashLoan/executor.js');
+  let providerResult;
+  if (forceFlashLoanProvider) {
+    // Force specific provider
+    const forcedProvider = forceFlashLoanProvider.toLowerCase() === 'balancer'
+      ? FlashLoanProvider.BALANCER
+      : FlashLoanProvider.MORPHO;
+    providerResult = {
+      provider: forcedProvider,
+      providerName: forceFlashLoanProvider.toLowerCase() === 'balancer' ? 'Balancer' : 'Morpho',
+      liquidity: 0n
+    };
+    console.log(`[FlashLoan Leverage] Forcing ${providerResult.providerName} flash loan provider`);
+  } else {
+    providerResult = await selectBestFlashLoanProvider(
+      debtToken,
+      flashLoanAmountWei.toString(),
+      chain,
+      signingWallet.provider,
+      debtDecimals
+    );
+    console.log(`[FlashLoan Leverage] Using ${providerResult.providerName} flash loan provider`);
+  }
 
   // Build swap metadata
   const collateralInfo = tokenPair.get(targetSlot);
@@ -190,6 +221,11 @@ export async function flashLoanLeverage({
     toDecimals: collateralDecimals,
     toSymbol: collateralInfo.symbol,
     toPriceUsd: collateralPriceUsd,
+    // Slippage configuration for targetBps mode
+    slippageMethod,
+    meanPrice,
+    executionFloorBps,
+    action: leverageAction,
   };
 
   // Create executor and execute
@@ -208,6 +244,11 @@ export async function flashLoanLeverage({
     contribution,
     morphoMarketParams,
     swapMeta,
+    protocols,
+    slippageMethod,
+    meanPrice,
+    executionFloorBps,
+    action: leverageAction,
   });
 
   console.log(`[FlashLoan Leverage] Completed: ${result.txHash}`);
@@ -226,6 +267,10 @@ export async function flashLoanLeverage({
  * @param {string} params.chain - Chain name
  * @param {string} params.flashLoanExecutorAddress - FlashLoanExecutor contract address
  * @param {number} params.signalPrice - Current signal price (optional)
+ * @param {string} params.slippageMethod - 'adaptive' or 'targetBps' (optional)
+ * @param {number} params.meanPrice - Mean price for targetBps mode (optional)
+ * @param {number} params.executionFloorBps - Execution floor BPS (optional)
+ * @param {string} params.action - Trading action: TOKEN0_DELEVERAGE or TOKEN1_DELEVERAGE (optional, derived from collateralSlot if not provided)
  * @returns {Promise<{txHash: string, receipt: Object}>}
  */
 export async function flashLoanDeleverage({
@@ -237,8 +282,16 @@ export async function flashLoanDeleverage({
   chain,
   flashLoanExecutorAddress,
   signalPrice = null,
+  // Slippage configuration for targetBps mode
+  slippageMethod = 'adaptive',
+  meanPrice = null,
+  executionFloorBps = null,
+  action = null,
 }) {
   console.log(`[FlashLoan Deleverage] Starting deleverage for ${collateralSlot}...`);
+
+  // Derive action from collateralSlot if not provided
+  const deleverageAction = action || (collateralSlot === 'token0' ? 'TOKEN0_DELEVERAGE' : 'TOKEN1_DELEVERAGE');
 
   // Get token info
   const debtSlot = collateralSlot === 'token0' ? 'token1' : 'token0';
@@ -355,6 +408,11 @@ export async function flashLoanDeleverage({
     toDecimals: debtDecimals,
     toSymbol: debtInfo.symbol,
     toPriceUsd: debtPriceUsd,
+    // Slippage configuration for targetBps mode
+    slippageMethod,
+    meanPrice,
+    executionFloorBps,
+    action: deleverageAction,
   };
 
   // Create executor and execute
@@ -382,6 +440,10 @@ export async function flashLoanDeleverage({
     morphoMarketParams,
     morphoBorrowShares,
     swapMeta,
+    slippageMethod,
+    meanPrice,
+    executionFloorBps,
+    action: deleverageAction,
   });
 
   console.log(`[FlashLoan Deleverage] Completed: ${result.txHash}`);

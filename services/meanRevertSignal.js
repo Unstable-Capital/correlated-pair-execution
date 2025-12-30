@@ -571,9 +571,10 @@ export function determineAction(newPosition, newSignal, lendingProviderManager =
  * @param {Number} lowPct - Lower percentile (e.g. 5).
  * @param {Boolean} requireLido - Whether to evaluate ratio (true) or raw mid price (false).
  * @param {string|null} ratioFilePath - Optional file path to dump the filtered distribution for debugging.
+ * @param {Object|null} cfg - Optional config object containing slippageMethod and signalBps for BPS-based thresholds.
  * @returns {{mu: number|null, thresholdHigh: number|null, thresholdLow: number|null, currentValue?: number, currentValuePercentile?: number, lastMidPrice?: number, ratios?: number[]|null}}
  */
-export function computeThresholds(cleanData, windowDays, highPct, lowPct, requireLido = false, ratioFilePath = null) {
+export function computeThresholds(cleanData, windowDays, highPct, lowPct, requireLido = false, ratioFilePath = null, cfg = null) {
   // cleanData should be cutoff to the appropriate period already
   const MAD_SCALE = 1.4826;
   const INITIAL_Z = 3.5;
@@ -667,16 +668,30 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
   // Swap with the block below to use a normal distribution signal
   const mu = jStat.mean(filteredValues);
   const sigma = jStat.stdev(filteredValues, true);
-  const thresholdHigh = jStat.normal.inv(highPct / 100, mu, sigma);
-  const thresholdLow  = jStat.normal.inv(lowPct  / 100, mu, sigma);
+  let thresholdHigh = jStat.normal.inv(highPct / 100, mu, sigma);
+  let thresholdLow  = jStat.normal.inv(lowPct  / 100, mu, sigma);
+
+  // Override with BPS-based thresholds if using targetBps slippage method
+  if (cfg && cfg.slippageMethod === 'targetBps') {
+    if (!cfg.signalBps || cfg.signalBps <= 0) {
+      throw new Error('[Threshold] signalBps is required and must be > 0 for targetBps slippage method');
+    }
+    const bpsFactor = cfg.signalBps / 10000;
+    thresholdHigh = mu * (1 + bpsFactor);
+    thresholdLow = mu * (1 - bpsFactor);
+    console.log(
+      `[Threshold] Using BPS thresholds (signalBps=${cfg.signalBps}): µ=${mu.toFixed(6)}, low=${thresholdLow.toFixed(6)}, high=${thresholdHigh.toFixed(6)}, n=${filteredValues.length}`
+    );
+  } else {
+    console.log(
+      `[Threshold] µ=${mu.toFixed(6)}, low(${lowPct}%)=${thresholdLow.toFixed(6)}, high(${highPct}%)=${thresholdHigh.toFixed(6)}, n=${filteredValues.length}`
+    );
+  }
 
   const currentValueZ = (currentValue - mu) / sigma;
   const pct = jStat.normal.cdf(currentValueZ, 0, 1) * 100;
   const currentValuePercentile = Math.min(Math.max(pct, 0), 100);
 
-  console.log(
-    `[Threshold] µ=${mu.toFixed(6)}, low(${lowPct}%)=${thresholdLow.toFixed(6)}, high(${highPct}%)=${thresholdHigh.toFixed(6)}, n=${filteredValues.length}`
-  );
   return { mu, thresholdHigh, thresholdLow, currentValue, currentValuePercentile, lastMidPrice };
 }
 
@@ -687,14 +702,35 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
  * @param {Object} config - Runtime config containing `timeWindowDays`, percentile settings, token contracts, signer, tokenPair, and logging options.
  */
 export async function executeMeanRevertSignal(cleanData, requireLido = false, config) {
-  // derive thresholds + mean
+  // derive thresholds + mean (pass config for BPS-based thresholds)
   const { mu, thresholdHigh, thresholdLow, currentValue, currentValuePercentile, lastMidPrice } = computeThresholds(
-    cleanData, config.timeWindowDays, config.highPercentile, config.lowPercentile, requireLido, config.ratioFilePath
+    cleanData, config.timeWindowDays, config.highPercentile, config.lowPercentile, requireLido, config.ratioFilePath, config
   );
   if (mu === null || typeof currentValue !== 'number' || typeof currentValuePercentile !== 'number') throw new Error('Unable to compute thresholds or current value');
 
   const dataType = requireLido ? 'price ratio' : 'mid price';
   console.log(`[Mean Revert] current ${dataType}=${currentValue.toFixed(6)}, pct=${currentValuePercentile.toFixed(2)}%`);
+
+  // For targetBps mode, calculate mean price for execution
+  // In Lido mode, mu is the mean ratio - convert to mean uniswap price using current Lido price
+  if (config.slippageMethod === 'targetBps') {
+    if (requireLido) {
+      // Need to get current Lido price to convert mean ratio to mean uniswap price
+      // Get the most recent Lido price from cleanData (should have lidoPrice from merged data)
+      const currentLidoPrice = cleanData[cleanData.length - 1]?.lidoPrice;
+      if (!currentLidoPrice || currentLidoPrice <= 0) {
+        throw new Error('[Mean Revert] Current Lido price not available for targetBps mode');
+      }
+      // mu is mean ratio (lastMidPrice / lidoPrice), convert back to mean uniswap price
+      config.meanPrice = mu * currentLidoPrice;
+      config.currentLidoPrice = currentLidoPrice;
+      console.log(`[Mean Revert] targetBps Lido mode: mean ratio=${mu.toFixed(6)}, current lido price=${currentLidoPrice.toFixed(6)}, mean uniswap price=${config.meanPrice.toFixed(6)}`);
+    } else {
+      // Non-Lido mode: mu is already the mean uniswap price
+      config.meanPrice = mu;
+      console.log(`[Mean Revert] targetBps mode: mean uniswap price=${config.meanPrice.toFixed(6)}`);
+    }
+  }
 
   // Validate required config
   if (!config || !config.tokenContracts || !config.tokenPair) {

@@ -96,6 +96,11 @@ export async function executeAction({
           chain,
           flashLoanExecutorAddress: cfg.flashLoanExecutor.contractAddress,
           signalPrice,
+          // Slippage configuration for targetBps mode
+          slippageMethod: cfg.slippageMethod,
+          meanPrice: cfg.meanPrice,
+          executionFloorBps: cfg.executionFloorBps,
+          action,
         });
       } else {
         await leverage({
@@ -109,7 +114,12 @@ export async function executeAction({
           aggregator: 'kyberswap',
           slippage: '0.5',
           approveToken: approveToken === true,
-          signalPrice
+          signalPrice,
+          // Slippage configuration for targetBps mode
+          slippageMethod: cfg?.slippageMethod,
+          meanPrice: cfg?.meanPrice,
+          executionFloorBps: cfg?.executionFloorBps,
+          action,
         });
       }
 
@@ -134,6 +144,11 @@ export async function executeAction({
           chain,
           flashLoanExecutorAddress: cfg.flashLoanExecutor.contractAddress,
           signalPrice,
+          // Slippage configuration for targetBps mode
+          slippageMethod: cfg.slippageMethod,
+          meanPrice: cfg.meanPrice,
+          executionFloorBps: cfg.executionFloorBps,
+          action,
         });
       } else {
         await leverage({
@@ -147,7 +162,12 @@ export async function executeAction({
           aggregator: 'kyberswap',
           slippage: '0.5',
           approveToken: approveToken === true,
-          signalPrice
+          signalPrice,
+          // Slippage configuration for targetBps mode
+          slippageMethod: cfg?.slippageMethod,
+          meanPrice: cfg?.meanPrice,
+          executionFloorBps: cfg?.executionFloorBps,
+          action,
         });
       }
 
@@ -172,6 +192,11 @@ export async function executeAction({
           chain,
           flashLoanExecutorAddress: cfg.flashLoanExecutor.contractAddress,
           signalPrice,
+          // Slippage configuration for targetBps mode
+          slippageMethod: cfg.slippageMethod,
+          meanPrice: cfg.meanPrice,
+          executionFloorBps: cfg.executionFloorBps,
+          action,
         });
       } else {
         await deleverage({
@@ -185,7 +210,12 @@ export async function executeAction({
           aggregator: 'kyberswap',
           slippage: '1.0',
           approveToken: approveToken === true,
-          signalPrice
+          signalPrice,
+          // Slippage configuration for targetBps mode
+          slippageMethod: cfg?.slippageMethod,
+          meanPrice: cfg?.meanPrice,
+          executionFloorBps: cfg?.executionFloorBps,
+          action,
         });
       }
 
@@ -210,6 +240,11 @@ export async function executeAction({
           chain,
           flashLoanExecutorAddress: cfg.flashLoanExecutor.contractAddress,
           signalPrice,
+          // Slippage configuration for targetBps mode
+          slippageMethod: cfg.slippageMethod,
+          meanPrice: cfg.meanPrice,
+          executionFloorBps: cfg.executionFloorBps,
+          action,
         });
       } else {
         await deleverage({
@@ -223,7 +258,12 @@ export async function executeAction({
           aggregator: 'kyberswap',
           slippage: '1.0',
           approveToken: approveToken === true,
-          signalPrice
+          signalPrice,
+          // Slippage configuration for targetBps mode
+          slippageMethod: cfg?.slippageMethod,
+          meanPrice: cfg?.meanPrice,
+          executionFloorBps: cfg?.executionFloorBps,
+          action,
         });
       }
 
