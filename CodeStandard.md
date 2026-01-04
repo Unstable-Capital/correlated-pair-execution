@@ -282,6 +282,56 @@ if (output < minExpected) {
 }
 ```
 
+**Gas estimation - never hardcode gas limits:**
+```javascript
+// ❌ BAD - hardcoded gas limits fail on complex operations
+const tx = await contract.execute(params, { gasLimit: 500000 });
+
+// ✅ GOOD - estimate gas and apply percentage buffer
+const GAS_BUFFER_PERCENT = 50;  // 50% extra for safety
+const estimatedGas = await contract.execute.estimateGas(...params);
+const gasLimit = estimatedGas * BigInt(100 + GAS_BUFFER_PERCENT) / 100n;
+console.log(`Gas estimate: ${estimatedGas}, with ${GAS_BUFFER_PERCENT}% buffer: ${gasLimit}`);
+const tx = await contract.execute(...params, { gasLimit });
+```
+
+---
+
+### Anvil Fork Testing
+
+**Restart Anvil between test scenarios to avoid nonce issues:**
+
+Ethers.js internally caches nonces for wallet addresses. When using Anvil's `evm_snapshot`/`evm_revert`, the blockchain state resets but ethers.js retains the cached nonce, causing "nonce too low" errors.
+
+```javascript
+// ❌ BAD - snapshot/revert causes nonce mismatch with ethers.js cache
+const snapshot = await provider.send('evm_snapshot', []);
+await runTest1();
+await provider.send('evm_revert', [snapshot]);  // State resets but nonce cache doesn't!
+await runTest2();  // FAILS: "nonce too low"
+
+// ❌ ALSO BAD - fresh provider doesn't help (nonce cached by address, not provider)
+const freshProvider = new ethers.JsonRpcProvider(rpcUrl);
+const freshWallet = new ethers.Wallet(privateKey, freshProvider);
+await runTest2();  // STILL FAILS: nonce cached globally
+
+// ✅ GOOD - restart Anvil entirely for fresh state
+async function restartAnvil() {
+  execSync('pkill -9 anvil 2>/dev/null');
+  await sleep(1000);
+  execSync('anvil --fork-url https://mainnet.base.org --port 8545 --silent &');
+  await sleep(4000);
+  return new ethers.JsonRpcProvider('http://127.0.0.1:8545');
+}
+
+// For multi-scenario tests, restart Anvil before each scenario
+for (const testFn of tests) {
+  const provider = await restartAnvil();
+  const wallet = new ethers.Wallet(privateKey, provider);
+  await testFn(wallet);
+}
+```
+
 ---
 
 ## Pre-Commit Checklist
@@ -306,8 +356,13 @@ if (output < minExpected) {
 - [ ] External calls wrapped with retry
 - [ ] RPC calls rate-limited
 - [ ] Errors logged with structured context
+- [ ] Gas limits use `estimateGas()` + buffer, never hardcoded
 
 ### Trading Safety
 - [ ] Position state validated before action
 - [ ] Slippage within defined bounds
 - [ ] Swap outputs validated against quotes
+
+### Testing
+- [ ] Anvil fork tests restart Anvil between scenarios (not just snapshot/revert)
+- [ ] No snapshot/revert with ethers.js (nonce caching issue)
