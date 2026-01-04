@@ -58,6 +58,13 @@ interface IMorphoBlue {
         bytes memory data
     ) external returns (uint256, uint256);
 
+    function supplyCollateral(
+        MarketParams memory marketParams,
+        uint256 assets,
+        address onBehalfOf,
+        bytes memory data
+    ) external;
+
     function borrow(
         MarketParams memory marketParams,
         uint256 assets,
@@ -81,6 +88,13 @@ interface IMorphoBlue {
         address onBehalfOf,
         address receiver
     ) external returns (uint256, uint256);
+
+    function withdrawCollateral(
+        MarketParams memory marketParams,
+        uint256 assets,
+        address onBehalfOf,
+        address receiver
+    ) external;
 
     function flashLoan(address token, uint256 assets, bytes calldata data) external;
 }
@@ -144,7 +158,8 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
      * @param contributionAmount User's contribution amount (0 if none)
      * @param addContributionBeforeSwap True: add to swap input (scenario A), False: add to deposit (scenario B)
      * @param minSwapOutput Minimum swap output (slippage protection)
-     * @param swapTarget DEX aggregator router
+     * @param swapTarget DEX aggregator router (contract to call)
+     * @param approvalTarget Token approval target (may differ from swapTarget, e.g., ParaSwap tokenTransferProxy)
      * @param swapCalldata Pre-computed swap calldata
      * @param borrowAmount Amount to borrow (can differ from flashLoanAmount)
      * @param lendingExtraData Extra data for lending protocol (e.g., Morpho market params)
@@ -160,6 +175,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         bool addContributionBeforeSwap;
         uint256 minSwapOutput;
         address swapTarget;
+        address approvalTarget;
         bytes swapCalldata;
         uint256 borrowAmount;
         bytes lendingExtraData;
@@ -239,7 +255,8 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
      * @param flashLoanAmount Amount to flash loan (= amount to borrow, since 0% fee)
      * @param collateralToken Token to deposit as collateral
      * @param minSwapOutput Minimum swap output (slippage protection)
-     * @param swapTarget DEX aggregator router
+     * @param swapTarget DEX aggregator router (contract to call)
+     * @param approvalTarget Token approval target (use swapTarget if same, or tokenTransferProxy for ParaSwap)
      * @param swapCalldata Pre-computed swap calldata
      * @param lendingProtocol AAVE (0) or MORPHO (1)
      * @param lendingExtraData Extra data for Morpho (market params)
@@ -253,6 +270,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         address collateralToken,
         uint256 minSwapOutput,
         address swapTarget,
+        address approvalTarget,
         bytes calldata swapCalldata,
         LendingProtocol lendingProtocol,
         bytes calldata lendingExtraData
@@ -273,6 +291,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             addContributionBeforeSwap: addContributionBeforeSwap,
             minSwapOutput: minSwapOutput,
             swapTarget: swapTarget,
+            approvalTarget: approvalTarget,
             swapCalldata: swapCalldata,
             borrowAmount: 0, // Not used for leverage (borrow = flashLoanAmount)
             lendingExtraData: lendingExtraData
@@ -299,6 +318,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         address collateralToken,
         uint256 minSwapOutput,
         address swapTarget,
+        address approvalTarget,
         bytes calldata swapCalldata,
         LendingProtocol lendingProtocol,
         bytes calldata lendingExtraData
@@ -319,6 +339,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             addContributionBeforeSwap: addContributionBeforeSwap,
             minSwapOutput: minSwapOutput,
             swapTarget: swapTarget,
+            approvalTarget: approvalTarget,
             swapCalldata: swapCalldata,
             borrowAmount: 0, // Not used for leverage (borrow = flashLoanAmount)
             lendingExtraData: lendingExtraData
@@ -338,7 +359,8 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
      * @param collateralToken Token to withdraw
      * @param collateralAmount Amount of collateral to withdraw (type(uint256).max for all)
      * @param minSwapOutput Minimum swap output (to repay flash loan)
-     * @param swapTarget DEX aggregator router
+     * @param swapTarget DEX aggregator router (contract to call)
+     * @param approvalTarget Token approval target (use swapTarget if same, or tokenTransferProxy for ParaSwap)
      * @param swapCalldata Pre-computed swap calldata
      * @param lendingProtocol AAVE (0) or MORPHO (1)
      * @param repayMaxDebt True to repay all debt (uses max semantics), false to repay flashLoanAmount
@@ -359,6 +381,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         uint256 collateralAmount,
         uint256 minSwapOutput,
         address swapTarget,
+        address approvalTarget,
         bytes calldata swapCalldata,
         LendingProtocol lendingProtocol,
         bool repayMaxDebt,
@@ -383,6 +406,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             addContributionBeforeSwap: !addContributionAfterSwap, // Inverted for deleverage: before swap = scenario E
             minSwapOutput: minSwapOutput,
             swapTarget: swapTarget,
+            approvalTarget: approvalTarget,
             swapCalldata: swapCalldata,
             borrowAmount: collateralAmount, // Reuse for collateral withdrawal amount
             lendingExtraData: abi.encode(repayMaxDebt, lendingExtraData)
@@ -406,6 +430,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         uint256 collateralAmount,
         uint256 minSwapOutput,
         address swapTarget,
+        address approvalTarget,
         bytes calldata swapCalldata,
         LendingProtocol lendingProtocol,
         bool repayMaxDebt,
@@ -430,6 +455,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             addContributionBeforeSwap: !addContributionAfterSwap,
             minSwapOutput: minSwapOutput,
             swapTarget: swapTarget,
+            approvalTarget: approvalTarget,
             swapCalldata: swapCalldata,
             borrowAmount: collateralAmount,
             lendingExtraData: abi.encode(repayMaxDebt, lendingExtraData)
@@ -511,6 +537,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             swapInputAmount,
             params.minSwapOutput,
             params.swapTarget,
+            params.approvalTarget,
             params.swapCalldata
         );
 
@@ -613,6 +640,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             swapInput,
             params.minSwapOutput,
             params.swapTarget,
+            params.approvalTarget,
             params.swapCalldata
         );
 
@@ -650,9 +678,11 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         uint256 amount,
         uint256 minOutput,
         address swapTarget,
+        address approvalTarget,
         bytes memory swapCalldata
     ) internal returns (uint256) {
-        IERC20(fromToken).forceApprove(swapTarget, amount);
+        // Approve the approvalTarget (may differ from swapTarget for aggregators like ParaSwap)
+        IERC20(fromToken).forceApprove(approvalTarget, amount);
 
         uint256 balanceBefore = IERC20(toToken).balanceOf(address(this));
 
@@ -664,7 +694,8 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
 
         if (received < minOutput) revert InsufficientOutput(received, minOutput);
 
-        IERC20(fromToken).forceApprove(swapTarget, 0);
+        // Clear approval on approvalTarget
+        IERC20(fromToken).forceApprove(approvalTarget, 0);
 
         return received;
     }
@@ -688,7 +719,8 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             aavePool.supply(token, amount, owner, 0);
         } else {
             IMorphoBlue.MarketParams memory marketParams = abi.decode(extraData, (IMorphoBlue.MarketParams));
-            morphoBlue.supply(marketParams, amount, 0, owner, "");
+            // Use supplyCollateral for depositing collateral as a borrower, not supply (which is for lenders)
+            morphoBlue.supplyCollateral(marketParams, amount, owner, "");
         }
     }
 
@@ -779,8 +811,9 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             return aavePool.withdraw(token, amount, address(this));
         } else {
             IMorphoBlue.MarketParams memory marketParams = abi.decode(extraData, (IMorphoBlue.MarketParams));
-            (uint256 withdrawn,) = morphoBlue.withdraw(marketParams, amount, 0, owner, address(this));
-            return withdrawn;
+            // Use withdrawCollateral for withdrawing collateral as a borrower, not withdraw (which is for lenders)
+            morphoBlue.withdrawCollateral(marketParams, amount, owner, address(this));
+            return amount;
         }
     }
 }
