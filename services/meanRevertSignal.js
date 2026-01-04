@@ -5,6 +5,8 @@ import { logTrade } from './logger.js';
 import { LendingProviderManager, MultiMarketPosition } from '../leverage/providers.js';
 import { executeAction } from './actionExecutor.js';
 import { checkPosition } from './utils.js';
+import { ArithmeticMeanStrategy } from './strategies/mean/ArithmeticMeanStrategy.js';
+import { Signal, determineSignal } from './signalEngine.js';
 
 // Enums for type safety and consistency
 export const Position = {
@@ -36,12 +38,8 @@ export const Position = {
   NEUTRAL: 'NEUTRAL',
 };
 
-export const Signal = {
-  TOKEN0_BUY: 'TOKEN0_BUY',
-  TOKEN1_MEAN_REVERT: 'TOKEN1_MEAN_REVERT',
-  TOKEN0_MEAN_REVERT: 'TOKEN0_MEAN_REVERT',
-  TOKEN1_BUY: 'TOKEN1_BUY'
-};
+// Re-export Signal from signalEngine.js for backward compatibility
+export { Signal };
 
 export const Action = {
   // Normal trading actions
@@ -217,54 +215,7 @@ export function determinePosition(lendingProviderManager, token0TargetLTV, token
   }
 }
 
-/**
- * Determine trading signal based on current value relative to thresholds and mean
- * @param {number} thresholdHigh - Upper threshold value
- * @param {number} thresholdLow - Lower threshold value  
- * @param {number} mu - Mean value
- * @param {number} currentValue - Current market value
- * @returns {string} - Signal enum value
- * @throws {Error} - If unable to determine signal due to invalid parameters
- */
-function determineSignal(thresholdHigh, thresholdLow, mu, currentValue) {
-  try {
-    // Validate inputs
-    if (typeof thresholdHigh !== 'number' || typeof thresholdLow !== 'number' || 
-        typeof mu !== 'number' || typeof currentValue !== 'number') {
-      throw new Error('All parameters must be numbers');
-    }
-    
-    if (thresholdHigh <= thresholdLow) {
-      throw new Error('thresholdHigh must be greater than thresholdLow');
-    }
-    
-    if (mu < thresholdLow || mu > thresholdHigh) {
-      throw new Error('mu must be between thresholdLow and thresholdHigh');
-    }
-    
-    // Determine signal based on current value
-    if (currentValue >= thresholdHigh) {
-      console.log(`[Signal] TOKEN1_BUY: price (${currentValue.toFixed(10)}) >= thresholdHigh (${thresholdHigh.toFixed(10)})`);
-      return Signal.TOKEN1_BUY;
-    } else if (currentValue >= mu && currentValue < thresholdHigh) {
-      console.log(`[Signal] TOKEN0_MEAN_REVERT: thresholdHigh (${thresholdHigh.toFixed(10)}) > price (${currentValue.toFixed(10)}) >= mu (${mu.toFixed(10)})`);
-      return Signal.TOKEN0_MEAN_REVERT;
-    } else if (currentValue > thresholdLow && currentValue < mu) {
-      console.log(`[Signal] TOKEN1_MEAN_REVERT: mu (${mu.toFixed(10)}) > price (${currentValue.toFixed(10)}) > thresholdLow (${thresholdLow.toFixed(10)})`);
-      return Signal.TOKEN1_MEAN_REVERT;
-    } else if (currentValue <= thresholdLow) {
-      console.log(`[Signal] TOKEN0_BUY: price (${currentValue.toFixed(10)}) <= thresholdLow (${thresholdLow.toFixed(10)})`);
-      return Signal.TOKEN0_BUY;
-    }
-    
-    // This should never be reached given the logic above, but adding for safety
-    throw new Error(`Unable to categorize price (${currentValue}) with thresholds`);
-    
-  } catch (error) {
-    console.error(`[Signal] Error determining signal`);
-    throw error;
-  }
-}
+// determineSignal is now imported from signalEngine.js
 
 /**
  * Select which market to unwind from based on ease of withdrawal
@@ -563,8 +514,12 @@ export function determineAction(newPosition, newSignal, lendingProviderManager =
   return Action.NO_ACTION;
 }
 
+// Singleton mean strategy instance
+const meanStrategy = new ArithmeticMeanStrategy();
+
 /**
  * Compute high/low thresholds and mean from historical data distribution.
+ * Delegates to ArithmeticMeanStrategy for the core computation.
  * @param {Array<Object>} cleanData - Bin-aligned merged data.
  * @param {Number} windowDays - Lookback window in days (cleanData is expected to be pre-filtered to this window).
  * @param {Number} highPct - Upper percentile (e.g. 95).
@@ -572,127 +527,29 @@ export function determineAction(newPosition, newSignal, lendingProviderManager =
  * @param {Boolean} requireLido - Whether to evaluate ratio (true) or raw mid price (false).
  * @param {string|null} ratioFilePath - Optional file path to dump the filtered distribution for debugging.
  * @param {Object|null} cfg - Optional config object containing slippageMethod and signalBps for BPS-based thresholds.
- * @returns {{mu: number|null, thresholdHigh: number|null, thresholdLow: number|null, currentValue?: number, currentValuePercentile?: number, lastMidPrice?: number, ratios?: number[]|null}}
+ * @returns {{mu: number|null, thresholdHigh: number|null, thresholdLow: number|null, currentValue?: number, currentValuePercentile?: number, lastMidPrice?: number}}
  */
 export function computeThresholds(cleanData, windowDays, highPct, lowPct, requireLido = false, ratioFilePath = null, cfg = null) {
-  // cleanData should be cutoff to the appropriate period already
-  const MAD_SCALE = 1.4826;
-  const INITIAL_Z = 3.5;
-  const Z_INCREMENT = 0.5;
-  const MAX_Z = 10;
-  const MAX_REMOVAL_RATIO = 0.01; // 1%
+  // Delegate to strategy
+  const result = meanStrategy.computeThresholds(cleanData, {
+    highPct,
+    lowPct,
+    requireLido,
+    slippageMethod: cfg?.slippageMethod,
+    signalBps: cfg?.signalBps,
+  });
 
-  // Build ratio/price list (must be positive for log space)
-  let values;
-  if (requireLido) {
-    // Lido mode: use ratio of lastMidPrice / lidoPrice
-    values = cleanData
-      .filter(r => r.lidoPrice > 0 && r.lastMidPrice > 0)
-      .map(r => r.lastMidPrice / r.lidoPrice)
-      .filter(v => v > 0);
-  } else {
-    // Non-Lido mode: use just the lastMidPrice
-    values = cleanData
-      .filter(r => r.lastMidPrice > 0)
-      .map(r => r.lastMidPrice)
-      .filter(v => v > 0);
+  // Write filtered values to file for debugging (if path provided)
+  if (ratioFilePath && result.mu !== null) {
+    const values = meanStrategy.extractValues(cleanData, requireLido);
+    const { filtered } = meanStrategy.getFilteredValues(values);
+    const sortedValues = filtered.slice().sort((a, b) => a - b);
+    const stream = fs.createWriteStream(ratioFilePath, { flags: 'w', encoding: 'utf8' });
+    sortedValues.forEach(value => stream.write(value.toFixed(10) + '\n'));
+    stream.end();
   }
 
-  if (values.length < 2) {
-    console.log(`[Threshold] Insufficient history for threshold window. Found ${values.length} valid records.`);
-    return { mu: null, thresholdHigh: null, thresholdLow: null, lastMidPrice: null, ratios: null };
-  }
-
-  // Get current value before we filter out the outlier (current value might be outlier)
-  const currentValue = values[values.length - 1];
-
-  // Get raw lastMidPrice for swap comparison (always token1/token0, regardless of Lido mode)
-  const lastMidPrice = cleanData[cleanData.length - 1]?.lastMidPrice || null;
-
-  // Pre-compute log space representations for robust MAD-based filtering.
-  const datapoints = values.map(value => ({ value, logValue: Math.log(value) }));
-  const logValues = datapoints.map(dp => dp.logValue);
-  const median = jStat.median(logValues);
-  const medianAbsDeviations = logValues.map(lv => Math.abs(lv - median));
-  const mad = jStat.median(medianAbsDeviations);
-
-  let zThreshold = INITIAL_Z;
-  let filteredPoints = datapoints;
-  let outliers = [];
-  // If `mad === 0`, it's a perfectly stable dataset, so we just leave `filteredPoints = datapoints`.
-  if (mad !== 0) {
-    const scoredPoints = datapoints.map(dp => ({
-      ...dp,
-      z: (dp.logValue - median) / (MAD_SCALE * mad)
-    }));
-
-    while (true) {
-      filteredPoints = scoredPoints.filter(dp => Math.abs(dp.z) <= zThreshold);
-      outliers = scoredPoints.filter(dp => Math.abs(dp.z) > zThreshold);
-      const removalRatio = outliers.length / scoredPoints.length;
-
-      if (removalRatio <= MAX_REMOVAL_RATIO) {
-        break; // We are done
-      }
-
-      zThreshold += Z_INCREMENT;
-
-      if (zThreshold > MAX_Z) {
-        throw new Error(
-          `[Threshold] Outlier removal still exceeds ${(MAX_REMOVAL_RATIO * 100).toFixed(2)}% (actual ${(removalRatio * 100).toFixed(2)}%) at z=${zThreshold}.`
-        );
-      }
-    }
-  }
-
-  if (outliers.length) {
-    const outlierMsg = outliers.map(outlier => (
-      `${outlier.value.toFixed(10)} z=${outlier.z.toFixed(2)}`
-    )).join(' | ');
-    console.log(`[Threshold] Removed ${outliers.length}/${datapoints.length} outliers using log-ratio z>${zThreshold.toFixed(1)}. (${outlierMsg})`);
-  }
-
-  const filteredValues = filteredPoints.map(dp => dp.value);
-
-  // write sorted filtered values to file for debugging
-  const sortedValues = filteredValues.slice().sort((a, b) => a - b);
-  const stream = fs.createWriteStream(ratioFilePath, { flags: 'w', encoding: 'utf8' });
-  sortedValues.forEach(value => stream.write(value.toFixed(10) + '\n'));
-  stream.end();
-
-  // Swap with the block below to use a percentile based signal
-  // const mu = jStat.percentile(filteredValues, 0.5); // median (50th percentile)
-  // const thresholdHigh = jStat.percentile(filteredValues, highPct / 100);
-  // const thresholdLow  = jStat.percentile(filteredValues, lowPct  / 100);
-
-  // Swap with the block below to use a normal distribution signal
-  const mu = jStat.mean(filteredValues);
-  const sigma = jStat.stdev(filteredValues, true);
-  let thresholdHigh = jStat.normal.inv(highPct / 100, mu, sigma);
-  let thresholdLow  = jStat.normal.inv(lowPct  / 100, mu, sigma);
-
-  // Override with BPS-based thresholds if using targetBps slippage method
-  if (cfg && cfg.slippageMethod === 'targetBps') {
-    if (!cfg.signalBps || cfg.signalBps <= 0) {
-      throw new Error('[Threshold] signalBps is required and must be > 0 for targetBps slippage method');
-    }
-    const bpsFactor = cfg.signalBps / 10000;
-    thresholdHigh = mu * (1 + bpsFactor);
-    thresholdLow = mu * (1 - bpsFactor);
-    console.log(
-      `[Threshold] Using BPS thresholds (signalBps=${cfg.signalBps}): µ=${mu.toFixed(6)}, low=${thresholdLow.toFixed(6)}, high=${thresholdHigh.toFixed(6)}, n=${filteredValues.length}`
-    );
-  } else {
-    console.log(
-      `[Threshold] µ=${mu.toFixed(6)}, low(${lowPct}%)=${thresholdLow.toFixed(6)}, high(${highPct}%)=${thresholdHigh.toFixed(6)}, n=${filteredValues.length}`
-    );
-  }
-
-  const currentValueZ = (currentValue - mu) / sigma;
-  const pct = jStat.normal.cdf(currentValueZ, 0, 1) * 100;
-  const currentValuePercentile = Math.min(Math.max(pct, 0), 100);
-
-  return { mu, thresholdHigh, thresholdLow, currentValue, currentValuePercentile, lastMidPrice };
+  return result;
 }
 
 /**

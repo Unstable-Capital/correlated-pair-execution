@@ -1,0 +1,221 @@
+/**
+ * CleanDataManager - Transforms raw data into clean aggregated data.
+ *
+ * Responsibilities:
+ * - Builds clean data from raw swaps and Lido using a strategy
+ * - Performs incremental updates when new data arrives
+ * - Persists clean data to file
+ *
+ * Does NOT handle:
+ * - Raw data storage (that's DataStore)
+ * - Signal calculation (that's SignalEngine)
+ * - Triggering logic (that's Orchestrator)
+ */
+
+import fs from 'fs';
+import os from 'os';
+
+export class CleanDataManager {
+  /**
+   * @param {Object} config
+   * @param {Object} config.strategy - Aggregation strategy (e.g., MinuteBinStrategy)
+   * @param {Object} config.dataStore - DataStore instance
+   * @param {string} config.cleanFilePath - Path to clean data file
+   * @param {boolean} config.requireLido - Whether Lido data is required
+   */
+  constructor(config) {
+    if (!config.strategy) {
+      throw new Error('[CleanDataManager] config.strategy is required');
+    }
+    if (!config.dataStore) {
+      throw new Error('[CleanDataManager] config.dataStore is required');
+    }
+    if (!config.cleanFilePath) {
+      throw new Error('[CleanDataManager] config.cleanFilePath is required');
+    }
+
+    this.strategy = config.strategy;
+    this.dataStore = config.dataStore;
+    this.cleanFilePath = config.cleanFilePath;
+    this.requireLido = config.requireLido ?? false;
+
+    this.cleanData = [];
+  }
+
+  /**
+   * Build clean data from scratch using all available raw data.
+   * @returns {Array<Object>} - Clean data records
+   */
+  buildClean() {
+    const swaps = this.dataStore.getSwaps();
+    const lido = this.requireLido ? this.dataStore.getLido() : [];
+
+    this.cleanData = this.strategy.buildCleanData(swaps, lido);
+
+    console.log(
+      `[CleanDataManager] Built clean data: ${this.cleanData.length} records from ` +
+      `${swaps.length} swaps & ${this.requireLido ? lido.length : 0} Lido records`
+    );
+
+    // Write to file (overwrite)
+    this.persistCleanData(false);
+
+    return this.cleanData;
+  }
+
+  /**
+   * Incrementally update clean data from the last unsettled bin.
+   * This is more efficient than rebuilding from scratch.
+   * @returns {Array<Object>} - Updated clean data records
+   */
+  updateClean() {
+    const swaps = this.dataStore.getSwaps();
+    const lido = this.requireLido ? this.dataStore.getLido() : [];
+
+    // Preconditions
+    if (!this.cleanData.length) {
+      throw new Error('[CleanDataManager] updateClean requires non-empty cleanData. Call buildClean first.');
+    }
+    if (!swaps.length) {
+      throw new Error('[CleanDataManager] updateClean requires non-empty swaps');
+    }
+    if (this.requireLido && !lido.length) {
+      throw new Error('[CleanDataManager] updateClean requires non-empty lido when requireLido is true');
+    }
+
+    const strategy = this.strategy;
+
+    // Determine the range to update
+    // Use strategy-agnostic unit key extraction
+    const lastCleanRecord = this.cleanData[this.cleanData.length - 1];
+    const lastCleanKey = lastCleanRecord.blockNumber ?? lastCleanRecord.timestamp;
+    const lastSwap = swaps[swaps.length - 1];
+    const lastSwapKey = strategy.getUnitKey(lastSwap);
+    const lastLidoKey = this.requireLido ? strategy.getUnitKey({ timestamp: lido[lido.length - 1].timestamp, blockNumber: lido[lido.length - 1].blockNumber }) : null;
+
+    // Start from one unit before lastCleanKey (may still be unsettled)
+    const prevLastCleanKey = strategy.getPreviousUnitKey(lastCleanKey);
+    const candidates = [prevLastCleanKey, lastSwapKey];
+    if (this.requireLido && lastLidoKey !== null) candidates.push(lastLidoKey);
+
+    const startKey = Math.min(...candidates);
+    const nowKey = strategy.getCurrentUnitKey();
+
+    // Seed prior records for carry-forward
+    const prevKey = strategy.getPreviousUnitKey(startKey);
+    const prevClean = this.cleanData.find(c => (c.blockNumber ?? c.timestamp) === prevKey);
+    if (!prevClean) {
+      throw new Error(`[CleanDataManager] updateClean missing previous clean record at ${prevKey}`);
+    }
+    let lastSwapRec = prevClean;
+    let lastLidoRec = prevClean;
+
+    // Bucket swaps and lido into units
+    const swapBuckets = new Map();
+    for (const s of swaps) {
+      const key = strategy.getUnitKey(s);
+      if (key < startKey || key > nowKey) continue;
+      const arr = swapBuckets.get(key) || [];
+      arr.push(s);
+      swapBuckets.set(key, arr);
+    }
+
+    const lidoBuckets = new Map();
+    if (this.requireLido) {
+      for (const r of lido) {
+        const key = strategy.getUnitKey({ timestamp: r.timestamp, blockNumber: r.blockNumber });
+        if (key < startKey || key > nowKey) continue;
+        const arr = lidoBuckets.get(key) || [];
+        arr.push(r);
+        lidoBuckets.set(key, arr);
+      }
+    }
+
+    // Generate all units in range
+    const allKeys = strategy.generateUnitRange(startKey, nowKey);
+
+    const linesToAppend = [];
+    for (const unitKey of allKeys) {
+      // Aggregate swaps
+      const swapsInUnit = swapBuckets.get(unitKey) || [];
+      const swapRec = strategy.aggregate(unitKey, swapsInUnit, lastSwapRec);
+      if (swapsInUnit.length) lastSwapRec = swapRec;
+
+      // Aggregate Lido (if required)
+      let lidoRec = {};
+      if (this.requireLido) {
+        const lidosInUnit = lidoBuckets.get(unitKey) || [];
+        lidoRec = strategy.aggregateLido(unitKey, lidosInUnit, lastLidoRec);
+        if (lidosInUnit.length) lastLidoRec = lidoRec;
+      }
+
+      const rec = { ...swapRec, ...lidoRec };
+
+      // Update in-memory clean data (match by blockNumber or timestamp)
+      const idx = this.cleanData.findIndex(c => (c.blockNumber ?? c.timestamp) === unitKey);
+      if (idx >= 0) {
+        this.cleanData[idx] = rec;
+      } else {
+        this.cleanData.push(rec);
+      }
+
+      linesToAppend.push(JSON.stringify(rec) + os.EOL);
+    }
+
+    // Trim old data
+    this.trimOld();
+
+    // Append updated records to file
+    if (linesToAppend.length) {
+      fs.appendFileSync(this.cleanFilePath, linesToAppend.join(''), { encoding: 'utf8' });
+    }
+
+    console.log(`[CleanDataManager] Updated clean data, last unit @${nowKey}, n=${this.cleanData.length}`);
+
+    return this.cleanData;
+  }
+
+  /**
+   * Trim clean data older than configured window.
+   * Uses the same window as DataStore.
+   */
+  trimOld() {
+    const windowDays = this.dataStore.timeWindowDays;
+    const windowSecs = windowDays * 24 * 3600;
+    const cutoff = Math.floor(Date.now() / 1000) - windowSecs;
+    const firstInRange = this.cleanData.findIndex(r => r.timestamp >= cutoff);
+    if (firstInRange > 0) {
+      this.cleanData.splice(0, firstInRange);
+    }
+  }
+
+  /**
+   * Persist clean data to file.
+   * @param {boolean} append - If true, append; if false, overwrite
+   */
+  persistCleanData(append = true) {
+    if (!append) {
+      fs.writeFileSync(this.cleanFilePath, '', 'utf8');
+    }
+    for (const entry of this.cleanData) {
+      fs.appendFileSync(this.cleanFilePath, JSON.stringify(entry) + os.EOL, 'utf8');
+    }
+    console.log(`[CleanDataManager] Persisted clean data to ${this.cleanFilePath}`);
+  }
+
+  /**
+   * Get clean data.
+   * @returns {Array<Object>}
+   */
+  getCleanData() {
+    return this.cleanData;
+  }
+
+  /**
+   * Get the latest clean record.
+   * @returns {Object|null}
+   */
+  getLatestClean() {
+    return this.cleanData.length > 0 ? this.cleanData[this.cleanData.length - 1] : null;
+  }
+}

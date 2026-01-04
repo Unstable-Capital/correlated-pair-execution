@@ -3,10 +3,16 @@ import { ethers } from "ethers";
 import path from "path";
 import fs from "fs";
 import os from "os";
-import { fetchHistorical } from "./services/fetchHistorical.js";
+import { fetchHistorical, fetchHistoricalByBlock } from "./services/fetchHistorical.js";
 import { fetchHistoricalLido } from "./services/fetchHistoricalLido.js";
 import { subscribeSwaps  } from "./services/subscribeSwap.js";
+import { subscribeBlocks } from "./services/subscribeBlocks.js";
 import { Executor       } from "./services/executor.js";
+import { DataStore      } from "./services/dataStore.js";
+import { CleanDataManager } from "./services/cleanDataManager.js";
+import { LidoFetcher    } from "./services/lidoFetcher.js";
+import { MinuteBinStrategy } from "./services/strategies/aggregation/MinuteBinStrategy.js";
+import { BlockLastPriceStrategy } from "./services/strategies/aggregation/BlockLastPriceStrategy.js";
 import { executeMeanRevertSignal } from "./services/meanRevertSignal.js";
 import { rpcUrl, erc20Abi, aavePoolProxyImplAbi } from "./config/rpcConfig.js";
 import { wsUrl } from "./config/websocketConfig.js";
@@ -49,6 +55,9 @@ const VALID_FLASH_LOAN_OPTIONS = ['token0', 'token1', 'both', 'none'];
 
 // Valid slippage method options
 const VALID_SLIPPAGE_METHODS = ['adaptive', 'targetBps'];
+
+// Valid strategy type options
+const VALID_STRATEGY_TYPES = ['minuteBin', 'blockLastPrice'];
 
 // ---- CSV utilities / parsers ----
 function parseBool(value, fieldName) {
@@ -169,6 +178,28 @@ function csvToConfig(config, csvPath) {
     } else {
       config.executionFloorBps.push(null);
     }
+
+    // Parse strategyType (optional - defaults to 'minuteBin')
+    const strategyTypeCol = colIdx['strategyType'];
+    if (strategyTypeCol !== undefined && strategyTypeCol !== -1) {
+      const rawStrategyType = r[strategyTypeCol]?.toLowerCase().trim() || 'minuteBin';
+      if (!VALID_STRATEGY_TYPES.includes(rawStrategyType)) {
+        console.error(`[Main] Invalid strategyType '${rawStrategyType}' at row ${rowIdx + 2}: must be minuteBin/blockLastPrice`);
+        process.exit(1);
+      }
+      config.strategyType.push(rawStrategyType);
+    } else {
+      config.strategyType.push('minuteBin');
+    }
+
+    // Parse windowBlocks (optional - required only for blockLastPrice strategy)
+    const windowBlocksCol = colIdx['windowBlocks'];
+    if (windowBlocksCol !== undefined && windowBlocksCol !== -1) {
+      const rawWindowBlocks = r[windowBlocksCol]?.trim();
+      config.windowBlocks.push(rawWindowBlocks ? Number(rawWindowBlocks) : null);
+    } else {
+      config.windowBlocks.push(null);
+    }
   }
 }
 
@@ -222,6 +253,8 @@ function parseValidateArgs() {
     flashLoan: [],
     // Slippage configuration (optional - defaults to adaptive mode)
     slippageMethod: [], signalBps: [], executionFloorBps: [],
+    // Strategy configuration (optional - defaults to minuteBin)
+    strategyType: [], windowBlocks: [],
     // read config from CSV file (global)
     configCsv: false,
     configCsvPath: 'config.csv',
@@ -322,6 +355,19 @@ function parseValidateArgs() {
       case '--execution-floor-bps':
         config.executionFloorBps.push(Number(args[++i]));
         break;
+      case '--strategy-type':
+        {
+          const v = args[++i].toLowerCase().trim();
+          if (!VALID_STRATEGY_TYPES.includes(v)) {
+            console.error(`[Main] Invalid --strategy-type value: must be minuteBin/blockLastPrice`);
+            process.exit(1);
+          }
+          config.strategyType.push(v);
+        }
+        break;
+      case '--window-blocks':
+        config.windowBlocks.push(Number(args[++i]));
+        break;
       case '--help':
         console.log(`
 Usage: node index.js [options]
@@ -348,6 +394,8 @@ Options:
   --slippage-method <adaptive|targetBps>        Slippage calculation method (repeat per pair, default: adaptive)
   --signal-bps <number>                         BPS deviation from mean to trigger signal (repeat per pair, required for targetBps)
   --execution-floor-bps <number>                BPS deviation from mean for minimum execution price (repeat per pair, required for targetBps)
+  --strategy-type <minuteBin|blockLastPrice>    Aggregation strategy (repeat per pair, default: minuteBin)
+  --window-blocks <number>                      Number of blocks for lookback (repeat per pair, required for blockLastPrice)
   --config-csv [path]          Read pairs from CSV (default: ./config.csv); no other args allowed
   --help                       Show this help message
 
@@ -433,6 +481,27 @@ Examples:
       }
       if (config.executionFloorBps[i] > config.signalBps[i]) {
         console.warn(`Warning: executionFloorBps (${config.executionFloorBps[i]}) > signalBps (${config.signalBps[i]}) for pair ${i} - execution band is wider than signal band`);
+      }
+    }
+  }
+
+  // Fill in defaults for optional strategy configuration (for CLI mode without explicit values)
+  while (config.strategyType.length < commonLength) {
+    config.strategyType.push('minuteBin');
+  }
+  while (config.windowBlocks.length < commonLength) {
+    config.windowBlocks.push(null);
+  }
+
+  // Validate strategy configuration
+  ensureAll(config.strategyType, v => VALID_STRATEGY_TYPES.includes(v), 'Error: strategy-type must be minuteBin/blockLastPrice');
+
+  // Validate blockLastPrice requirements
+  for (let i = 0; i < commonLength; i++) {
+    if (config.strategyType[i] === 'blockLastPrice') {
+      if (config.windowBlocks[i] == null || !Number.isInteger(config.windowBlocks[i]) || config.windowBlocks[i] <= 0) {
+        console.error(`Error: windowBlocks is required and must be a positive integer for pair ${i} when using blockLastPrice strategy`);
+        process.exit(1);
       }
     }
   }
@@ -564,6 +633,9 @@ async function main() {
       slippageMethod: config.slippageMethod[i],
       signalBps: config.signalBps[i],
       executionFloorBps: config.executionFloorBps[i],
+      // Strategy configuration
+      strategyType: config.strategyType[i],
+      windowBlocks: config.windowBlocks[i],
     };
 
     // Initialize token contracts to derive symbol-based paths
@@ -872,12 +944,30 @@ async function main() {
 
       let historicalSwaps;
       try {
-        historicalSwaps = await fetchHistorical(
-          cfg.swapFilePath,
-          cfg.poolAddress,
-          cfg.timeWindowDays,
-          cfg.chain,
-        );
+        if (cfg.strategyType === 'blockLastPrice') {
+          // For block-based strategy, fetch by block number
+          const provider = cfg.signer.provider;
+          const currentBlock = await retry(() => provider.getBlockNumber(), {
+            onRetry: (err, attempt) => console.error(`[Main] getBlockNumber retry ${attempt}:`, err?.message || err)
+          });
+          const startBlock = currentBlock - cfg.windowBlocks;
+          console.log(`[Main] Fetching historical swaps from block ${startBlock} to ${currentBlock} (${cfg.windowBlocks} blocks)...`);
+          historicalSwaps = await fetchHistoricalByBlock(
+            cfg.swapFilePath,
+            cfg.poolAddress,
+            cfg.windowBlocks,
+            cfg.chain,
+            currentBlock,
+          );
+        } else {
+          // For time-based strategy, fetch by time window
+          historicalSwaps = await fetchHistorical(
+            cfg.swapFilePath,
+            cfg.poolAddress,
+            cfg.timeWindowDays,
+            cfg.chain,
+          );
+        }
         console.log(`[Main] Loaded ${historicalSwaps.length} historical swaps.`);
       } catch (err) {
         console.error('[Main] Failed to fetch historical swaps:', err);
@@ -903,19 +993,74 @@ async function main() {
         console.log(`[Main] Running in non-Lido mode`);
       }
 
-      historicalSwaps.forEach(s => {
-        s.timestamp = Number(s.timestamp);
-        const sqrtPrice = Number(s.sqrtPriceX96);
-        const sqrtRatio = sqrtPrice / Math.pow(2, 96);
-        s.midPrice = Math.pow(sqrtRatio, 2); // token1/token0 mid price
+      // Create DataStore and initialize with historical data
+      const dataStore = new DataStore({
+        swapFilePath: cfg.swapFilePath,
+        lidoFilePath: LIDO_FILE,
+        timeWindowDays: cfg.timeWindowDays,
+      });
+      dataStore.initialize(historicalSwaps, historicalLido);
+
+      // Create aggregation strategy based on strategyType
+      let aggregationStrategy;
+      if (cfg.strategyType === 'blockLastPrice') {
+        aggregationStrategy = new BlockLastPriceStrategy({
+          windowBlocks: cfg.windowBlocks,
+          requireLido: cfg.requireLido,
+        });
+        console.log(`[Main] Using BlockLastPriceStrategy with ${cfg.windowBlocks} block window`);
+      } else {
+        aggregationStrategy = new MinuteBinStrategy({
+          binSize: cfg.binSize,
+          binOffsetSec: cfg.binOffsetSec,
+          requireLido: cfg.requireLido,
+        });
+        console.log(`[Main] Using MinuteBinStrategy with ${cfg.binSize}s bins`);
+      }
+
+      // Create CleanDataManager
+      const cleanDataManager = new CleanDataManager({
+        strategy: aggregationStrategy,
+        dataStore,
+        cleanFilePath: cfg.cleanFilePath,
+        requireLido: cfg.requireLido,
       });
 
-      const executor = new Executor(historicalSwaps, historicalLido, executeMeanRevertSignal, cfg);
+      // Create LidoFetcher (if required)
+      let lidoFetcher = null;
+      if (cfg.requireLido) {
+        lidoFetcher = new LidoFetcher({
+          rpcQueueName: 'default',
+          pollIntervalMs: 10 * 60 * 1000, // 10 minutes
+        });
+      }
+
+      // Create Executor (orchestrator)
+      const executor = new Executor({
+        dataStore,
+        cleanDataManager,
+        signalFn: executeMeanRevertSignal,
+        binSize: cfg.binSize,
+        binOffsetSec: cfg.binOffsetSec,
+        requireLido: cfg.requireLido,
+        lidoFetcher,
+        queueName: cfg.queueName,
+        // Pass through all other config for signal function
+        ...cfg,
+      });
       try { if (executor.ready) await executor.ready; } catch (err) { console.error('Failed to initialize executor:', err); throw err; }
 
       subscribeSwaps(async swap => {
         executor.emit("newSwap", swap);
       }, cfg.poolAddress, cfg.chain);
+
+      // For block-based strategies, also subscribe to block headers
+      if (cfg.strategyType === 'blockLastPrice') {
+        subscribeBlocks((blockNumber) => {
+          executor.emit("newBlock", blockNumber);
+        }, cfg.chain);
+        console.log(`[Main] Subscribed to block headers for BlockLastPriceStrategy`);
+      }
 
     }); // end single logger context
 
