@@ -9,7 +9,7 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
 
-import { BlockLastPriceStrategy } from '../../../services/strategies/aggregation/BlockLastPriceStrategy.js';
+import { BlockLastPriceStrategy } from '../../aggregation/BlockLastPriceStrategy.js';
 
 describe('BlockLastPriceStrategy', () => {
   let strategy;

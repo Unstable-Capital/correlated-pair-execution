@@ -7,7 +7,7 @@
  */
 
 import assert from 'assert';
-import { LidoFetcher } from '../../../lidoFetcher.js';
+import { LidoFetcher } from '../../services/lidoFetcher.js';
 
 // Test helpers
 function test(name, fn) {

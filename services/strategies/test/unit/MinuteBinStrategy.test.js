@@ -9,7 +9,7 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
 
-import { MinuteBinStrategy } from '../../../services/strategies/aggregation/MinuteBinStrategy.js';
+import { MinuteBinStrategy } from '../../aggregation/MinuteBinStrategy.js';
 
 describe('MinuteBinStrategy', () => {
   let strategy;
