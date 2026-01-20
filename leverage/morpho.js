@@ -498,6 +498,7 @@ export async function morphoRedeemVault({
   tokenSymbol,
   priceUsd,
   estimateGas = false,
+  shareDecimals = null,  // Pass from provider to avoid RPC call
 }) {
   const context = "Morpho RedeemVault";
   const signerAddress = ensureSignerAddress(signingVaultContract, context);
@@ -528,18 +529,14 @@ export async function morphoRedeemVault({
       );
     }
 
-    let shareDecimals = null;
-    try {
+    // Use provided shareDecimals (from provider, fetched at startup) or fetch via RPC as fallback
+    let resolvedShareDecimals = shareDecimals;
+    if (resolvedShareDecimals == null) {
       const decimalsValue = await signingVaultContract.decimals();
-      shareDecimals = Number(decimalsValue);
-    } catch (err) {
-      console.log(`[${context}] Failed to read share decimals: ${err}`);
+      resolvedShareDecimals = Number(decimalsValue);
     }
 
-    const formattedShares =
-      shareDecimals != null
-        ? ethers.formatUnits(shares, shareDecimals)
-        : shares.toString();
+    const formattedShares = ethers.formatUnits(shares, resolvedShareDecimals);
     const shareSource =
       sharesAmount === "max" || sharesAmount == null
         ? "full balance"

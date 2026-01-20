@@ -125,6 +125,8 @@ export class SupplyWithdrawHandler extends ActionHandler {
             thresholdMethod: cfg?.thresholdMethod,
             signalBps: cfg?.signalBps,
             action: `${tokenSlot.toUpperCase()}_SUPPLY`,
+            // Skip gas cost estimation RPC calls (saves 2-4s)
+            skipGasCostEstimation: true,
           }
         );
 

@@ -44,6 +44,7 @@ export class MorphoEarningProvider extends BaseProvider {
    * @param {string} params.marketRole - Market role
    * @param {Object} [params.oracleFeeds] - Oracle feed config { feed1, feed2, decimals: { feed1, feed2 } }
    * @param {number} params.assetDecimals - Decimals for the asset token
+   * @param {number} params.shareDecimals - Decimals for the vault share token (ERC4626)
    */
   constructor({
     id,
@@ -56,6 +57,7 @@ export class MorphoEarningProvider extends BaseProvider {
     marketRole,
     oracleFeeds = null,
     assetDecimals = 18,
+    shareDecimals = 18,
   }) {
     super({
       id,
@@ -76,6 +78,8 @@ export class MorphoEarningProvider extends BaseProvider {
     this.oracleFeeds = oracleFeeds;
     // Store asset decimals at construction (immutable)
     this.assetDecimals = assetDecimals;
+    // Store share decimals at construction (immutable, ERC4626 vaults)
+    this.shareDecimals = shareDecimals;
   }
 
   // ========== Multicall Support ==========
@@ -377,6 +381,7 @@ export class MorphoEarningProvider extends BaseProvider {
       assetDecimals,
       tokenSymbol,
       priceUsd,
+      shareDecimals: this.shareDecimals,
     });
   }
 
@@ -417,44 +422,36 @@ export class MorphoEarningProvider extends BaseProvider {
 applyMixins(MorphoEarningProvider, [EarningBehavior]);
 
 /**
- * Read feed decimals at startup (immutable, read once).
- * @param {Object} feedConfig - { feed1, feed2 } feed addresses
+ * Fetch feed decimals from Chainlink contract.
+ * Called once at startup and cached - not per-trade.
+ * @param {string} feedAddress - Chainlink feed address
  * @param {Object} provider - Ethers provider
- * @returns {Promise<Object>} { feed1, feed2, decimals: { feed1, feed2 } }
+ * @returns {Promise<number>} Decimals (8 for USD feeds, 18 for ratio feeds)
  */
-async function readFeedDecimals(feedConfig, provider) {
+async function fetchFeedDecimals(feedAddress, provider) {
+  const contract = new ethers.Contract(feedAddress, CHAINLINK_ABI, provider);
+  return Number(await contract.decimals());
+}
+
+/**
+ * Get feed config with decimals.
+ * Fetches decimals via RPC once at startup and caches them in the returned config.
+ * @param {Object} feedConfig - { feed1, feed2 } feed addresses
+ * @param {Object} provider - Ethers provider for RPC calls
+ * @returns {Promise<Object|null>} { feed1, feed2, decimals: { feed1, feed2 } }
+ */
+async function getFeedConfigWithDecimals(feedConfig, provider) {
   if (!feedConfig) return null;
 
   const { feed1, feed2 } = feedConfig;
-  const decimals = { feed1: 8, feed2: 8 }; // Default Chainlink decimals
 
-  const promises = [];
+  // Fetch decimals in parallel
+  const [feed1Decimals, feed2Decimals] = await Promise.all([
+    feed1 ? fetchFeedDecimals(feed1, provider) : Promise.resolve(0),
+    feed2 ? fetchFeedDecimals(feed2, provider) : Promise.resolve(0),
+  ]);
 
-  if (feed1 && feed1 !== ZERO_ADDRESS) {
-    const feedContract = new ethers.Contract(feed1, CHAINLINK_ABI, provider);
-    promises.push(
-      feedContract.decimals()
-        .then(d => { decimals.feed1 = Number(d); })
-        .catch(err => {
-          console.warn(`[Earning] Failed to read feed1 decimals: ${err.message}`);
-        })
-    );
-  }
-
-  if (feed2 && feed2 !== ZERO_ADDRESS) {
-    const feedContract = new ethers.Contract(feed2, CHAINLINK_ABI, provider);
-    promises.push(
-      feedContract.decimals()
-        .then(d => { decimals.feed2 = Number(d); })
-        .catch(err => {
-          console.warn(`[Earning] Failed to read feed2 decimals: ${err.message}`);
-        })
-    );
-  }
-
-  await Promise.all(promises);
-
-  return { feed1, feed2, decimals };
+  return { feed1, feed2, decimals: { feed1: feed1Decimals, feed2: feed2Decimals } };
 }
 
 /**
@@ -471,7 +468,7 @@ function lookupAssetFeeds(chain, assetAddress) {
   return chainFeeds[normalizedAddress] || null;
 }
 
-export function createMorphoEarningProvider({ chain, chainNumericId, vault, assetSlot, assetContract, marketRole, oracleFeeds = null, assetDecimals = 18 }) {
+export function createMorphoEarningProvider({ chain, chainNumericId, vault, assetSlot, assetContract, marketRole, oracleFeeds = null, assetDecimals = 18, shareDecimals = 18 }) {
   const id = createProviderId("morpho", [chain, "vault", vault.address]);
   const signer = assetContract.runner;
   if (!signer) {
@@ -494,26 +491,28 @@ export function createMorphoEarningProvider({ chain, chainNumericId, vault, asse
     marketRole,
     oracleFeeds,
     assetDecimals,
+    shareDecimals,
   });
 }
 
 export async function createMorphoEarningProviders({ chain, tokenService }) {
   const result = [];
   const chainNumericId = chainIds[chain];
-  const provider = tokenService.getContract('token0').runner?.provider || tokenService.getContract('token0').runner;
 
   const assets = [
     { slot: "token0", address: tokenService.getAddress('token0'), contract: tokenService.getContract('token0') },
     { slot: "token1", address: tokenService.getAddress('token1'), contract: tokenService.getContract('token1') },
   ];
 
-  // Look up and cache oracle feeds for each asset (read decimals once at startup)
+  // Look up oracle feeds for each asset and fetch decimals once at startup
   const assetOracleFeeds = {};
+  // Get provider from first asset contract for RPC calls
+  const provider = assets[0]?.contract?.runner;
   for (const { address } of assets) {
     const feedConfig = lookupAssetFeeds(chain, address);
-    if (feedConfig) {
-      assetOracleFeeds[address.toLowerCase()] = await readFeedDecimals(feedConfig, provider);
-      console.log(`[Earning] Loaded oracle feeds for asset ${address}`);
+    if (feedConfig && provider) {
+      assetOracleFeeds[address.toLowerCase()] = await getFeedConfigWithDecimals(feedConfig, provider);
+      console.log(`[Earning] Loaded oracle feeds for asset ${address} (decimals fetched)`);
     }
   }
 
@@ -532,6 +531,10 @@ export async function createMorphoEarningProviders({ chain, tokenService }) {
       const assetDecimals = tokenService.getDecimals(slot);
 
       for (const vault of vaults) {
+        // Fetch share decimals at startup (ERC4626 vaults, immutable)
+        const vaultContract = new ethers.Contract(vault.address, ['function decimals() view returns (uint8)'], provider);
+        const shareDecimals = Number(await vaultContract.decimals());
+
         const earningProvider = createMorphoEarningProvider({
           chain,
           chainNumericId,
@@ -540,6 +543,7 @@ export async function createMorphoEarningProviders({ chain, tokenService }) {
           assetContract,
           oracleFeeds,
           assetDecimals,
+          shareDecimals,
         });
         earningProvider.state = vault.state;
         earningProvider.vault = vault;

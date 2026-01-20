@@ -215,8 +215,8 @@ export async function getComparedQuotes({
           provider
         );
         const roundData = await priceFeed.latestRoundData();
-        const decimals = await priceFeed.decimals();
-        nativeTokenPriceUsd = Number(ethers.formatUnits(roundData.answer, decimals));
+        // Chainlink USD feeds always use 8 decimals (protocol standard)
+        nativeTokenPriceUsd = Number(roundData.answer) / 1e8;
       } catch {
         // Keep as null
       }

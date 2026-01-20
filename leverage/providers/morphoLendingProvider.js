@@ -625,19 +625,24 @@ async function readOracleFeedAddresses(oracleAddress, provider) {
 
     console.log(`[Morpho] Oracle ${oracleAddress} feeds: BASE_FEED_1=${baseFeed1}, BASE_FEED_2=${baseFeed2}, QUOTE_FEED_1=${quoteFeed1}, QUOTE_FEED_2=${quoteFeed2}`);
 
-    // Read decimals for each non-zero feed (immutable, only need to read once)
-    const feedAddresses = [baseFeed1, baseFeed2, quoteFeed1, quoteFeed2];
-    const decimalsPromises = feedAddresses.map(async (feedAddr) => {
-      if (!feedAddr || feedAddr === ZERO_ADDRESS) {
-        return 0; // Zero address feeds return 1, decimals don't matter
-      }
-      const feedContract = new ethers.Contract(feedAddr, CHAINLINK_ABI, provider);
-      return feedContract.decimals();
-    });
+    // Fetch decimals via RPC for all non-zero feeds (called once at startup)
+    const isZero = (addr) => !addr || addr === ZERO_ADDRESS;
 
-    const [baseFeed1Decimals, baseFeed2Decimals, quoteFeed1Decimals, quoteFeed2Decimals] = await Promise.all(decimalsPromises);
+    const fetchDecimals = async (feedAddr) => {
+      if (isZero(feedAddr)) return 0;
+      const contract = new ethers.Contract(feedAddr, CHAINLINK_ABI, provider);
+      return Number(await contract.decimals());
+    };
 
-    console.log(`[Morpho] Oracle feed decimals: BASE_FEED_1=${baseFeed1Decimals}, BASE_FEED_2=${baseFeed2Decimals}, QUOTE_FEED_1=${quoteFeed1Decimals}, QUOTE_FEED_2=${quoteFeed2Decimals}`);
+    // Fetch all decimals in parallel
+    const [baseFeed1Decimals, baseFeed2Decimals, quoteFeed1Decimals, quoteFeed2Decimals] = await Promise.all([
+      fetchDecimals(baseFeed1),
+      fetchDecimals(baseFeed2),
+      fetchDecimals(quoteFeed1),
+      fetchDecimals(quoteFeed2),
+    ]);
+
+    console.log(`[Morpho] Oracle ${oracleAddress} decimals: baseFeed1=${baseFeed1Decimals}, baseFeed2=${baseFeed2Decimals}, quoteFeed1=${quoteFeed1Decimals}, quoteFeed2=${quoteFeed2Decimals}`);
 
     return {
       baseFeed1,
@@ -645,10 +650,10 @@ async function readOracleFeedAddresses(oracleAddress, provider) {
       quoteFeed1,
       quoteFeed2,
       decimals: {
-        baseFeed1: Number(baseFeed1Decimals),
-        baseFeed2: Number(baseFeed2Decimals),
-        quoteFeed1: Number(quoteFeed1Decimals),
-        quoteFeed2: Number(quoteFeed2Decimals),
+        baseFeed1: baseFeed1Decimals,
+        baseFeed2: baseFeed2Decimals,
+        quoteFeed1: quoteFeed1Decimals,
+        quoteFeed2: quoteFeed2Decimals,
       },
     };
   } catch (err) {
@@ -689,18 +694,9 @@ export async function createMorphoLendingProvider({
   const oracleFeeds = await readOracleFeedAddresses(oracleAddress, provider);
 
   // Get ETH/USD feed for this chain (required for converting relative prices to USD)
+  // Chainlink USD price feeds always use 8 decimals (protocol standard)
   const ethUsdFeedAddress = chainlinkEthUsdFeed[chain];
-  let ethUsdFeed = null;
-  if (ethUsdFeedAddress) {
-    // Read ETH/USD feed decimals (typically 8 for Chainlink USD feeds)
-    try {
-      const feedContract = new ethers.Contract(ethUsdFeedAddress, CHAINLINK_ABI, provider);
-      const feedDecimals = await feedContract.decimals();
-      ethUsdFeed = { address: ethUsdFeedAddress, decimals: Number(feedDecimals) };
-    } catch (err) {
-      console.warn(`[Morpho] Failed to read ETH/USD feed decimals for ${chain}: ${err.message}`);
-    }
-  }
+  const ethUsdFeed = ethUsdFeedAddress ? { address: ethUsdFeedAddress, decimals: 8 } : null;
 
   return new MorphoLendingProvider({
     id,
