@@ -16,7 +16,7 @@ import assert from 'assert';
 import fs from 'fs';
 import { fetchHistoricalByBlock } from '../../services/fetchHistorical.js';
 import { JsonRpcProvider } from 'ethers';
-import { rpcUrl } from '../../config/rpcConfig.js';
+import { rpcUrl } from '../../config/urls.js';
 
 // Configuration
 const CHAIN = process.env.CHAIN || 'base';
@@ -205,7 +205,10 @@ async function runTests() {
     // Cleanup
     try {
       fs.unlinkSync(tempFile);
-    } catch {}
+    } catch (err) {
+      // Non-critical: temp cleanup failure shouldn't fail tests
+      console.warn('[Cleanup] Failed to remove temp file:', err.message);
+    }
   }
 
   // ========== Summary ==========

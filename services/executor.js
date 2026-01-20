@@ -2,7 +2,7 @@
  * Executor (Orchestrator) - Wires components together and handles triggers.
  *
  * Responsibilities:
- * - Wires DataStore, CleanDataManager, and signal function together
+ * - Wires DataStore, CleanDataManager, and SignalExecutor together
  * - Forwards events to strategy (newSwap, newBlock)
  * - Listens to strategy's 'dataReady' events to trigger pipeline
  * - Coordinates Lido fetching via LidoFetcher (if required)
@@ -11,23 +11,28 @@
  * Does NOT handle:
  * - Raw data storage (delegated to DataStore)
  * - Data aggregation (delegated to CleanDataManager)
- * - Signal calculation (delegated to signal function)
+ * - Signal calculation (delegated to SignalExecutor)
  * - Lido fetching logic (delegated to LidoFetcher)
  * - Timing logic (delegated to strategy)
  */
 
 import EventEmitter from 'events';
-import { scheduleSerialDebounced } from './serialQueue.js';
+import { initSerialQueue, scheduleSerialDebounced } from './serialQueue.js';
+import { runWithLoggerContext } from './logger.js';
+
+// Default debounce if strategy doesn't specify
+const DEFAULT_DEBOUNCE_SECS = 1;
 
 export class Executor extends EventEmitter {
   /**
    * @param {Object} config
    * @param {Object} config.dataStore - DataStore instance for raw data
    * @param {Object} config.cleanDataManager - CleanDataManager instance for clean data
-   * @param {Function} config.signalFn - Signal function (cleanData, requireLido, config) => void
+   * @param {Object} config.signalExecutor - SignalExecutor instance for signal execution
    * @param {boolean} [config.requireLido] - Whether Lido data is required
    * @param {Object} [config.lidoFetcher] - LidoFetcher instance (required if requireLido=true)
    * @param {string} [config.queueName] - Queue name for serial debouncing
+   * @param {Object} [config.loggerContext] - Logger context for ALS (prefix, stream, etc.)
    */
   constructor(config) {
     super();
@@ -39,18 +44,22 @@ export class Executor extends EventEmitter {
     if (!config.cleanDataManager) {
       throw new Error('[Executor] config.cleanDataManager is required');
     }
-    if (!config.signalFn) {
-      throw new Error('[Executor] config.signalFn is required');
+    if (!config.signalExecutor) {
+      throw new Error('[Executor] config.signalExecutor is required');
     }
 
     this.config = config;
     this.dataStore = config.dataStore;
     this.cleanDataManager = config.cleanDataManager;
-    this.signalFn = config.signalFn;
+    this.signalExecutor = config.signalExecutor;
     this.strategy = config.cleanDataManager.strategy;
 
     this.requireLido = config.requireLido ?? false;
     this.queueName = String(config.queueName ?? 'runSignal');
+    this.cycleCount = 0;
+    // Start paused if manualSignal mode is enabled
+    this.paused = config.manualSignal ?? false;
+    this.loggerContext = config.loggerContext ?? null;
 
     // LidoFetcher (optional, required if requireLido=true)
     this.lidoFetcher = config.lidoFetcher ?? null;
@@ -59,14 +68,29 @@ export class Executor extends EventEmitter {
       throw new Error('[Executor] config.lidoFetcher is required when requireLido=true');
     }
 
+    // Ready promise - resolves when async initialization completes
+    // Await this before using the executor to ensure Lido data is available
+    this.ready = null;
+
+    // Initialize serial queue with strategy-recommended debounce
+    const debounceSecs = this.strategy.recommendedDebounceSecs ?? DEFAULT_DEBOUNCE_SECS;
+    initSerialQueue({ minGapSecs: debounceSecs });
+
     console.log(
       `[Executor] Initializing with ${this.dataStore.getSwaps().length} swaps ` +
-      `and ${this.dataStore.getLido().length} Lido records. Lido required: ${this.requireLido}`
+      `and ${this.dataStore.getLido().length} Lido records. Lido required: ${this.requireLido}, ` +
+      `debounce: ${debounceSecs}s`
     );
 
+    // Log manual signal mode if enabled
+    if (this.paused) {
+      console.log('[Executor] MANUAL SIGNAL MODE - automatic signals disabled, use REPL commands to trigger trades');
+    }
+
     // Initialize Lido fetching if required
+    // Set this.ready so callers can await initialization
     if (this.requireLido) {
-      this.initLidoFetching();
+      this.ready = this.initLidoFetching();
     }
 
     // Build initial clean data
@@ -75,19 +99,25 @@ export class Executor extends EventEmitter {
     // Listen to strategy's 'dataReady' events
     if (this.strategy.on) {
       this.strategy.on('dataReady', (_event) => {
-        scheduleSerialDebounced(this.queueName, Date.now(), () => this.runPipeline());
+        // Skip if paused (REPL commands can still trigger cycles manually)
+        if (this.paused) {
+          return;
+        }
+        // Convert milliseconds to seconds for serialQueue
+        const nowSecs = Math.floor(Date.now() / 1000);
+        scheduleSerialDebounced(this.queueName, nowSecs, () => this.runPipeline());
       });
     }
 
     // Handle newSwap events - forward to strategy
     this.on('newSwap', async swap => {
       try {
-        // Append to data store
-        await this.dataStore.appendSwap(swap);
+        // Append to data store (returns normalized swap)
+        const normalizedSwap = await this.dataStore.appendSwap(swap);
 
-        // Forward to strategy for timing decisions
+        // Forward normalized swap to strategy for timing decisions
         if (this.strategy.onSwap) {
-          this.strategy.onSwap(swap);
+          this.strategy.onSwap(normalizedSwap);
         }
       } catch (error) {
         console.error(`[Executor] newSwap failed @${swap.timestamp}:`, error);
@@ -145,15 +175,84 @@ export class Executor extends EventEmitter {
 
   /**
    * Run the full pipeline: update clean data → run signal.
+   * Wraps execution in logger context if available.
+   * @param {Object} [options] - Optional overrides
+   * @param {string} [options.forcedSignal] - Force a specific signal
+   * @returns {Promise<Object|null>} Execution result with position, positionData, action, signal
    */
-  async runPipeline() {
-    try {
-      this.cleanDataManager.updateClean();
-      await this.signalFn(this.cleanDataManager.getCleanData(), this.requireLido, this.config);
-    } catch (err) {
-      console.error('[Executor] runPipeline failed:', err);
-      // Non-breaking: continue
+  async runPipeline(options = {}) {
+    let result = null;
+    const pipelineWork = async () => {
+      try {
+        this.cycleCount++;
+        this.cleanDataManager.updateClean();
+        const cleanData = this.cleanDataManager.getCleanData();
+        const execOptions = {
+          dryRun: this.config.dryRun ?? false,
+          forcedSignal: options.forcedSignal ?? null,
+        };
+        result = await this.signalExecutor.execute(cleanData, this.config, this.requireLido, execOptions);
+      } catch (err) {
+        console.error('[Executor] runPipeline failed:', err);
+        // Non-breaking: continue
+      }
+    };
+
+    // Wrap in logger context if available (ensures logs go to file)
+    if (this.loggerContext) {
+      await runWithLoggerContext(this.loggerContext, pipelineWork);
+    } else {
+      await pipelineWork();
     }
+    return result;
+  }
+
+  /**
+   * Run pipeline with a forced signal (for REPL use).
+   * @param {string} signal - Signal to force (TOKEN0_BUY, TOKEN1_BUY, etc.)
+   */
+  async runPipelineWithSignal(signal) {
+    return this.runPipeline({ forcedSignal: signal });
+  }
+
+  /**
+   * Get current threshold info without executing any action.
+   * Useful for REPL display of signal state.
+   * @returns {Object|null} Threshold info including computed signal
+   */
+  getThresholdInfo() {
+    this.cleanDataManager.updateClean();
+    const cleanData = this.cleanDataManager.getCleanData();
+    return this.signalExecutor.getThresholdInfo(cleanData, this.config, this.requireLido);
+  }
+
+  /**
+   * Pause automatic event-driven cycles.
+   * REPL commands can still trigger cycles manually.
+   */
+  pause() {
+    if (!this.paused) {
+      this.paused = true;
+      console.log('[Executor] Paused - automatic cycles disabled, manual commands still work');
+    }
+  }
+
+  /**
+   * Resume automatic event-driven cycles.
+   */
+  resume() {
+    if (this.paused) {
+      this.paused = false;
+      console.log('[Executor] Resumed - automatic cycles enabled');
+    }
+  }
+
+  /**
+   * Check if executor is paused.
+   * @returns {boolean}
+   */
+  isPaused() {
+    return this.paused;
   }
 
   /**
@@ -163,6 +262,7 @@ export class Executor extends EventEmitter {
   getCleanData() {
     return this.cleanDataManager.getCleanData();
   }
+
 
   /**
    * Stop all background processes (strategy timers, Lido polling, etc.).

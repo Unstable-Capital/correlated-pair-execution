@@ -46,8 +46,12 @@ import { getComparedQuotes } from '../../aggregator/swapUtils.js';
  * @param {Object} [params.meta={}] - Token metadata for USD calculations
  * @param {string} [params.slippageMethod='adaptive'] - Slippage method: 'adaptive' or 'targetBps'
  * @param {number} [params.meanPrice=null] - Mean price for targetBps mode
- * @param {number} [params.executionFloorBps=null] - Execution floor in basis points for targetBps mode
- * @param {string} [params.action=null] - Trading action for directional target (TOKEN0_LEVERAGE, TOKEN1_LEVERAGE, TOKEN0_DELEVERAGE, TOKEN1_DELEVERAGE)
+ * @param {number} [params.executionSignalBpsDiff=null] - BPS adjustment from signal (positive=stricter, negative=looser)
+ * @param {string} [params.thresholdMethod='bps'] - Signal threshold method: 'bps' or 'percentile'
+ * @param {number} [params.signalBps=0] - Signal BPS for BPS threshold mode
+ * @param {number} [params.signalThresholdPrice=null] - Signal threshold price for percentile mode
+ * @param {string} [params.signal=null] - Signal type (TOKEN0_BUY, TOKEN1_MEAN_REVERT, etc.) for slippage calculation
+ * @param {string} [params.action=null] - Trading action for directional target (LONG_TOKEN0, LONG_TOKEN1, CLOSE_LONG_TOKEN0, CLOSE_LONG_TOKEN1)
  * @returns {Promise<OptimizedQuoteResult>}
  */
 export async function getOptimizedQuote({
@@ -62,7 +66,11 @@ export async function getOptimizedQuote({
   meta = {},
   slippageMethod = 'adaptive',
   meanPrice = null,
-  executionFloorBps = null,
+  executionSignalBpsDiff = null,
+  thresholdMethod = 'bps',
+  signalBps = 0,
+  signalThresholdPrice = null,
+  signal = null,
   action = null,
 }) {
   console.log(`[FlashLoan Quote] Getting optimized quote for ${amount} wei ${fromToken} → ${toToken} on ${chain}${slippageMethod === 'targetBps' ? ` (targetBps mode)` : ''}`);
@@ -81,7 +89,11 @@ export async function getOptimizedQuote({
     logComparison: false, // We'll log our own format
     slippageMethod,
     meanPrice,
-    executionFloorBps,
+    executionSignalBpsDiff,
+    thresholdMethod,
+    signalBps,
+    signalThresholdPrice,
+    signal,
     action,
   });
 

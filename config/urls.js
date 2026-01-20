@@ -1,0 +1,58 @@
+import "dotenv/config";
+
+// RPC URLs by chain
+export const rpcUrl = {
+  base: process.env.RPC_URL_BASE,
+  mainnet: process.env.RPC_URL_MAINNET,
+  arbitrum: process.env.RPC_URL_ARBITRUM,
+};
+
+// WebSocket URLs by chain
+export const wsUrl = {
+  base: process.env.WS_RPC_URL_BASE,
+  mainnet: process.env.WS_RPC_URL_MAINNET,
+  arbitrum: process.env.WS_RPC_URL_ARBITRUM
+};
+
+// Subgraph URLs
+export const uniswapSubgraphUrl = {
+  base: process.env.UNISWAP_SUBGRAPH_URL_BASE,
+  mainnet: process.env.UNISWAP_SUBGRAPH_URL_MAINNET,
+  arbitrum: process.env.UNISWAP_SUBGRAPH_URL_ARBITRUM,
+};
+
+export const lidoSubgraphUrl = process.env.LIDO_SUBGRAPH_URL;
+
+// API URLs
+export const BLUE_API_URL = process.env.BLUE_API_URL || "https://blue-api.morpho.org/graphql";
+
+/**
+ * Validate that required URLs are configured for a given chain.
+ * Call this at startup before using URLs.
+ * @param {string} chain - Chain name (base, mainnet, arbitrum)
+ * @param {Object} options - Which URLs are required
+ * @param {boolean} [options.rpc=true] - Require RPC URL
+ * @param {boolean} [options.ws=true] - Require WebSocket URL
+ * @param {boolean} [options.subgraph=false] - Require Uniswap subgraph URL
+ * @throws {Error} If required URLs are missing
+ */
+export function validateUrlsForChain(chain, options = {}) {
+  const { rpc = true, ws = true, subgraph = false } = options;
+  const missing = [];
+
+  if (rpc && !rpcUrl[chain]) {
+    missing.push(`RPC_URL_${chain.toUpperCase()}`);
+  }
+  if (ws && !wsUrl[chain]) {
+    missing.push(`WS_RPC_URL_${chain.toUpperCase()}`);
+  }
+  if (subgraph && !uniswapSubgraphUrl[chain]) {
+    missing.push(`UNISWAP_SUBGRAPH_URL_${chain.toUpperCase()}`);
+  }
+
+  if (missing.length > 0) {
+    throw new Error(
+      `[Config] Missing required environment variables for chain "${chain}": ${missing.join(', ')}`
+    );
+  }
+}

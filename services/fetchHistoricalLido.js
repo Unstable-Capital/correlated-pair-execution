@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
-import { lidoSubgraphUrl, fetchParams } from '../config/historicalConfig.js';
+import { lidoSubgraphUrl } from '../config/urls.js';
+import { fetchParams } from '../config/historical.js';
 import { request, gql }  from 'graphql-request';
 import { retry } from './retry.js';
 
@@ -81,9 +82,9 @@ export async function fetchHistoricalLido(outFile, timeWindowDays) {
         // Retry fetch on transient/network errors. If retries exhausted, let it throw to propagate.
         const batch = await retry(
           () => fetchTransfers(mySkip, first, timestampGte),
-          { 
+          {
             retries: 3, delayMs: 500, factor: 2,
-            onRetry: (err, attempt) => console.error(`[FetchHistoricalLido] Worker ${id} retry ${attempt} at skip=${mySkip}:`, err)
+            label: `[FetchHistoricalLido] Worker ${id} skip=${mySkip}`
           }
         ); // `retry` throws error if # of attempts exceeded
 

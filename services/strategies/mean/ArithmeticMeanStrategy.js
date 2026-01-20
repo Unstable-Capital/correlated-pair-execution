@@ -10,7 +10,7 @@
  * - MAD scaled by 1.4826 for consistency with normal distribution
  * - Adaptive z-threshold starting at 3.5, incrementing by 0.5 up to 10
  * - Limits outlier removal to 1% of data
- * - Normal distribution-based thresholds (or BPS-based override)
+ * - Threshold calculation: percentile-based (normal distribution) or BPS-based
  */
 
 import { MeanStrategy } from './MeanStrategy.js';
@@ -24,6 +24,7 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
    * @param {number} [config.zIncrement=0.5] - Z increment when too many outliers
    * @param {number} [config.maxZ=10] - Maximum z-threshold
    * @param {number} [config.maxRemovalRatio=0.01] - Maximum ratio of outliers to remove
+   * @param {boolean} [config.skipOutlierRemoval=false] - Skip outlier removal entirely
    */
   constructor(config = {}) {
     super(config);
@@ -32,20 +33,21 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
     this.zIncrement = config.zIncrement ?? 0.5;
     this.maxZ = config.maxZ ?? 10;
     this.maxRemovalRatio = config.maxRemovalRatio ?? 0.01;
+    this.skipOutlierRemoval = config.skipOutlierRemoval ?? false;
   }
 
   /**
    * Compute mean and thresholds with MAD-based outlier removal.
    * @param {Array<number>} values - Price values (must be positive)
    * @param {Object} params - Computation parameters
-   * @param {number} params.highPct - Upper percentile (e.g., 95)
-   * @param {number} params.lowPct - Lower percentile (e.g., 5)
-   * @param {string} [params.slippageMethod] - 'targetBps' for BPS-based thresholds
-   * @param {number} [params.signalBps] - BPS value for targetBps method
+   * @param {number} params.highPct - Upper percentile (e.g., 95) - used when thresholdMethod is 'percentile'
+   * @param {number} params.lowPct - Lower percentile (e.g., 5) - used when thresholdMethod is 'percentile'
+   * @param {string} [params.thresholdMethod='percentile'] - 'percentile' or 'bps'
+   * @param {number} [params.signalBps] - BPS value for thresholdMethod='bps'
    * @returns {{mu: number, thresholdHigh: number, thresholdLow: number, sigma: number, filteredCount: number, outlierCount: number, zThreshold: number}}
    */
   compute(values, params) {
-    const { highPct, lowPct, slippageMethod, signalBps } = params;
+    const { highPct, lowPct, thresholdMethod = 'percentile', signalBps } = params;
 
     // Pre-compute log space representations for robust MAD-based filtering
     const datapoints = values.map(value => ({
@@ -62,8 +64,10 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
     let filteredPoints = datapoints;
     let outliers = [];
 
-    // If mad === 0, it's a perfectly stable dataset, skip outlier removal
-    if (mad !== 0) {
+    // Skip outlier removal if configured or if mad === 0 (perfectly stable dataset)
+    if (this.skipOutlierRemoval) {
+      console.log('[ArithmeticMeanStrategy] Outlier removal skipped (skipOutlierRemoval=true)');
+    } else if (mad !== 0) {
       const scoredPoints = datapoints.map(dp => ({
         ...dp,
         z: (dp.logValue - median) / (this.madScale * mad),
@@ -108,9 +112,9 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
     // Calculate thresholds
     let thresholdHigh, thresholdLow;
 
-    if (slippageMethod === 'targetBps') {
+    if (thresholdMethod === 'bps') {
       if (!signalBps || signalBps <= 0) {
-        throw new Error('[ArithmeticMeanStrategy] signalBps required and must be > 0 for targetBps method');
+        throw new Error('[ArithmeticMeanStrategy] signalBps required and must be > 0 for thresholdMethod=bps');
       }
       const bpsFactor = signalBps / 10000;
       thresholdHigh = mu * (1 + bpsFactor);
@@ -120,6 +124,7 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
         `µ=${mu.toFixed(6)}, low=${thresholdLow.toFixed(6)}, high=${thresholdHigh.toFixed(6)}, n=${filteredValues.length}`
       );
     } else {
+      // Default: percentile-based thresholds
       thresholdHigh = jStat.normal.inv(highPct / 100, mu, sigma);
       thresholdLow = jStat.normal.inv(lowPct / 100, mu, sigma);
       console.log(

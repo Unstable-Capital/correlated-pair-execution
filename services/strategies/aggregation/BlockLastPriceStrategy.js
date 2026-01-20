@@ -15,14 +15,16 @@
 
 import EventEmitter from 'events';
 import { AggregationStrategy } from './AggregationStrategy.js';
+import { avgBlockTimeMs, DEFAULT_BLOCK_TIME_MS } from '../../../config/chains.js';
 
-// Soft finalization delay in milliseconds
-const SOFT_FINALIZATION_DELAY_MS = 1000;
+// Maximum debounce window in milliseconds
+const MAX_DEBOUNCE_MS = 1000;
 
 export class BlockLastPriceStrategy extends AggregationStrategy {
   /**
    * @param {Object} config
    * @param {number} config.windowBlocks - Number of blocks to look back
+   * @param {number} [config.chainId] - Chain ID for block time configuration
    * @param {boolean} [config.requireLido] - Whether Lido data is required
    */
   constructor(config) {
@@ -31,6 +33,25 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
       throw new Error('BlockLastPriceStrategy requires a positive windowBlocks');
     }
     this.windowBlocks = config.windowBlocks;
+    this.chainId = config.chainId;
+
+    // Calculate chain-aware timing
+    const blockTimeMs = avgBlockTimeMs[this.chainId] ?? DEFAULT_BLOCK_TIME_MS;
+
+    // Soft finalization: 50% of block time, capped at MAX_DEBOUNCE_MS
+    this.softFinalizationDelayMs = Math.min(
+      MAX_DEBOUNCE_MS,
+      Math.floor(blockTimeMs * 0.5)
+    );
+
+    // Recommended debounce for serial queue: same as soft finalization delay
+    // Converted to seconds for serialQueue compatibility
+    this.recommendedDebounceSecs = this.softFinalizationDelayMs / 1000;
+
+    console.log(
+      `[BlockLastPrice] Chain ${this.chainId}: blockTime=${blockTimeMs}ms, ` +
+      `softDelay=${this.softFinalizationDelayMs}ms, debounce=${this.recommendedDebounceSecs}s`
+    );
 
     // Block data buffers
     this.blockBuffer = new Map();      // blockNum → { swaps: [], timer: null }
@@ -72,10 +93,10 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
 
       const timer = setTimeout(() => {
         this.softFinalize(blockNum);
-      }, SOFT_FINALIZATION_DELAY_MS);
+      }, this.softFinalizationDelayMs);
 
       this.blockBuffer.get(blockNum).timer = timer;
-      console.log(`[BlockLastPrice] First swap of block ${blockNum}, starting ${SOFT_FINALIZATION_DELAY_MS}ms timer`);
+      console.log(`[BlockLastPrice] First swap of block ${blockNum}, starting ${this.softFinalizationDelayMs}ms timer`);
     }
 
     // Buffer the swap (maintain logIndex order)
@@ -229,7 +250,8 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
   }
 
   /**
-   * Aggregate swaps within a block (interface compatibility).
+   * Aggregate swaps within a block (AggregationStrategy interface).
+   * Wraps aggregateBlock() and adds carry-forward logic for empty blocks.
    * @param {number} blockNum - Block number
    * @param {Array<Object>} swaps - Swaps in this block
    * @param {Object|null} prevRecord - Previous record for carry-forward
@@ -348,47 +370,44 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
       bucket.sort((a, b) => (a.logIndex || 0) - (b.logIndex || 0));
     });
 
-    // Group Lido records by block (approximate - use timestamp to find nearest block)
-    // For now, we'll skip Lido grouping by block since Lido updates are infrequent
-    // and we'll just carry forward the latest Lido value
-    const lidoByTimestamp = lido ? [...lido].sort((a, b) => a.timestamp - b.timestamp) : [];
+    // Group Lido records by block number
+    const lidoBuckets = {};
+    if (this.requireLido && lido) {
+      lido.forEach(r => {
+        const key = r.blockNumber;
+        if (key === undefined) {
+          console.warn('[BlockLastPrice] Lido record missing blockNumber, skipping');
+          return;
+        }
+        (lidoBuckets[key] = lidoBuckets[key] || []).push(r);
+      });
+    }
 
-    // Determine block range
-    const blockKeys = Object.keys(swapBuckets).map(Number);
-    if (!blockKeys.length) return [];
+    // Determine block range from both swaps and Lido
+    const swapBlockKeys = Object.keys(swapBuckets).map(Number);
+    const lidoBlockKeys = Object.keys(lidoBuckets).map(Number);
+    const allBlockKeys = [...new Set([...swapBlockKeys, ...lidoBlockKeys])];
+    if (!allBlockKeys.length) return [];
 
-    const startBlock = Math.min(...blockKeys);
-    const endBlock = Math.max(...blockKeys);
+    const startBlock = Math.min(...allBlockKeys);
+    const endBlock = Math.max(...allBlockKeys);
 
     // Build clean records
     const clean = [];
     let lastSwapRec = null;
     let lastLidoRec = null;
-    let lidoIndex = 0;
 
     for (let blockNum = startBlock; blockNum <= endBlock; blockNum++) {
       // Aggregate swaps for this block
       const blockSwaps = swapBuckets[blockNum] || [];
       const swapRec = this.aggregate(blockNum, blockSwaps, lastSwapRec);
 
-      // Find Lido record closest to this block's timestamp
+      // Aggregate Lido for this block using aggregateLido()
       let lidoRec = {};
-      if (this.requireLido && lidoByTimestamp.length > 0 && swapRec.timestamp) {
-        // Advance lido index to find record at or before this timestamp
-        while (lidoIndex < lidoByTimestamp.length - 1 &&
-               lidoByTimestamp[lidoIndex + 1].timestamp <= swapRec.timestamp) {
-          lidoIndex++;
-        }
-        const lidoRecord = lidoByTimestamp[lidoIndex];
-        lidoRec = {
-          totalPooledEther: lidoRecord.totalPooledEther,
-          totalShares: lidoRecord.totalShares,
-          lidoPrice: lidoRecord.lidoPrice,
-        };
-        lastLidoRec = lidoRec;
-      } else if (this.requireLido && lastLidoRec) {
-        // Carry forward
-        lidoRec = { ...lastLidoRec };
+      if (this.requireLido) {
+        const blockLido = lidoBuckets[blockNum] || [];
+        lidoRec = this.aggregateLido(blockNum, blockLido, lastLidoRec);
+        if (blockLido.length) lastLidoRec = lidoRec;
       }
 
       const rec = { ...swapRec, ...lidoRec };

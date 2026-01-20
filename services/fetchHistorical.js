@@ -1,5 +1,6 @@
 import fs from 'fs';
-import { uniswapSubgraphUrl, fetchParams, fields, blockFields } from '../config/historicalConfig.js';
+import { uniswapSubgraphUrl } from '../config/urls.js';
+import { fetchParams, fields, blockFields } from '../config/historical.js';
 import { request, gql } from "graphql-request";
 import { retry } from './retry.js';
 
@@ -67,9 +68,9 @@ export async function fetchHistorical(filePath, poolAddress, timeWindowDays, cha
         // Retry fetch on transient/network errors. If retries exhausted, propagate by breaking out.
         const batch = await retry(
           () => fetchSwaps(mySkip, first, timestampGte, poolAddress, chain),
-          { 
+          {
             retries: 3, delayMs: 500, factor: 2,
-            onRetry: (err, attempt) => console.error(`[FetchHistorical] Worker ${workerId} retry ${attempt} at skip=${mySkip}:`, err)
+            label: `[FetchHistorical] Worker ${workerId} skip=${mySkip}`
           }
         ); // `retry` throws error if # of attempts exceeded
 
@@ -192,7 +193,7 @@ export async function fetchHistoricalByBlock(filePath, poolAddress, windowBlocks
           () => fetchSwapsByBlock(mySkip, first, blockGte, poolAddress, chain),
           {
             retries: 3, delayMs: 500, factor: 2,
-            onRetry: (err, attempt) => console.error(`[FetchHistoricalByBlock] Worker ${workerId} retry ${attempt} at skip=${mySkip}:`, err)
+            label: `[FetchHistoricalByBlock] Worker ${workerId} skip=${mySkip}`
           }
         );
 

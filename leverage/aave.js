@@ -1,16 +1,19 @@
 import { ethers } from "ethers";
-import { address } from "../config/addressConfig.js";
-import { chainId } from "../config/chainIdConfig.js";
-import { aavePoolProxyImplAbi, erc20Abi, aaveAddressesProviderAbi, aavePoolDataProviderAbi, aavePriceOracleAbi, aaveReserveInterestRateStrategyAbi } from "../config/rpcConfig.js";
-import { executeSwap, TradeDirection } from "../aggregator/swapUtils.js";
+import { address } from "../config/addresses.js";
+import { chainId } from "../config/chains.js";
+import { aavePoolProxyImplAbi, erc20Abi, aaveAddressesProviderAbi, aavePoolDataProviderAbi, aavePriceOracleAbi, aaveReserveInterestRateStrategyAbi, getGasLimit } from "../config/index.js";
+import { executeSwap } from "../aggregator/swapUtils.js";
+import { TradeDirection } from "../services/swap/swapConstants.js";
 import { retry } from "../services/retry.js";
 import { logTrade } from "../services/logger.js";
 
 const RAY = 1e27;
 
-// Gas buffer multiplier for Aave pool operations
+// Gas buffer percentage for Aave pool operations (as BigInt for precision)
 // Aave uses proxy/delegate call patterns that can cause gas estimation to be inaccurate
-const AAVE_GAS_BUFFER_MULTIPLIER = 1.3;
+// Only used when gas estimation is enabled
+// 130n = 130% = 1.3x buffer
+const AAVE_GAS_BUFFER_PERCENT = 130n;
 
 /**
  * Initialize Aave contracts for a given pool proxy address
@@ -27,22 +30,22 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token0
 
     // Get addresses provider from pool contract
     const addressesProviderAddress = await retry(() => aavePool.ADDRESSES_PROVIDER(), {
-      onRetry: (err, attempt) => console.error(`[Aave Init] ADDRESSES_PROVIDER retry ${attempt}:`, err?.message || err)
+      label: '[Aave Init] ADDRESSES_PROVIDER'
     });
     const addressesProvider = new ethers.Contract(addressesProviderAddress, aaveAddressesProviderAbi, provider);
 
     // Get interest rate strategy contract
     const reserveInterestRateStrategyAddress = await retry(() => aavePool.RESERVE_INTEREST_RATE_STRATEGY(), {
-      onRetry: (err, attempt) => console.error(`[Aave Init] RESERVE_INTEREST_RATE_STRATEGY retry ${attempt}:`, err?.message || err)
+      label: '[Aave Init] RESERVE_INTEREST_RATE_STRATEGY'
     });
     const reserveInterestRateStrategy = new ethers.Contract(reserveInterestRateStrategyAddress, aaveReserveInterestRateStrategyAbi, provider);
 
     // Get oracle and data provider addresses
     const oracleAddress = await retry(() => addressesProvider.getPriceOracle(), {
-      onRetry: (err, attempt) => console.error(`[Aave Init] getPriceOracle retry ${attempt}:`, err?.message || err)
+      label: '[Aave Init] getPriceOracle'
     });
     const dataProviderAddress = await retry(() => addressesProvider.getPoolDataProvider(), {
-      onRetry: (err, attempt) => console.error(`[Aave Init] getPoolDataProvider retry ${attempt}:`, err?.message || err)
+      label: '[Aave Init] getPoolDataProvider'
     });
 
     // Create oracle and data provider contracts
@@ -51,22 +54,22 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token0
 
     // Fetch LTVs, usage ratios, and reserve totals for provided token addresses
     const token0Res = await retry(() => dataProvider.getReserveConfigurationData(token0Address), {
-      onRetry: (err, attempt) => console.error(`[Aave Init] getReserveConfigurationData(token0) retry ${attempt}:`, err?.message || err)
+      label: '[Aave Init] getReserveConfigurationData(token0)'
     });
     const token1Res = await retry(() => dataProvider.getReserveConfigurationData(token1Address), {
-      onRetry: (err, attempt) => console.error(`[Aave Init] getReserveConfigurationData(token1) retry ${attempt}:`, err?.message || err)
+      label: '[Aave Init] getReserveConfigurationData(token1)'
     });
     const token0OptimalUsage = await retry(() => reserveInterestRateStrategy.getOptimalUsageRatio(token0Address), {
-      onRetry: (err, attempt) => console.error(`[Aave Init] getOptimalUsageRatio(token0) retry ${attempt}:`, err?.message || err)
+      label: '[Aave Init] getOptimalUsageRatio(token0)'
     });
     const token1OptimalUsage = await retry(() => reserveInterestRateStrategy.getOptimalUsageRatio(token1Address), {
-      onRetry: (err, attempt) => console.error(`[Aave Init] getOptimalUsageRatio(token1) retry ${attempt}:`, err?.message || err)
+      label: '[Aave Init] getOptimalUsageRatio(token1)'
     });
     const token0ReserveTotals = await retry(() => dataProvider.getReserveData(token0Address), {
-      onRetry: (err, attempt) => console.error(`[Aave Init] getReserveData(token0) retry ${attempt}:`, err?.message || err)
+      label: '[Aave Init] getReserveData(token0)'
     });
     const token1ReserveTotals = await retry(() => dataProvider.getReserveData(token1Address), {
-      onRetry: (err, attempt) => console.error(`[Aave Init] getReserveData(token1) retry ${attempt}:`, err?.message || err)
+      label: '[Aave Init] getReserveData(token1)'
     });
 
     const token0Supply = Number(
@@ -152,6 +155,7 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token0
  * @param {string} params.tokenSymbol - Symbol for logging.
  * @param {boolean} [params.approve=true] - Whether to approve before supplying.
  * @param {number} [params.referralCode=0] - Aave referral code.
+ * @param {boolean} [params.estimateGas=false] - Whether to estimate gas (true) or use fixed limits (false).
  * @returns {Promise<string>} Transaction hash of the last confirmed tx.
  */
 export async function aaveSupply({
@@ -162,7 +166,8 @@ export async function aaveSupply({
   priceUsd,
   tokenSymbol,
   approve = true,
-  referralCode = 0
+  referralCode = 0,
+  estimateGas = false,
 }) {
   // Convert amount to wei using provided decimals
   const amountInWei = ethers.parseUnits(amount.toString(), assetDecimals);
@@ -190,9 +195,17 @@ export async function aaveSupply({
     console.log('[Aave Supply] Supplying tokens to Aave...');
     const signerAddress = signingAavePool.runner.address;
 
-    // Estimate gas with buffer for Aave's proxy pattern
-    const estimatedGas = await signingAavePool.supply.estimateGas(signingSupplyTokenContract.target, amountInWei, signerAddress, referralCode);
-    const gasLimit = Math.ceil(Number(estimatedGas) * AAVE_GAS_BUFFER_MULTIPLIER);
+    // Determine gas limit: use fixed limit or estimate
+    let gasLimit = getGasLimit('aaveSupply', estimateGas);
+    if (!gasLimit) {
+      // Estimate gas with buffer for Aave's proxy pattern
+      const estimated = await signingAavePool.supply.estimateGas(signingSupplyTokenContract.target, amountInWei, signerAddress, referralCode);
+      // Apply buffer using BigInt arithmetic to avoid precision loss
+      gasLimit = (BigInt(estimated) * AAVE_GAS_BUFFER_PERCENT) / 100n;
+      console.log(`[Aave Supply] Gas estimate: ${estimated}, with buffer: ${gasLimit}`);
+    } else {
+      console.log(`[Aave Supply] Using fixed gas limit: ${gasLimit}`);
+    }
 
     const supplyTx = await signingAavePool.supply(signingSupplyTokenContract.target, amountInWei, signerAddress, referralCode, { gasLimit });
     console.log('[Aave Supply] Supply transaction sent:', supplyTx.hash);
@@ -224,6 +237,7 @@ export async function aaveSupply({
  * @param {number|string} params.priceUsd - Spot price for logging.
  * @param {string} params.tokenSymbol - Symbol for logging.
  * @param {string|null} [params.to] - Optional recipient (defaults to signer).
+ * @param {boolean} [params.estimateGas=false] - Whether to estimate gas (true) or use fixed limits (false).
  * @returns {Promise<string>} Transaction hash.
  */
 export async function aaveWithdraw({
@@ -233,7 +247,8 @@ export async function aaveWithdraw({
   assetDecimals,
   priceUsd,
   tokenSymbol,
-  to = null
+  to = null,
+  estimateGas = false,
 }) {
   // Default to signer address if no 'to' address specified
   const signerAddress = signingAavePool.runner.address;
@@ -259,7 +274,8 @@ export async function aaveWithdraw({
   if (!withdrawTokenContract) {
     throw new Error('[Aave Withdraw] withdrawTokenContract is required');
   }
-  const tokenAddress = withdrawTokenContract.target || withdrawTokenContract.address;
+  // ethers v6 uses .target, v5 uses .address - check both (object already validated above)
+  const tokenAddress = withdrawTokenContract.target ?? withdrawTokenContract.address;
   if (!tokenAddress) {
     throw new Error('[Aave Withdraw] withdrawTokenContract has no .target or .address property');
   }
@@ -267,7 +283,8 @@ export async function aaveWithdraw({
   if (!signingAavePool) {
     throw new Error('[Aave Withdraw] signingAavePool is required');
   }
-  const poolAddress = signingAavePool.target || signingAavePool.address;
+  // ethers v6 uses .target, v5 uses .address - check both (object already validated above)
+  const poolAddress = signingAavePool.target ?? signingAavePool.address;
   if (!poolAddress) {
     throw new Error('[Aave Withdraw] signingAavePool has no .target or .address property');
   }
@@ -281,9 +298,17 @@ export async function aaveWithdraw({
     // Withdraw tokens from Aave (no approval needed for withdrawals)
     console.log('[Aave Withdraw] Withdrawing tokens from Aave...');
 
-    // Estimate gas with buffer for Aave's proxy pattern
-    const estimatedGas = await signingAavePool.withdraw.estimateGas(tokenAddress, amountInWei, withdrawTo);
-    const gasLimit = Math.ceil(Number(estimatedGas) * AAVE_GAS_BUFFER_MULTIPLIER);
+    // Determine gas limit: use fixed limit or estimate
+    let gasLimit = getGasLimit('aaveWithdraw', estimateGas);
+    if (!gasLimit) {
+      // Estimate gas with buffer for Aave's proxy pattern
+      const estimated = await signingAavePool.withdraw.estimateGas(tokenAddress, amountInWei, withdrawTo);
+      // Apply buffer using BigInt arithmetic to avoid precision loss
+      gasLimit = (BigInt(estimated) * AAVE_GAS_BUFFER_PERCENT) / 100n;
+      console.log(`[Aave Withdraw] Gas estimate: ${estimated}, with buffer: ${gasLimit}`);
+    } else {
+      console.log(`[Aave Withdraw] Using fixed gas limit: ${gasLimit}`);
+    }
 
     const withdrawTx = await signingAavePool.withdraw(tokenAddress, amountInWei, withdrawTo, { gasLimit });
     console.log('[Aave Withdraw] Withdraw transaction sent:', withdrawTx.hash);
@@ -318,6 +343,7 @@ export async function aaveWithdraw({
  * @param {number} [params.interestRateMode=2] - 1 = stable, 2 = variable.
  * @param {number} [params.referralCode=0] - Aave referral code.
  * @param {string|null} [params.onBehalfOf] - Override borrower address (defaults to signer).
+ * @param {boolean} [params.estimateGas=false] - Whether to estimate gas (true) or use fixed limits (false).
  * @returns {Promise<string>} Transaction hash.
  */
 export async function aaveBorrow({
@@ -329,7 +355,8 @@ export async function aaveBorrow({
   tokenSymbol,
   interestRateMode = 2, // TODO: is 1 for stable and 2 for variable? Need to understand this better
   referralCode = 0,
-  onBehalfOf = null
+  onBehalfOf = null,
+  estimateGas = false,
 }) {
   // Default to signer address if no onBehalfOf address specified
   const signerAddress = signingAavePool.runner.address;
@@ -349,9 +376,17 @@ export async function aaveBorrow({
     // Borrow tokens from Aave (no approval needed for borrowing)
     console.log('[Aave Borrow] Borrowing tokens from Aave...');
 
-    // Estimate gas with buffer for Aave's proxy pattern
-    const estimatedGas = await signingAavePool.borrow.estimateGas(borrowTokenContract.target, amountInWei, interestRateMode, referralCode, borrowOnBehalfOf);
-    const gasLimit = Math.ceil(Number(estimatedGas) * AAVE_GAS_BUFFER_MULTIPLIER);
+    // Determine gas limit: use fixed limit or estimate
+    let gasLimit = getGasLimit('aaveBorrow', estimateGas);
+    if (!gasLimit) {
+      // Estimate gas with buffer for Aave's proxy pattern
+      const estimated = await signingAavePool.borrow.estimateGas(borrowTokenContract.target, amountInWei, interestRateMode, referralCode, borrowOnBehalfOf);
+      // Apply buffer using BigInt arithmetic to avoid precision loss
+      gasLimit = (BigInt(estimated) * AAVE_GAS_BUFFER_PERCENT) / 100n;
+      console.log(`[Aave Borrow] Gas estimate: ${estimated}, with buffer: ${gasLimit}`);
+    } else {
+      console.log(`[Aave Borrow] Using fixed gas limit: ${gasLimit}`);
+    }
 
     const borrowTx = await signingAavePool.borrow(borrowTokenContract.target, amountInWei, interestRateMode, referralCode, borrowOnBehalfOf, { gasLimit });
     console.log('[Aave Borrow] Borrow transaction sent:', borrowTx.hash);
@@ -385,6 +420,7 @@ export async function aaveBorrow({
  * @param {number} [params.interestRateMode=2] - 1 = stable, 2 = variable.
  * @param {string|null} [params.onBehalfOf] - Override borrower address (defaults to signer).
  * @param {boolean} [params.approve=true] - Whether to approve before repaying.
+ * @param {boolean} [params.estimateGas=false] - Whether to estimate gas (true) or use fixed limits (false).
  * @returns {Promise<string>} Transaction hash.
  */
 export async function aaveRepay({
@@ -396,7 +432,8 @@ export async function aaveRepay({
   tokenSymbol,
   interestRateMode = 2, // 1 = stable, 2 = variable
   onBehalfOf = null,
-  approve = true
+  approve = true,
+  estimateGas = false,
 }) {
   // Default to signer address if no onBehalfOf address specified
   const signerAddress = signingAavePool.runner.address;
@@ -438,9 +475,17 @@ export async function aaveRepay({
     // Now execute the repayment
     console.log('[Aave Repay] Executing repayment...');
 
-    // Estimate gas with buffer for Aave's proxy pattern
-    const estimatedGas = await signingAavePool.repay.estimateGas(signingRepayTokenContract.target, amountInWei, interestRateMode, repayOnBehalfOf);
-    const gasLimit = Math.ceil(Number(estimatedGas) * AAVE_GAS_BUFFER_MULTIPLIER);
+    // Determine gas limit: use fixed limit or estimate
+    let gasLimit = getGasLimit('aaveRepay', estimateGas);
+    if (!gasLimit) {
+      // Estimate gas with buffer for Aave's proxy pattern
+      const estimated = await signingAavePool.repay.estimateGas(signingRepayTokenContract.target, amountInWei, interestRateMode, repayOnBehalfOf);
+      // Apply buffer using BigInt arithmetic to avoid precision loss
+      gasLimit = (BigInt(estimated) * AAVE_GAS_BUFFER_PERCENT) / 100n;
+      console.log(`[Aave Repay] Gas estimate: ${estimated}, with buffer: ${gasLimit}`);
+    } else {
+      console.log(`[Aave Repay] Using fixed gas limit: ${gasLimit}`);
+    }
 
     const repayTx = await signingAavePool.repay(signingRepayTokenContract.target, amountInWei, interestRateMode, repayOnBehalfOf, { gasLimit });
     console.log('[Aave Repay] Repay transaction sent:', repayTx.hash);

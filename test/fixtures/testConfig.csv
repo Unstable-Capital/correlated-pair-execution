@@ -1,0 +1,3 @@
+chain,token0,token1,poolAddress,timeWindowDays,highPercentile,lowPercentile,binSize,walletIndex,requireLido,safetyMarginPercent,roundingMarginPercent,targetNumTrades,approveToken,rollingRateLimitPeriodSec,rollingRateLimitNumRequest,logFile,flashLoan,thresholdMethod,signalBps,slippageMethod,executionSignalBpsDiff,strategyType,windowBlocks
+base,0x4200000000000000000000000000000000000006,0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452,0x20E068D76f9E90b90604500B84c7e19dCB923e7e,,95,5,120,0,true,5,1,5,true,1,100,true,both,bps,50,targetBps,-5,blockLastPrice,1800
+base,0x4200000000000000000000000000000000000006,0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452,0x20E068D76f9E90b90604500B84c7e19dCB923e7e,7,95,5,120,1,true,5,1,5,true,1,100,true,both,percentile,,adaptive,,minuteBin,

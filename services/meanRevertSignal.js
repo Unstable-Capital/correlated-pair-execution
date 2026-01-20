@@ -1,343 +1,52 @@
-import jStat from 'jstat';
-import { ethers } from 'ethers';
+/**
+ * Mean Revert Signal Module
+ *
+ * Provides mean reversion trading signal helpers and re-exports.
+ *
+ * For signal execution, use SignalExecutor directly:
+ *   import { createSignalExecutor } from './SignalExecutor.js';
+ *   const executor = createSignalExecutor();
+ *   await executor.execute(cleanData, config, requireLido);
+ */
+
 import fs from 'fs';
-import { logTrade } from './logger.js';
-import { LendingProviderManager, MultiMarketPosition } from '../leverage/providers.js';
-import { executeAction } from './actionExecutor.js';
-import { checkPosition } from './utils.js';
+import { PositionStateMachine } from './positionStateMachine.js';
 import { ArithmeticMeanStrategy } from './strategies/mean/ArithmeticMeanStrategy.js';
-import { Signal, determineSignal } from './signalEngine.js';
+import { Signal, Position, Action } from './constants.js';
 
-// Enums for type safety and consistency
-export const Position = {
-  // Multi market error position to correct back to valid ones
-  MULTI_MARKET: 'MULTI_MARKET',
+// Re-export enums for convenience
+export { Signal, Position, Action };
 
-  // Single market error positions to correct back to valid ones
-  // Should be returned after we check for multi markets
-  BOTH_DEBT_BOTH_COLLATERAL: 'BOTH_DEBT_BOTH_COLLATERAL',
-  BOTH_DEBT_TOKEN0_COLLATERAL: 'BOTH_DEBT_TOKEN0_COLLATERAL',
-  BOTH_DEBT_TOKEN1_COLLATERAL: 'BOTH_DEBT_TOKEN1_COLLATERAL',
-  BOTH_DEBT_NO_COLLATERAL: 'BOTH_DEBT_NO_COLLATERAL',
+// Re-export SignalExecutor for direct use
+export { SignalExecutor, createSignalExecutor } from './SignalExecutor.js';
 
-  BOTH_COLLATERAL_TOKEN0_DEBT: 'BOTH_COLLATERAL_TOKEN0_DEBT',
-  BOTH_COLLATERAL_TOKEN1_DEBT: 'BOTH_COLLATERAL_TOKEN1_DEBT',
-  BOTH_COLLATERAL_NO_DEBT: 'BOTH_COLLATERAL_NO_DEBT',
-
-  TOKEN0_COLLATERAL_AND_DEBT: 'TOKEN0_COLLATERAL_AND_DEBT',
-  TOKEN1_COLLATERAL_AND_DEBT: 'TOKEN1_COLLATERAL_AND_DEBT',
-
-  // Valid positions
-  // Should be returned after we check for single market error positions
-  TOKEN0: 'TOKEN0',
-  TOKEN0_FULLY_LEVERAGED: 'TOKEN0_FULLY_LEVERAGED',
-  TOKEN0_SUPPLY: 'TOKEN0_SUPPLY',
-  TOKEN1: 'TOKEN1', 
-  TOKEN1_FULLY_LEVERAGED: 'TOKEN1_FULLY_LEVERAGED',
-  TOKEN1_SUPPLY: 'TOKEN1_SUPPLY',
-  NEUTRAL: 'NEUTRAL',
-};
-
-// Re-export Signal from signalEngine.js for backward compatibility
-export { Signal };
-
-export const Action = {
-  // Normal trading actions
-  TOKEN0_LEVERAGE: 'TOKEN0_LEVERAGE',
-  TOKEN1_LEVERAGE: 'TOKEN1_LEVERAGE',
-  TOKEN0_DELEVERAGE: 'TOKEN0_DELEVERAGE',
-  TOKEN1_DELEVERAGE: 'TOKEN1_DELEVERAGE',
-  TOKEN0_SUPPLY: 'TOKEN0_SUPPLY',
-  TOKEN1_SUPPLY: 'TOKEN1_SUPPLY',
-  TOKEN0_WITHDRAW: 'TOKEN0_WITHDRAW',
-  TOKEN1_WITHDRAW: 'TOKEN1_WITHDRAW',
-  NO_ACTION: 'NO_ACTION',
-
-  // Error-correcting actions for single-market error positions
-  // Signal-independent actions (deterministic target)
-  FIX_TOKEN0_COLLATERAL_AND_DEBT: 'FIX_TOKEN0_COLLATERAL_AND_DEBT', // → TOKEN0_SUPPLY
-  FIX_TOKEN1_COLLATERAL_AND_DEBT: 'FIX_TOKEN1_COLLATERAL_AND_DEBT', // → TOKEN1_SUPPLY
-  FIX_BOTH_DEBT_TOKEN0_COLLATERAL: 'FIX_BOTH_DEBT_TOKEN0_COLLATERAL', // → TOKEN0_COLLATERAL_AND_DEBT
-  FIX_BOTH_DEBT_TOKEN1_COLLATERAL: 'FIX_BOTH_DEBT_TOKEN1_COLLATERAL', // → TOKEN1_COLLATERAL_AND_DEBT
-
-  // Signal-dependent actions (target encoded in action name)
-  FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN0_SUPPLY: 'FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN0_SUPPLY',
-  FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN1_SUPPLY: 'FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN1_SUPPLY',
-  FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN1: 'FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN1',
-  FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN0_SUPPLY: 'FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN0_SUPPLY',
-  FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN0: 'FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN0',
-  FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN1_SUPPLY: 'FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN1_SUPPLY',
-  FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN0_DEBT: 'FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN0_DEBT',
-  FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN1_DEBT: 'FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN1_DEBT',
-};
-
-let position = null;   // Position enum value or null
-let entryRatio = null; // ratio at entry (for Lido mode) or price at entry (for non-Lido mode)
+// Shared instances for helper functions
+const sharedStateMachine = new PositionStateMachine();
+const sharedMeanStrategy = new ArithmeticMeanStrategy();
 
 /**
- * Determine position based on net token balances (wallet + collateral - debt) in USD value
- * Uses lendingProviderManager.totalPosition as the single source of truth for position data.
- * @param {LendingProviderManager} lendingProviderManager - Lending provider instance (contains position data)
+ * Determine position based on provider-level position data.
+ * Delegates to PositionStateMachine for the core logic.
+ *
+ * @param {LendingProviderManager} lendingProviderManager - Lending provider instance
  * @param {number} token0TargetLTV - Target LTV for token0 position for the active lending market
  * @param {number} token1TargetLTV - Target LTV for token1 position for the active lending market
+ * @param {Object} [walletPosition] - Optional wallet balances { token0: { wallet }, token1: { wallet } }
  * @returns {string} - Position enum value
- * @throws {Error} - If unable to determine position due to invalid data
  */
-export function determinePosition(lendingProviderManager, token0TargetLTV, token1TargetLTV) {
-  try {
-    // Get position data from lendingProviderManager (single source of truth)
-    const positionData = lendingProviderManager.totalPosition;
-    if (!positionData || !positionData.token0 || !positionData.token1) {
-      throw new Error('[Position] totalPosition not available - call checkProtocolPosition first');
-    }
+export function determinePosition(lendingProviderManager, token0TargetLTV, token1TargetLTV, walletPosition = {}) {
+  // Configure state machine with current LTVs
+  sharedStateMachine.setTargetLTVs(token0TargetLTV, token1TargetLTV);
 
-    // MULTI MARKET ERROR SCENARIOS
-    // Check if we have multiple distinct market IDs with non-zero positions
-    // Note: Aave can have both lend and earn on the same market ID, which is NOT a multi-market error
-    const uniqueMarketIds = new Set(lendingProviderManager.nonZeroMarketIds);
-
-    if (uniqueMarketIds.size > 1) {
-      // Multiple distinct markets - this is a MULTI_MARKET error scenario
-      return Position.MULTI_MARKET;
-    }
-
-    // SINGLE MARKET ERROR SCENARIOS
-    // Net balances: wallet + collateral + asset - debt
-    const token0NetBalance = positionData.token0.net || 0;
-    const token1NetBalance = positionData.token1.net || 0;
-
-    // Net USD values
-    const token0UsdValue = positionData.token0.usdNet || 0;
-    const token1UsdValue = positionData.token1.usdNet || 0;
-
-    const baseMsg = `${positionData.token0.symbol} net: ${token0NetBalance.toFixed(6)} (~$${token0UsdValue.toFixed(2)}), ${positionData.token1.symbol} net: ${token1NetBalance.toFixed(6)} (~$${token1UsdValue.toFixed(2)})`;
-    
-    // All scenarios with debt on both tokens
-    if (positionData.token0.debt > 0 && positionData.token1.debt > 0) {
-      if (positionData.token0.collateral > 0) {
-        if (positionData.token1.collateral > 0) {
-          console.log(`[Position] BOTH_DEBT_BOTH_COLLATERAL, ${baseMsg}`);
-          return Position.BOTH_DEBT_BOTH_COLLATERAL;
-        }
-        console.log(`[Position] BOTH_DEBT_TOKEN0_COLLATERAL, ${baseMsg}`);
-        return Position.BOTH_DEBT_TOKEN0_COLLATERAL;
-      }
-      if (positionData.token1.collateral > 0) {
-        console.log(`[Position] BOTH_DEBT_TOKEN1_COLLATERAL, ${baseMsg}`);
-        return Position.BOTH_DEBT_TOKEN1_COLLATERAL;
-      }
-      console.log(`[Position] BOTH_DEBT_NO_COLLATERAL, ${baseMsg}`);
-      return Position.BOTH_DEBT_NO_COLLATERAL;
-    }
-
-    // All scenarios with collateral on both tokens (except both debt both collateral, which is already covered)
-    if (positionData.token0.collateral > 0 && positionData.token1.collateral > 0) {
-      if (positionData.token0.debt > 0) {
-        console.log(`[Position] BOTH_COLLATERAL_TOKEN0_DEBT, ${baseMsg}`);
-        return Position.BOTH_COLLATERAL_TOKEN0_DEBT;
-      }
-      if (positionData.token1.debt > 0) {
-        console.log(`[Position] BOTH_COLLATERAL_TOKEN1_DEBT, ${baseMsg}`);
-        return Position.BOTH_COLLATERAL_TOKEN1_DEBT;
-      }
-      console.log(`[Position] BOTH_COLLATERAL_NO_DEBT, ${baseMsg}`);
-      return Position.BOTH_COLLATERAL_NO_DEBT;
-    }
-
-    // All scenarios with one debt and one collateral on the same token
-    if (positionData.token0.collateral > 0 && positionData.token0.debt > 0) {
-      console.log(`[Position] TOKEN0_COLLATERAL_AND_DEBT, ${baseMsg}`);
-      return Position.TOKEN0_COLLATERAL_AND_DEBT;
-    }
-    if (positionData.token1.collateral > 0 && positionData.token1.debt > 0) {
-      console.log(`[Position] TOKEN1_COLLATERAL_AND_DEBT, ${baseMsg}`);
-      return Position.TOKEN1_COLLATERAL_AND_DEBT;
-    }
-
-    // Because we accounted for all scenarios with debts on two tokens OR collateral on two tokens, 
-    // and we also accounted for all scenario with one debt and one collateral on the same token,
-    // the ones left have to have at most one debt and at most one collateral, and if both, on different tokens.
-    // These are "valid scenarios"
-
-    // VALID SCENARIOS (at most one debt and at most one collateral)
-    // Having debt means its a leveraged position, though not necessarily fully leveraged
-    // This implies there has to be collateral on the other token (or we can't take out debt)
-    // There can be wallet balance or not
-    if (positionData.token0.debt > 0) {
-      const targetLeverage = 1 / (1 - token1TargetLTV); // TODO: this can be cached in config
-      const currLeverage = Math.abs(token1UsdValue) / (Math.abs(token1UsdValue) - Math.abs(token0UsdValue)); // leverage = asset / (asset - debt)
-      // Fully leveraged is defined as:
-      // 1. No token in wallet (so it has to be either collateral or debt)
-      // 2. Collateral and debt satisfy the target leverage
-      if (positionData.token0.wallet <= 0 && positionData.token1.wallet <= 0 && targetLeverage <= currLeverage) {
-        console.log(`[Position] TOKEN1_FULLY_LEVERAGED (target: ${targetLeverage.toFixed(2)}x <= current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
-        return Position.TOKEN1_FULLY_LEVERAGED;
-      }
-      // If leveraged but not fully leveraged, it's just a TOKEN1 position
-      console.log(`[Position] TOKEN1 (can leverage more: ${targetLeverage.toFixed(2)}x > current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
-      return Position.TOKEN1;
-    }
-
-    // Similar logic for token1 debt
-    if (positionData.token1.debt > 0) {
-      const targetLeverage = 1 / (1 - token0TargetLTV); // TODO: this can be cached in config
-      const currLeverage = Math.abs(token0UsdValue) / (Math.abs(token0UsdValue) - Math.abs(token1UsdValue)); // leverage = asset / (asset - debt)
-
-      if (positionData.token0.wallet <= 0 && positionData.token1.wallet <= 0 && targetLeverage <= currLeverage) {
-        console.log(`[Position] TOKEN0_FULLY_LEVERAGED (target: ${targetLeverage.toFixed(2)}x <= current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
-        return Position.TOKEN0_FULLY_LEVERAGED;
-      }
-
-      console.log(`[Position] TOKEN0 (can leverage more: ${targetLeverage.toFixed(2)}x > current: ${currLeverage.toFixed(2)}x), ${baseMsg}`);
-      return Position.TOKEN0;
-    }
-
-    // Reaching here means we have no debt position on either token
-    // Having collateral means it's a SUPPLY position and can only happen for one token (because we ruled out the both collateral scenario above)
-    // There can be wallet balance or not
-    if (positionData.token0.collateral > 0) {
-      console.log(`[Position] TOKEN0_SUPPLY, ${baseMsg}`);
-      return Position.TOKEN0_SUPPLY;
-    }
-
-    if (positionData.token1.collateral > 0) {
-      console.log(`[Position] TOKEN1_SUPPLY, ${baseMsg}`);
-      return Position.TOKEN1_SUPPLY;
-    }
-
-    // Reaching here means we have no debt or no collateral, so all balances are in wallet
-    // Therefore, the position is neutral
-    console.log(`[Position] NEUTRAL, ${baseMsg}`);
-    return Position.NEUTRAL;
-  } catch (error) {
-    console.error(`[Position] Error determining position`);
-    throw error;
-  }
-}
-
-// determineSignal is now imported from signalEngine.js
-
-/**
- * Select which market to unwind from based on ease of withdrawal
- * Priority:
- * 1. Morpho earning positions (easiest - no debt)
- * 2. Morpho lending positions with lowest leverage (highest safety margin)
- * 3. Error if only Aave markets (shouldn't happen - Aave is singleton per chain)
- *
- * Leverage = (collateral_usd + wallet_usd_for_collateral_token) / debt_usd
- *
- * @param {LendingProviderManager} lendingProviderManager - Provider manager
- * @param {Object} walletPosition - Wallet balances {token0: {wallet}, token1: {wallet}}
- * @returns {{marketId: string, token: string}} - Market ID and token to withdraw
- * @throws {Error} - If unable to determine market to unwind
- */
-function selectMarketToUnwind(lendingProviderManager, walletPosition) {
-  const nonZeroMarketIds = lendingProviderManager.nonZeroMarketIds;
-
-  if (nonZeroMarketIds.length === 0) {
-    throw new Error('[Multi-Market Unwind] No non-zero markets found');
-  }
-
-  const earningMarkets = [];
-  const lendingMarkets = [];
-  const bothMarkets = [];
-
-  // Categorize markets by marketType
-  for (const marketId of nonZeroMarketIds) {
-    const provider = lendingProviderManager.providerMap[marketId];
-    if (!provider) {
-      throw new Error(`[Multi-Market Unwind] Provider not found for market ${marketId}`);
-    }
-
-    if (provider.marketType === 'earning') {
-      // For earning markets, determine token from assetSlot (MorphoEarningProvider)
-      const token = provider.assetSlot || (provider.position?.token0 ? 'token0' : 'token1');
-      earningMarkets.push({ marketId, provider, token });
-    } else if (provider.marketType === 'lending') {
-      // For lending markets (Morpho), determine token from collateralSlot
-      const token = provider.collateralSlot;
-      if (!token) {
-        throw new Error(`[Multi-Market Unwind] Lending provider ${marketId} missing collateralSlot`);
-      }
-      lendingMarkets.push({ marketId, provider, token });
-    } else if (provider.marketType === 'both') {
-      // Aave - supports both
-      bothMarkets.push({ marketId, provider });
-    } else {
-      throw new Error(`[Multi-Market Unwind] Unknown marketType ${provider.marketType} for provider ${marketId}`);
-    }
-  }
-
-  // Priority 1: Unwind earning positions first (no debt, easiest)
-  if (earningMarkets.length > 0) {
-    const { marketId, token } = earningMarkets[0];
-    console.log(`[Multi-Market Unwind] Priority 1: Earning ${token} in market ${marketId}`);
-    return { marketId, token, marketType: 'earning' };
-  }
-
-  // Priority 2: Unwind lending positions (pick lowest leverage = safest)
-  if (lendingMarkets.length > 0) {
-    let lowestLeverageMarket = null;
-    let lowestLeverage = Infinity;
-
-    for (const { marketId, provider, token } of lendingMarkets) {
-      const collateralSlot = token; // Already determined from provider.collateralSlot
-      const loanSlot = collateralSlot === 'token0' ? 'token1' : 'token0';
-
-      const collateralPos = provider.position[collateralSlot];
-      const loanPos = provider.position[loanSlot];
-
-      if (!collateralPos || !loanPos) {
-        throw new Error(`[Multi-Market Unwind] Missing position data for market ${marketId}`);
-      }
-
-      // Get collateral and debt in USD
-      const collateralUsd = Number(collateralPos.usdNet || 0);
-      const debtUsd = Math.abs(Number(loanPos.usdNet || 0)); // Debt is typically negative in usdNet
-
-      // Add wallet balance of collateral token to collateral side
-      const walletBalance = Number(walletPosition[collateralSlot]?.wallet || 0);
-      const collateralUsdPrice = Number(collateralPos.usdPrice || 0);
-      const walletUsd = walletBalance * collateralUsdPrice;
-
-      const totalCollateralUsd = collateralUsd + walletUsd;
-
-      // Calculate leverage
-      if (debtUsd === 0) {
-        // No debt - this is like a supply position, very safe
-        console.log(`[Multi-Market Unwind] Market ${marketId} (${collateralSlot} collateral): no debt, selecting immediately`);
-        return { marketId, token: collateralSlot, marketType: 'lending' };
-      }
-
-      const leverage = totalCollateralUsd / debtUsd;
-
-      console.log(`[Multi-Market Unwind] Market ${marketId} (${collateralSlot} collateral): collateral=${totalCollateralUsd.toFixed(2)} USD, debt=${debtUsd.toFixed(2)} USD, leverage=${leverage.toFixed(2)}`);
-
-      if (leverage < lowestLeverage) {
-        lowestLeverage = leverage;
-        lowestLeverageMarket = { marketId, token: collateralSlot, leverage };
-      }
-    }
-
-    if (!lowestLeverageMarket) {
-      throw new Error('[Multi-Market Unwind] No valid lending market found to unwind');
-    }
-
-    console.log(`[Multi-Market Unwind] Priority 2: Lending ${lowestLeverageMarket.token} in market ${lowestLeverageMarket.marketId} (leverage: ${lowestLeverageMarket.leverage.toFixed(2)})`);
-    return { marketId: lowestLeverageMarket.marketId, token: lowestLeverageMarket.token, marketType: 'lending' };
-  }
-
-  // Priority 3: If we only have 'both' markets (Aave), this is an error
-  if (bothMarkets.length > 0) {
-    throw new Error(`[Multi-Market Unwind] Only 'both' type markets found in multi-market scenario - this should not happen (Aave is singleton per chain). Markets: ${bothMarkets.map(m => m.marketId).join(', ')}`);
-  }
-
-  // Should never reach here - all cases should be handled above
-  throw new Error('[Multi-Market Unwind] Unable to determine market to unwind - no valid markets found');
+  // Get providers with non-zero positions and delegate to state machine
+  const providers = lendingProviderManager.getNonZeroProviders();
+  return sharedStateMachine.determinePosition(providers, walletPosition);
 }
 
 /**
- * Determine trading action based on current position and signal
+ * Determine trading action based on current position and signal.
+ * Delegates to PositionStateMachine for the core logic.
+ *
  * @param {string} newPosition - Current position enum value
  * @param {string} newSignal - Trading signal enum value
  * @param {LendingProviderManager} lendingProviderManager - Provider manager for multi-market unwinding
@@ -345,204 +54,46 @@ function selectMarketToUnwind(lendingProviderManager, walletPosition) {
  * @returns {string} - Action enum value
  */
 export function determineAction(newPosition, newSignal, lendingProviderManager = null, walletPosition = null) {
-  // multiMarketPositions parameter kept for potential future use but currently unused
-  // MULTI-MARKET ERROR SCENARIO - unwind from easiest market
+  // For MULTI_MARKET, we need to determine which market to unwind
+  let context = {};
   if (newPosition === Position.MULTI_MARKET) {
     if (!lendingProviderManager || !walletPosition) {
       throw new Error('[Action] MULTI_MARKET requires lendingProviderManager and walletPosition');
     }
-
-    const marketToUnwind = selectMarketToUnwind(lendingProviderManager, walletPosition);
-
-    // Use WITHDRAW for earning markets, DELEVERAGE for lending markets
-    if (marketToUnwind.marketType === 'earning') {
-      // Earning markets: use WITHDRAW action (for now it can only be Morpho)
-      // selectMarketToUnwind returns { marketId, token, marketType } for earning markets
-      if (marketToUnwind.token === 'token0') {
-        console.log(`[Action] Unwind token0 from earning market ${marketToUnwind.marketId} -> TOKEN0_WITHDRAW`);
-        return Action.TOKEN0_WITHDRAW;
-      } else {
-        console.log(`[Action] Unwind token1 from earning market ${marketToUnwind.marketId} -> TOKEN1_WITHDRAW`);
-        return Action.TOKEN1_WITHDRAW;
-      }
-    } else if (marketToUnwind.marketType === 'lending') {
-      // Lending markets: use DELEVERAGE action (for now it can only be Morpho)
-      // selectMarketToUnwind returns { marketId, token, marketType } for lending markets
-      if (marketToUnwind.token === 'token0') {
-        console.log(`[Action] Unwind token0 from lending market ${marketToUnwind.marketId} -> TOKEN0_DELEVERAGE`);
-        return Action.TOKEN0_DELEVERAGE;
-      } else {
-        console.log(`[Action] Unwind token1 from lending market ${marketToUnwind.marketId} -> TOKEN1_DELEVERAGE`);
-        return Action.TOKEN1_DELEVERAGE;
-      }
-    } else {
-      // "both" markets (Aave) should not be selected for unwinding in selectMarketToUnwind
-      throw new Error(`[Action] Unknown marketType ${marketToUnwind.marketType} for unwinding`);
-    }
+    context.marketToUnwind = lendingProviderManager.selectMarketToUnwind(walletPosition);
   }
 
-  // ============================================================================
-  // SINGLE-MARKET ERROR POSITION ROUTING
-  // Route error positions to dedicated error-correcting actions
-  // ============================================================================
-
-  // Same-token collateral and debt errors
-  if (newPosition === Position.TOKEN0_COLLATERAL_AND_DEBT) {
-    console.log(`[Action] FIX_TOKEN0_COLLATERAL_AND_DEBT: position=${newPosition}`);
-    return Action.FIX_TOKEN0_COLLATERAL_AND_DEBT;
-  }
-  if (newPosition === Position.TOKEN1_COLLATERAL_AND_DEBT) {
-    console.log(`[Action] FIX_TOKEN1_COLLATERAL_AND_DEBT: position=${newPosition}`);
-    return Action.FIX_TOKEN1_COLLATERAL_AND_DEBT;
-  }
-
-  // Both collateral errors - route to target-specific actions based on signal
-  if (newPosition === Position.BOTH_COLLATERAL_NO_DEBT) {
-    if (newSignal === Signal.TOKEN1_BUY || newSignal === Signal.TOKEN0_MEAN_REVERT) {
-      console.log(`[Action] FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN1_SUPPLY: position=${newPosition}, signal=${newSignal}`);
-      return Action.FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN1_SUPPLY;
-    }
-    console.log(`[Action] FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN0_SUPPLY: position=${newPosition}, signal=${newSignal}`);
-    return Action.FIX_BOTH_COLLATERAL_NO_DEBT_TO_TOKEN0_SUPPLY;
-  }
-  if (newPosition === Position.BOTH_COLLATERAL_TOKEN0_DEBT) {
-    // TOKEN1_BUY aligns with token0 debt (TOKEN1 position) → keep debt, remove token0 collateral
-    // TOKEN0_BUY opposes token0 debt → remove debt entirely
-    if (newSignal === Signal.TOKEN1_BUY || newSignal === Signal.TOKEN0_MEAN_REVERT) {
-      console.log(`[Action] FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN1: position=${newPosition}, signal=${newSignal}`);
-      return Action.FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN1;
-    }
-    console.log(`[Action] FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN0_SUPPLY: position=${newPosition}, signal=${newSignal}`);
-    return Action.FIX_BOTH_COLLATERAL_TOKEN0_DEBT_TO_TOKEN0_SUPPLY;
-  }
-  if (newPosition === Position.BOTH_COLLATERAL_TOKEN1_DEBT) {
-    // TOKEN0_BUY aligns with token1 debt (TOKEN0 position) → keep debt, remove token1 collateral
-    // TOKEN1_BUY opposes token1 debt → remove debt entirely
-    if (newSignal === Signal.TOKEN0_BUY || newSignal === Signal.TOKEN1_MEAN_REVERT) {
-      console.log(`[Action] FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN0: position=${newPosition}, signal=${newSignal}`);
-      return Action.FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN0;
-    }
-    console.log(`[Action] FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN1_SUPPLY: position=${newPosition}, signal=${newSignal}`);
-    return Action.FIX_BOTH_COLLATERAL_TOKEN1_DEBT_TO_TOKEN1_SUPPLY;
-  }
-
-  // Both debt errors - route to target-specific actions based on signal
-  if (newPosition === Position.BOTH_DEBT_BOTH_COLLATERAL) {
-    // TOKEN1_BUY → keep token0 debt (repay token1 debt)
-    // TOKEN0_BUY → keep token1 debt (repay token0 debt)
-    if (newSignal === Signal.TOKEN1_BUY || newSignal === Signal.TOKEN0_MEAN_REVERT) {
-      console.log(`[Action] FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN0_DEBT: position=${newPosition}, signal=${newSignal}`);
-      return Action.FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN0_DEBT;
-    }
-    console.log(`[Action] FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN1_DEBT: position=${newPosition}, signal=${newSignal}`);
-    return Action.FIX_BOTH_DEBT_BOTH_COLLATERAL_TO_TOKEN1_DEBT;
-  }
-  if (newPosition === Position.BOTH_DEBT_TOKEN0_COLLATERAL) {
-    console.log(`[Action] FIX_BOTH_DEBT_TOKEN0_COLLATERAL: position=${newPosition}`);
-    return Action.FIX_BOTH_DEBT_TOKEN0_COLLATERAL;
-  }
-  if (newPosition === Position.BOTH_DEBT_TOKEN1_COLLATERAL) {
-    console.log(`[Action] FIX_BOTH_DEBT_TOKEN1_COLLATERAL: position=${newPosition}`);
-    return Action.FIX_BOTH_DEBT_TOKEN1_COLLATERAL;
-  }
-  if (newPosition === Position.BOTH_DEBT_NO_COLLATERAL) {
-    // Edge case: both debts, no collateral - use deleverage to repay one debt
-    // This shouldn't happen in normal operation but handle it gracefully
-    if (newSignal === Signal.TOKEN1_BUY || newSignal === Signal.TOKEN0_MEAN_REVERT) {
-      console.log(`[Action] TOKEN0_DELEVERAGE (BOTH_DEBT_NO_COLLATERAL): signal=${newSignal}`);
-      return Action.TOKEN0_DELEVERAGE;
-    }
-    console.log(`[Action] TOKEN1_DELEVERAGE (BOTH_DEBT_NO_COLLATERAL): signal=${newSignal}`);
-    return Action.TOKEN1_DELEVERAGE;
-  }
-
-  // VALID SCENARIOS
-  // token0BuySignal actions
-  if (newSignal === Signal.TOKEN0_BUY) {
-    if (newPosition === Position.TOKEN0 || newPosition === Position.NEUTRAL || newPosition === Position.TOKEN0_SUPPLY) {
-      console.log(`[Action] TOKEN0_LEVERAGE: signal=${newSignal}, position=${newPosition}`);
-      return Action.TOKEN0_LEVERAGE;
-    } 
-    if (newPosition === Position.TOKEN1 || newPosition === Position.TOKEN1_FULLY_LEVERAGED || newPosition === Position.TOKEN1_SUPPLY) {
-      console.log(`[Action] TOKEN1_DELEVERAGE: signal=${newSignal}, position=${newPosition}`);
-      return Action.TOKEN1_DELEVERAGE;
-    }
-  }
-  
-  // token0MeanRevertSignal actions
-  if (newSignal === Signal.TOKEN0_MEAN_REVERT) {
-    if (newPosition === Position.TOKEN0_FULLY_LEVERAGED || newPosition === Position.TOKEN0) {
-      console.log(`[Action] TOKEN0_DELEVERAGE: signal=${newSignal}, position=${newPosition}`);
-      return Action.TOKEN0_DELEVERAGE;
-    }
-    if (newPosition === Position.NEUTRAL) {
-      // This typically happens from deleveraging a TOKEN0 position,
-      // though more typically TOKEN0_SUPPLY happens.
-      console.log(`[Action] TOKEN0_SUPPLY: signal=${newSignal}, position=${newPosition}`);
-      return Action.TOKEN0_SUPPLY;
-    }
-  }
-  
-  // token1BuySignal actions
-  if (newSignal === Signal.TOKEN1_BUY) {
-    if (newPosition === Position.TOKEN1 || newPosition === Position.NEUTRAL || newPosition === Position.TOKEN1_SUPPLY) {
-      console.log(`[Action] TOKEN1_LEVERAGE: signal=${newSignal}, position=${newPosition}`);
-      return Action.TOKEN1_LEVERAGE;
-    } 
-    if (newPosition === Position.TOKEN0 || newPosition === Position.TOKEN0_FULLY_LEVERAGED || newPosition === Position.TOKEN0_SUPPLY) {
-      console.log(`[Action] TOKEN0_DELEVERAGE: signal=${newSignal}, position=${newPosition}`);
-      return Action.TOKEN0_DELEVERAGE;
-    }
-  }
-  
-  // token1MeanRevertSignal actions
-  if (newSignal === Signal.TOKEN1_MEAN_REVERT) {
-    if (newPosition === Position.TOKEN1_FULLY_LEVERAGED || newPosition === Position.TOKEN1) {
-      console.log(`[Action] TOKEN1_DELEVERAGE: signal=${newSignal}, position=${newPosition}`);
-      return Action.TOKEN1_DELEVERAGE;
-    }
-    if (newPosition === Position.NEUTRAL) {
-      // This typically happens from deleveraging a TOKEN1 position,
-      // though more typically TOKEN1_SUPPLY happens.
-      console.log(`[Action] TOKEN1_SUPPLY: signal=${newSignal}, position=${newPosition}`);
-      return Action.TOKEN1_SUPPLY;
-    }
-  }
-  
-  // All other combinations result in no action (should be Position.SUPPLY and Signal.MEAN_REVERT combinations only)
-  console.log(`[Action] NO_ACTION: signal=${newSignal}, position=${newPosition}`);
-  return Action.NO_ACTION;
+  // Delegate to state machine
+  return sharedStateMachine.determineAction(newPosition, newSignal, context);
 }
-
-// Singleton mean strategy instance
-const meanStrategy = new ArithmeticMeanStrategy();
 
 /**
  * Compute high/low thresholds and mean from historical data distribution.
  * Delegates to ArithmeticMeanStrategy for the core computation.
+ *
  * @param {Array<Object>} cleanData - Bin-aligned merged data.
  * @param {Number} windowDays - Lookback window in days (cleanData is expected to be pre-filtered to this window).
- * @param {Number} highPct - Upper percentile (e.g. 95).
- * @param {Number} lowPct - Lower percentile (e.g. 5).
+ * @param {Number} highPct - Upper percentile (e.g. 95) - used when thresholdMethod is 'percentile'.
+ * @param {Number} lowPct - Lower percentile (e.g. 5) - used when thresholdMethod is 'percentile'.
  * @param {Boolean} requireLido - Whether to evaluate ratio (true) or raw mid price (false).
  * @param {string|null} ratioFilePath - Optional file path to dump the filtered distribution for debugging.
- * @param {Object|null} cfg - Optional config object containing slippageMethod and signalBps for BPS-based thresholds.
+ * @param {Object|null} cfg - Optional config object containing thresholdMethod and signalBps for BPS-based thresholds.
  * @returns {{mu: number|null, thresholdHigh: number|null, thresholdLow: number|null, currentValue?: number, currentValuePercentile?: number, lastMidPrice?: number}}
  */
 export function computeThresholds(cleanData, windowDays, highPct, lowPct, requireLido = false, ratioFilePath = null, cfg = null) {
   // Delegate to strategy
-  const result = meanStrategy.computeThresholds(cleanData, {
+  const result = sharedMeanStrategy.computeThresholds(cleanData, {
     highPct,
     lowPct,
     requireLido,
-    slippageMethod: cfg?.slippageMethod,
+    thresholdMethod: cfg?.thresholdMethod,
     signalBps: cfg?.signalBps,
   });
 
   // Write filtered values to file for debugging (if path provided)
   if (ratioFilePath && result.mu !== null) {
-    const values = meanStrategy.extractValues(cleanData, requireLido);
-    const { filtered } = meanStrategy.getFilteredValues(values);
+    const values = sharedMeanStrategy.extractValues(cleanData, requireLido);
+    const { filtered } = sharedMeanStrategy.getFilteredValues(values);
     const sortedValues = filtered.slice().sort((a, b) => a - b);
     const stream = fs.createWriteStream(ratioFilePath, { flags: 'w', encoding: 'utf8' });
     sortedValues.forEach(value => stream.write(value.toFixed(10) + '\n'));
@@ -550,125 +101,4 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
   }
 
   return result;
-}
-
-/**
- * Main signal: calculate thresholds and run leverage/deleverage actions.
- * @param {Array<Object>} cleanData - Bin-aligned merged data.
- * @param {Boolean} requireLido - Whether ratios (true) or mid prices (false) are used.
- * @param {Object} config - Runtime config containing `timeWindowDays`, percentile settings, token contracts, signer, tokenPair, and logging options.
- */
-export async function executeMeanRevertSignal(cleanData, requireLido = false, config) {
-  // derive thresholds + mean (pass config for BPS-based thresholds)
-  const { mu, thresholdHigh, thresholdLow, currentValue, currentValuePercentile, lastMidPrice } = computeThresholds(
-    cleanData, config.timeWindowDays, config.highPercentile, config.lowPercentile, requireLido, config.ratioFilePath, config
-  );
-  if (mu === null || typeof currentValue !== 'number' || typeof currentValuePercentile !== 'number') throw new Error('Unable to compute thresholds or current value');
-
-  const dataType = requireLido ? 'price ratio' : 'mid price';
-  console.log(`[Mean Revert] current ${dataType}=${currentValue.toFixed(6)}, pct=${currentValuePercentile.toFixed(2)}%`);
-
-  // For targetBps mode, calculate mean price for execution
-  // In Lido mode, mu is the mean ratio - convert to mean uniswap price using current Lido price
-  if (config.slippageMethod === 'targetBps') {
-    if (requireLido) {
-      // Need to get current Lido price to convert mean ratio to mean uniswap price
-      // Get the most recent Lido price from cleanData (should have lidoPrice from merged data)
-      const currentLidoPrice = cleanData[cleanData.length - 1]?.lidoPrice;
-      if (!currentLidoPrice || currentLidoPrice <= 0) {
-        throw new Error('[Mean Revert] Current Lido price not available for targetBps mode');
-      }
-      // mu is mean ratio (lastMidPrice / lidoPrice), convert back to mean uniswap price
-      config.meanPrice = mu * currentLidoPrice;
-      config.currentLidoPrice = currentLidoPrice;
-      console.log(`[Mean Revert] targetBps Lido mode: mean ratio=${mu.toFixed(6)}, current lido price=${currentLidoPrice.toFixed(6)}, mean uniswap price=${config.meanPrice.toFixed(6)}`);
-    } else {
-      // Non-Lido mode: mu is already the mean uniswap price
-      config.meanPrice = mu;
-      console.log(`[Mean Revert] targetBps mode: mean uniswap price=${config.meanPrice.toFixed(6)}`);
-    }
-  }
-
-  // Validate required config
-  if (!config || !config.tokenContracts || !config.tokenPair) {
-    console.error('[Mean Revert] Missing required config: tokenContracts or tokenPair');
-    return;
-  }
-
-  const { tokenContracts, tokenPair, signer, lendingProviderManager } = config;
-
-  const activeTargetLtvs = lendingProviderManager.getActiveMarketTargetLtv();
-  const token0TargetLTV = activeTargetLtvs.token0;
-  const token1TargetLTV = activeTargetLtvs.token1;
-
-  try {
-    // Get full position data including wallet balances, net calculations, and on-chain protocol positions.
-    // checkPosition uses checkProtocolPositionOnchain (direct RPC calls, not indexer) and merges wallet data.
-    const positionData = await checkPosition({
-      tokenContracts,
-      userAddress: signer.address,
-      lendingProviderManager,
-    });
-
-    // Update totalPosition with full data including wallet/net for determinePosition
-    lendingProviderManager.totalPosition = positionData;
-
-    // Determine current position using the full position data
-    position = determinePosition(lendingProviderManager, token0TargetLTV, token1TargetLTV);
-    const signal = determineSignal(thresholdHigh, thresholdLow, mu, currentValue);
-
-    // Validate position data has required wallet fields
-    if (!positionData.token0 || !positionData.token1) {
-      throw new Error('[Mean Revert] Position data missing token0 or token1');
-    }
-
-    // Get wallet position for determineAction
-    const walletPosition = {
-      token0: { wallet: positionData.token0.wallet ?? 0 },
-      token1: { wallet: positionData.token1.wallet ?? 0 }
-    };
-
-    const action = determineAction(position, signal, lendingProviderManager, walletPosition);
-
-    // Log if not NO_ACTION
-    if (action !== Action.NO_ACTION) {
-      logTrade(`Action: ${action}, Signal: ${signal}, Position: ${position}`);
-    }
-
-    // Execute the determined action using shared action executor
-    // Use lastMidPrice (raw token1/token0) for swap comparison, not currentValue
-    // In Lido mode, currentValue is a normalized ratio (lastMidPrice/lidoPrice) used for signal thresholds,
-    // but for swap comparison we need the raw market price
-    const result = await executeAction({
-      action,
-      tokenPair,
-      signer,
-      tokenContracts,
-      lendingProviderManager,
-      chain: config.chain,
-      approveToken: config.approveToken,
-      signalPrice: lastMidPrice,
-      checkPosition: async () => {
-        // Use full checkPosition with wallet data and on-chain protocol positions
-        const pos = await checkPosition({
-          tokenContracts,
-          userAddress: signer.address,
-          lendingProviderManager,
-        });
-        lendingProviderManager.totalPosition = pos;
-        return pos;
-      },
-      determinePosition: () => determinePosition(lendingProviderManager, token0TargetLTV, token1TargetLTV),
-      requireLido,
-      cfg: config,
-    });
-
-    // Update position enum from result
-    position = result.position;
-  } catch (error) {
-    // Just log error here because `executeMeanRevertSignal` is called in a loop
-    console.error('[Mean Revert] Error in signal execution', error);
-    logTrade('[Mean Revert] Error in signal execution', error);
-    return;
-  }
 }

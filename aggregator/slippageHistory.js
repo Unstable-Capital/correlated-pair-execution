@@ -55,8 +55,9 @@ function makeBucketKey(chain, fromToken, toToken, amountBucket) {
  * Uses EWMA (Exponentially Weighted Moving Average) for smooth adaptation
  */
 export class SlippageHistoryManager {
-  constructor(alpha = 0.1) {
+  constructor(alpha = 0.1, historyFile = null) {
     this.alpha = alpha; // EWMA smoothing factor
+    this.historyFile = historyFile || HISTORY_FILE;
     this.history = this.loadHistory();
   }
 
@@ -65,8 +66,8 @@ export class SlippageHistoryManager {
    */
   loadHistory() {
     try {
-      if (fs.existsSync(HISTORY_FILE)) {
-        const content = fs.readFileSync(HISTORY_FILE, 'utf-8');
+      if (fs.existsSync(this.historyFile)) {
+        const content = fs.readFileSync(this.historyFile, 'utf-8');
         const data = JSON.parse(content);
 
         // Migration: if old format (version 1.0.0), migrate to new format
@@ -180,11 +181,11 @@ export class SlippageHistoryManager {
   saveHistory() {
     try {
       this.history.meta.lastUpdated = new Date().toISOString();
-      const dir = path.dirname(HISTORY_FILE);
+      const dir = path.dirname(this.historyFile);
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
       }
-      fs.writeFileSync(HISTORY_FILE, JSON.stringify(this.history, null, 2));
+      fs.writeFileSync(this.historyFile, JSON.stringify(this.history, null, 2));
     } catch (error) {
       console.error('[SlippageHistory] Failed to save history:', error.message);
     }

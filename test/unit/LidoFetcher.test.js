@@ -112,7 +112,11 @@ if (test('startPolling warns if already polling', () => {
   const fetcher = new LidoFetcher();
   // Manually set initialized and pollInterval to simulate state
   fetcher.initialized = true;
-  fetcher.lido = { getTotalPooledEther: async () => 1000n, getTotalShares: async () => 900n };
+  fetcher.lido = {
+    getTotalPooledEther: async () => 1000n,
+    getTotalShares: async () => 900n,
+    runner: { provider: { getBlockNumber: async () => 12345 } },
+  };
   fetcher.pollInterval = setInterval(() => {}, 100000); // dummy interval
 
   // Capture console.warn
@@ -144,17 +148,20 @@ if (await testAsync('fetchCurrent returns correct structure when initialized', a
   const fetcher = new LidoFetcher();
   fetcher.initialized = true;
 
-  // Mock Lido contract
+  // Mock Lido contract with provider for blockNumber
   const mockPooled = 1000000000000000000000n; // 1000 ETH in wei
   const mockShares = 900000000000000000000n;  // 900 shares in wei
+  const mockBlockNumber = 20000000;
   fetcher.lido = {
     getTotalPooledEther: async () => mockPooled,
     getTotalShares: async () => mockShares,
+    runner: { provider: { getBlockNumber: async () => mockBlockNumber } },
   };
 
   const record = await fetcher.fetchCurrent();
 
   assert.ok(record.timestamp > 0, 'Should have timestamp');
+  assert.strictEqual(record.blockNumber, mockBlockNumber, 'Should have blockNumber');
   assert.strictEqual(record.totalPooledEther, Number(mockPooled));
   assert.strictEqual(record.totalShares, Number(mockShares));
   assert.ok(Math.abs(record.lidoPrice - 0.9) < 0.001, `Expected lidoPrice ~0.9, got ${record.lidoPrice}`);
@@ -167,6 +174,7 @@ if (await testAsync('fetchCurrent handles zero pooledEther', async () => {
   fetcher.lido = {
     getTotalPooledEther: async () => 0n,
     getTotalShares: async () => 100n,
+    runner: { provider: { getBlockNumber: async () => 12345 } },
   };
 
   const record = await fetcher.fetchCurrent();
@@ -180,9 +188,11 @@ if (await testAsync('startPolling calls callback with fetched data', async () =>
 
   const mockPooled = 1000n;
   const mockShares = 900n;
+  const mockBlockNumber = 99999;
   fetcher.lido = {
     getTotalPooledEther: async () => mockPooled,
     getTotalShares: async () => mockShares,
+    runner: { provider: { getBlockNumber: async () => mockBlockNumber } },
   };
 
   let callbackRecord = null;
@@ -197,6 +207,7 @@ if (await testAsync('startPolling calls callback with fetched data', async () =>
 
   assert.ok(callbackRecord !== null, 'Callback should have been called');
   assert.ok(callbackRecord.timestamp > 0, 'Record should have timestamp');
+  assert.strictEqual(callbackRecord.blockNumber, mockBlockNumber, 'Record should have blockNumber');
   assert.strictEqual(callbackRecord.totalPooledEther, Number(mockPooled));
 })) passed++; else failed++;
 

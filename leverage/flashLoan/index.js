@@ -5,6 +5,7 @@
  */
 
 import { ethers } from 'ethers';
+import { retry } from '../../services/retry.js';
 
 export {
   getOptimizedQuote,
@@ -74,7 +75,10 @@ const MORPHO_ABI = [
  */
 export async function ensureCreditDelegation(debtToken, executorAddress, requiredAmount, wallet, aavePoolAddress) {
   const aavePool = new ethers.Contract(aavePoolAddress, AAVE_POOL_ABI, wallet);
-  const reserveData = await aavePool.getReserveData(debtToken);
+  const reserveData = await retry(
+    () => aavePool.getReserveData(debtToken),
+    { label: '[FlashLoan] getReserveData' }
+  );
 
   const variableDebtToken = new ethers.Contract(
     reserveData.variableDebtTokenAddress,
@@ -82,7 +86,10 @@ export async function ensureCreditDelegation(debtToken, executorAddress, require
     wallet
   );
 
-  const currentAllowance = await variableDebtToken.borrowAllowance(wallet.address, executorAddress);
+  const currentAllowance = await retry(
+    () => variableDebtToken.borrowAllowance(wallet.address, executorAddress),
+    { label: '[FlashLoan] borrowAllowance' }
+  );
   const requiredBigInt = BigInt(requiredAmount);
   const requiredWithBuffer = requiredBigInt + (requiredBigInt * BigInt(Math.floor(APPROVAL_BUFFER_PERCENT * 100))) / 100n;
 
@@ -106,19 +113,30 @@ export async function ensureCreditDelegation(debtToken, executorAddress, require
  */
 export async function ensureATokenApproval(collateralToken, executorAddress, requiredAmount, wallet, aavePoolAddress) {
   const aavePool = new ethers.Contract(aavePoolAddress, AAVE_POOL_ABI, wallet);
-  const reserveData = await aavePool.getReserveData(collateralToken);
+  const reserveData = await retry(
+    () => aavePool.getReserveData(collateralToken),
+    { label: '[FlashLoan] getReserveData' }
+  );
 
   const aToken = new ethers.Contract(reserveData.aTokenAddress, ERC20_ABI, wallet);
 
-  const currentAllowance = await aToken.allowance(wallet.address, executorAddress);
+  const currentAllowance = await retry(
+    () => aToken.allowance(wallet.address, executorAddress),
+    { label: '[FlashLoan] aToken.allowance' }
+  );
   const requiredBigInt = BigInt(requiredAmount);
-  const requiredWithBuffer = requiredBigInt + (requiredBigInt * BigInt(Math.floor(APPROVAL_BUFFER_PERCENT * 100))) / 100n;
+
+  // Handle max approval - skip buffer calculation to avoid overflow
+  const isMaxApproval = requiredBigInt === ethers.MaxUint256;
+  const requiredWithBuffer = isMaxApproval
+    ? ethers.MaxUint256
+    : requiredBigInt + (requiredBigInt * BigInt(Math.floor(APPROVAL_BUFFER_PERCENT * 100))) / 100n;
 
   if (currentAllowance < requiredWithBuffer) {
-    console.log(`[FlashLoan] aToken approval insufficient (${currentAllowance} < ${requiredWithBuffer}), approving...`);
+    console.log(`[FlashLoan] aToken approval insufficient (${currentAllowance} < ${isMaxApproval ? 'MAX' : requiredWithBuffer}), approving...`);
     const tx = await aToken.approve(executorAddress, requiredWithBuffer);
     await tx.wait();
-    console.log(`[FlashLoan] aToken approved: ${requiredWithBuffer}`);
+    console.log(`[FlashLoan] aToken approved: ${isMaxApproval ? 'MAX' : requiredWithBuffer}`);
   }
   return true;
 }
@@ -135,7 +153,10 @@ export async function ensureATokenApproval(collateralToken, executorAddress, req
 export async function ensureMorphoAuthorization(executorAddress, morphoAddress, wallet) {
   const morphoContract = new ethers.Contract(morphoAddress, MORPHO_ABI, wallet);
 
-  const isAuthorized = await morphoContract.isAuthorized(wallet.address, executorAddress);
+  const isAuthorized = await retry(
+    () => morphoContract.isAuthorized(wallet.address, executorAddress),
+    { label: '[FlashLoan] morpho.isAuthorized' }
+  );
 
   if (!isAuthorized) {
     console.log(`[FlashLoan] Morpho authorization not set, authorizing...`);
@@ -144,6 +165,149 @@ export async function ensureMorphoAuthorization(executorAddress, morphoAddress, 
     console.log(`[FlashLoan] Morpho authorization granted`);
   }
   return true;
+}
+
+// ============ Startup Pre-Approval ============
+
+/**
+ * Pre-approve all flash loan related allowances at startup.
+ * Uses MaxUint256 approvals and only approves if current allowance <= HALF_MAX.
+ * This eliminates approval transactions during trade execution.
+ *
+ * Approvals handled:
+ * - Credit delegation (variable debt tokens) for leverage/borrow-on-behalf
+ * - Token approvals to executor for wallet contributions
+ * - aToken approvals to executor for deleverage/collateral withdrawal
+ * - Morpho authorization (if configured)
+ *
+ * @param {Object} params
+ * @param {string} params.executorAddress - FlashLoanExecutor contract address
+ * @param {ethers.Wallet} params.wallet - Signer wallet
+ * @param {string} params.chain - Chain name
+ * @param {string} params.token0Address - Token0 address
+ * @param {string} params.token1Address - Token1 address
+ * @param {string} params.aavePoolAddress - Aave pool proxy address
+ * @param {Object} [params.tokenContracts] - Token contracts { token0, token1 } (optional, will create if not provided)
+ * @returns {Promise<void>}
+ */
+export async function preApproveFlashLoan({
+  executorAddress,
+  wallet,
+  chain,
+  token0Address,
+  token1Address,
+  aavePoolAddress,
+  tokenContracts = null,
+}) {
+  const HALF_MAX = ethers.MaxUint256 / 2n;
+  const MAX_UINT = ethers.MaxUint256;
+
+  console.log(`[FlashLoan Pre-Approval] Starting for executor ${executorAddress}...`);
+
+  // Get Aave pool contract
+  const aavePool = new ethers.Contract(aavePoolAddress, AAVE_POOL_ABI, wallet);
+
+  // Get reserve data for both tokens
+  const [token0Reserve, token1Reserve] = await Promise.all([
+    retry(() => aavePool.getReserveData(token0Address), { label: '[FlashLoan Pre-Approval] token0 reserveData' }),
+    retry(() => aavePool.getReserveData(token1Address), { label: '[FlashLoan Pre-Approval] token1 reserveData' }),
+  ]);
+
+  // Create contracts for variable debt tokens (for credit delegation)
+  const variableDebtToken0 = new ethers.Contract(token0Reserve.variableDebtTokenAddress, VARIABLE_DEBT_TOKEN_ABI, wallet);
+  const variableDebtToken1 = new ethers.Contract(token1Reserve.variableDebtTokenAddress, VARIABLE_DEBT_TOKEN_ABI, wallet);
+
+  // Create contracts for aTokens (for deleverage)
+  const aToken0 = new ethers.Contract(token0Reserve.aTokenAddress, ERC20_ABI, wallet);
+  const aToken1 = new ethers.Contract(token1Reserve.aTokenAddress, ERC20_ABI, wallet);
+
+  // Create or use provided token contracts (for contribution)
+  const token0 = tokenContracts?.token0 || new ethers.Contract(token0Address, ERC20_ABI, wallet);
+  const token1 = tokenContracts?.token1 || new ethers.Contract(token1Address, ERC20_ABI, wallet);
+
+  // Fetch all current allowances in parallel
+  const [
+    creditDelegation0,
+    creditDelegation1,
+    tokenAllowance0,
+    tokenAllowance1,
+    aTokenAllowance0,
+    aTokenAllowance1,
+  ] = await Promise.all([
+    retry(() => variableDebtToken0.borrowAllowance(wallet.address, executorAddress), { label: '[FlashLoan Pre-Approval] creditDelegation0' }),
+    retry(() => variableDebtToken1.borrowAllowance(wallet.address, executorAddress), { label: '[FlashLoan Pre-Approval] creditDelegation1' }),
+    retry(() => token0.allowance(wallet.address, executorAddress), { label: '[FlashLoan Pre-Approval] tokenAllowance0' }),
+    retry(() => token1.allowance(wallet.address, executorAddress), { label: '[FlashLoan Pre-Approval] tokenAllowance1' }),
+    retry(() => aToken0.allowance(wallet.address, executorAddress), { label: '[FlashLoan Pre-Approval] aTokenAllowance0' }),
+    retry(() => aToken1.allowance(wallet.address, executorAddress), { label: '[FlashLoan Pre-Approval] aTokenAllowance1' }),
+  ]);
+
+  // Pre-approve credit delegation for token0 (for leverage borrow-on-behalf)
+  if (creditDelegation0 <= HALF_MAX) {
+    console.log(`[FlashLoan Pre-Approval] Approving credit delegation for token0...`);
+    const tx = await variableDebtToken0.approveDelegation(executorAddress, MAX_UINT);
+    await tx.wait();
+    console.log(`[FlashLoan Pre-Approval] Credit delegation token0 approved`);
+  }
+
+  // Pre-approve credit delegation for token1 (for leverage borrow-on-behalf)
+  if (creditDelegation1 <= HALF_MAX) {
+    console.log(`[FlashLoan Pre-Approval] Approving credit delegation for token1...`);
+    const tx = await variableDebtToken1.approveDelegation(executorAddress, MAX_UINT);
+    await tx.wait();
+    console.log(`[FlashLoan Pre-Approval] Credit delegation token1 approved`);
+  }
+
+  // Pre-approve token0 to executor (for contribution pulling)
+  if (tokenAllowance0 <= HALF_MAX) {
+    console.log(`[FlashLoan Pre-Approval] Approving token0 to executor...`);
+    const tx = await token0.approve(executorAddress, MAX_UINT);
+    await tx.wait();
+    console.log(`[FlashLoan Pre-Approval] Token0 approved`);
+  }
+
+  // Pre-approve token1 to executor (for contribution pulling)
+  if (tokenAllowance1 <= HALF_MAX) {
+    console.log(`[FlashLoan Pre-Approval] Approving token1 to executor...`);
+    const tx = await token1.approve(executorAddress, MAX_UINT);
+    await tx.wait();
+    console.log(`[FlashLoan Pre-Approval] Token1 approved`);
+  }
+
+  // Pre-approve aToken0 to executor (for deleverage collateral withdrawal)
+  if (aTokenAllowance0 <= HALF_MAX) {
+    console.log(`[FlashLoan Pre-Approval] Approving aToken0 to executor...`);
+    const tx = await aToken0.approve(executorAddress, MAX_UINT);
+    await tx.wait();
+    console.log(`[FlashLoan Pre-Approval] aToken0 approved`);
+  }
+
+  // Pre-approve aToken1 to executor (for deleverage collateral withdrawal)
+  if (aTokenAllowance1 <= HALF_MAX) {
+    console.log(`[FlashLoan Pre-Approval] Approving aToken1 to executor...`);
+    const tx = await aToken1.approve(executorAddress, MAX_UINT);
+    await tx.wait();
+    console.log(`[FlashLoan Pre-Approval] aToken1 approved`);
+  }
+
+  // Pre-approve Morpho authorization if configured
+  const morphoAddress = FLASH_LOAN_ADDRESSES[chain]?.morphoBlue;
+  if (morphoAddress) {
+    const morphoContract = new ethers.Contract(morphoAddress, MORPHO_ABI, wallet);
+    const isAuthorized = await retry(
+      () => morphoContract.isAuthorized(wallet.address, executorAddress),
+      { label: '[FlashLoan Pre-Approval] morpho.isAuthorized' }
+    );
+
+    if (!isAuthorized) {
+      console.log(`[FlashLoan Pre-Approval] Authorizing Morpho...`);
+      const tx = await morphoContract.setAuthorization(executorAddress, true);
+      await tx.wait();
+      console.log(`[FlashLoan Pre-Approval] Morpho authorized`);
+    }
+  }
+
+  console.log(`[FlashLoan Pre-Approval] Complete`);
 }
 
 // ============ Liquidity Checks ============
@@ -157,7 +321,10 @@ export async function ensureMorphoAuthorization(executorAddress, morphoAddress, 
  */
 export async function getFlashLoanLiquidity(token, providerAddress, provider) {
   const tokenContract = new ethers.Contract(token, ERC20_ABI, provider);
-  return tokenContract.balanceOf(providerAddress);
+  return retry(
+    () => tokenContract.balanceOf(providerAddress),
+    { label: '[FlashLoan] getFlashLoanLiquidity' }
+  );
 }
 
 /**

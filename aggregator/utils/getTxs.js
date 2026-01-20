@@ -1,5 +1,5 @@
 import { encodeFunctionData } from 'viem';
-import { erc20Abi } from '../../config/rpcConfig.js';
+import { erc20Abi } from '../../config/abis/index.js';
 
 // fromAddress: `0x${string}`;
 // routerAddress: `0x${string}`;

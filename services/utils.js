@@ -1,154 +1,185 @@
-import { WalletBalanceError } from '../errors.js';
-import { ethers, JsonRpcProvider, Wallet } from 'ethers';
-import { rpcUrl } from '../config/rpcConfig.js';
+import { JsonRpcProvider, Wallet } from 'ethers';
+import { rpcUrl } from '../config/urls.js';
 import { logTrade } from './logger.js';
 import { parseWalletsFromEnv } from './wallets.js';
-import { LendingProviderManager } from '../leverage/providers.js';
+import { multicall } from './multicall.js';
 
-export async function checkWalletPosition({ tokenContracts, userAddress }) {
-  const result = {
-    token0: {
-      symbol: tokenContracts.token0Symbol,
-      decimals: Number(tokenContracts.token0Decimals),
-      address: tokenContracts.token0.target,
-      wallet: "0",
-    }, 
-    token1: {
-      symbol: tokenContracts.token1Symbol,
-      decimals: Number(tokenContracts.token1Decimals),
-      address: tokenContracts.token1.target,
-      wallet: "0",
-    },
-  };
-
-  try {
-    const balance1 = await tokenContracts.token0.balanceOf(userAddress);
-    const balance2 = await tokenContracts.token1.balanceOf(userAddress);
-    result.token0.wallet = Number(ethers.formatUnits(balance1, result.token0.decimals));
-    result.token1.wallet = Number(ethers.formatUnits(balance2, result.token1.decimals));
-    return result;
-  } catch (err) {
-    throw new WalletBalanceError("[Position Check] Failed to fetch wallet balances", {
-      cause: err,
-      details: {
-        userAddress,
-        token0Address: result.token0.address,
-        token1Address: result.token1.address,
-      },
-    });
+/**
+ * Fetch position data via a single multicall.
+ * This is the UNIFIED entry point for position access - used by both startup and execution.
+ * Only fetches data that isn't already cached.
+ *
+ * Collects specs from:
+ * - TokenService (wallet balances)
+ * - Specified providers (protocol positions + prices)
+ *
+ * @param {Object} params
+ * @param {import('./TokenService.js').TokenService} params.tokenService - Token service
+ * @param {string} params.userAddress - User address
+ * @param {Array} params.providers - List of providers to fetch from (e.g., getBestMarkets() or all providers)
+ * @param {import('ethers').Signer} [params.signer] - Signer for multicall (uses tokenService.signer if not provided)
+ * @returns {Promise<Object>} Merged position with wallet + protocol data
+ */
+export async function fetchPosition({ tokenService, userAddress, providers, signer }) {
+  if (!tokenService) {
+    throw new Error('[Position] fetchPosition requires tokenService');
   }
+  if (!userAddress) {
+    throw new Error('[Position] fetchPosition requires userAddress');
+  }
+  if (!providers || providers.length === 0) {
+    throw new Error('[Position] fetchPosition requires at least one provider');
+  }
+
+  const context = { tokenService, userAddress };
+  const ethersProvider = signer?.provider || tokenService.signer?.provider;
+
+  if (!ethersProvider) {
+    throw new Error('[Position] fetchPosition requires a provider (via signer or tokenService)');
+  }
+
+  // Step 1: Collect all multicall specs
+  const walletSpecs = tokenService.getMulticallSpecs(context);
+  const protocolSpecs = [];
+  for (const provider of providers) {
+    const specs = provider.getMulticallSpecs(context);
+    protocolSpecs.push(...specs);
+  }
+  const allSpecs = [...walletSpecs, ...protocolSpecs];
+
+  console.log(`[Position] Fetching ${allSpecs.length} data points via multicall (wallet: ${walletSpecs.length}, protocol: ${protocolSpecs.length})`);
+
+  // Step 2: Execute single multicall
+  if (allSpecs.length > 0) {
+    const result = await multicall(ethersProvider, allSpecs, {
+      context: 'Position Fetch',
+      logErrors: true,
+    });
+
+    // Handle failed specs
+    if (!result.allSucceeded) {
+      console.warn('[Position] Some multicall specs failed:', result.failedNames);
+      // Invalidate failed keys so they can be retried on next call
+      if (tokenService.invalidateKeys) {
+        tokenService.invalidateKeys(result.failedNames);
+      }
+      for (const provider of providers) {
+        if (provider.cache) {
+          for (const key of result.failedNames) {
+            provider.cache.invalidate(key);
+          }
+        }
+      }
+    }
+
+    // Step 3: Parse results into caches
+    tokenService.parseAndCacheResults(result.values, context);
+    for (const provider of providers) {
+      provider.parseAndCacheResults(result.values, context);
+    }
+  }
+
+  // Step 4: Build positions from caches
+  const walletPosition = tokenService.readPosition(context);
+  const protocolPosition = buildAggregatedPosition(providers, context);
+
+  // Step 5: Merge and return
+  return mergePositions(walletPosition, protocolPosition);
 }
 
 /**
- * Check current position by querying token balances including lending positions and oracle prices
- * @param {Object} params
- * @param {Object} params.tokenContracts - Object containing token contracts and metadata
- * @param {string} params.userAddress - User address to check
- * @param {LendingProviderManager} params.lendingProviderManager - Lending provider instance and metadata
- * @returns {Promise<{
- *   token0: {
- *     symbol: string,
- *     decimals: number,
- *     address: string,
- *     wallet: number,
- *     collateral: number,
- *     debt: number,
- *     asset: number,
- *     net: number,
- *     usdNet: number,
- *     earningPosition: {
- *       token0: { usdPrice: string, collateral: string, debt: string, asset: string, net: string, usdNet: string },
- *     },
- *     lendingPosition: {
- *       token0: { usdPrice: string, collateral: string, debt: string, asset: string, net: string, usdNet: string },
- *       token1: { usdPrice: string, collateral: string, debt: string, asset: string, net: string, usdNet: string }
- *     },
- *   },
- *   token1: {
- *     symbol: string,
- *     decimals: number,
- *     address: string,
- *     wallet: number,
- *     collateral: number,
- *     debt: number,
- *     asset: number,
- *     net: number,
- *     usdNet: number,
- *     earningPosition: {
- *       token1: { usdPrice: string, collateral: string, debt: string, asset: string, net: string, usdNet: string }
- *     },
- *     lendingPosition: {
- *       token0: { usdPrice: string, collateral: string, debt: string, asset: string, net: string, usdNet: string },
- *       token1: { usdPrice: string, collateral: string, debt: string, asset: string, net: string, usdNet: string }
- *     },
- *   },
- * }>} Position data with balances, provider snapshots, and USD valuations.
+ * Build aggregated protocol position from provider caches.
+ * This is the SINGLE source of truth for position aggregation.
+ * @param {Array} providers - Providers to aggregate
+ * @param {Object} context - { userAddress, tokenService }
+ * @returns {Object} Aggregated protocol position (numbers, not strings)
  */
-export async function checkPosition({ tokenContracts, userAddress, lendingProviderManager }) {
-  try {
-    // LendingProviderManager should already selected the best markets at this point,
-    // so this function should be called with 4 and only 4 active providers.
-    if (!lendingProviderManager.bestMarkets?.bestLending?.token0?.id ||
-        !lendingProviderManager.bestMarkets?.bestLending?.token1?.id ||
-        !lendingProviderManager.bestMarkets?.bestEarning?.token0?.id ||
-        !lendingProviderManager.bestMarkets?.bestEarning?.token1?.id
-    ) {
-      throw new Error('[Position Check] missing at least one of four active markets in LendingProviderManager');
+export function buildAggregatedPosition(providers, context) {
+  const aggregated = {
+    token0: { usdPrice: null, collateral: 0, debt: 0, asset: 0, net: 0, usdNet: 0 },
+    token1: { usdPrice: null, collateral: 0, debt: 0, asset: 0, net: 0, usdNet: 0 },
+  };
+
+  for (const provider of providers) {
+    let position;
+    try {
+      position = provider.readPosition();
+    } catch (err) {
+      console.warn(`[Position] Failed to build position from cache for ${provider.id}:`, err.message);
+      continue;
     }
 
-    const position = await checkWalletPosition({ tokenContracts, userAddress });
-
-    // Use checkProtocolPositionOnchain for execution-time position checks.
-    // This uses direct contract calls instead of the Morpho indexer (which has delay).
-    // Aave prices are fetched first from on-chain oracle, then passed to Morpho providers.
-    await lendingProviderManager.checkProtocolPositionOnchain({
-      tokenContracts,
-      userAddress,
-    });
-
-    // Aggregate provider and wallet positions
-    // Position by provider is stored in the `lendingProviderManager.providerMap`
-    const total = lendingProviderManager.totalPosition;
-
-    // Validate totalPosition has required structure
-    if (!total || !total.token0 || !total.token1) {
-      throw new Error('[Position Check] Invalid totalPosition structure from LendingProviderManager');
+    // Aggregate token0
+    if (position.token0) {
+      aggregated.token0.collateral += Number(position.token0.collateral || 0);
+      aggregated.token0.debt += Number(position.token0.debt || 0);
+      aggregated.token0.asset += Number(position.token0.asset || 0);
+      if (aggregated.token0.usdPrice == null && position.token0.usdPrice) {
+        aggregated.token0.usdPrice = Number(position.token0.usdPrice);
+      }
     }
 
-    position.token0.collateral = Number(total.token0.collateral);
-    position.token0.debt = Number(total.token0.debt);
-    position.token0.asset = Number(total.token0.asset);
-    position.token0.net = position.token0.wallet + position.token0.collateral + position.token0.asset - position.token0.debt;
-    position.token0.usdPrice = Number(total.token0.usdPrice);
-    // `usdNet` contains:
-    // 1. protocol balance aggregated using different oracle prices of each provider
-    // 2. wallet balance converted to USD using the first active provider's oracle price (not ideal but acceptable for wallet balance)
-    position.token0.usdNet = Number(total.token0.usdNet) + position.token0.wallet * Number(total.token0.usdPrice);
-
-    position.token1.collateral = Number(total.token1.collateral);
-    position.token1.debt = Number(total.token1.debt);
-    position.token1.asset = Number(total.token1.asset);
-    position.token1.net = position.token1.wallet + position.token1.collateral + position.token1.asset - position.token1.debt;
-    position.token1.usdPrice = Number(total.token1.usdPrice);
-    position.token1.usdNet = Number(total.token1.usdNet) + position.token1.wallet * Number(total.token1.usdPrice);
-    
-    const msg1 = `[Position Check] ${position.token0.symbol} NET: ${position.token0.net.toFixed(6)} ($${position.token0.usdNet.toFixed(
-      2
-    )}) | wallet: ${position.token0.wallet} | collateral: ${position.token0.collateral} | asset: ${position.token0.asset} | debt: ${position.token0.debt}`;
-    logTrade(msg1);
-    console.log(msg1);
-
-    const msg2 = `[Position Check] ${position.token1.symbol} NET: ${position.token1.net.toFixed(6)} ($${position.token1.usdNet.toFixed(
-      2
-    )}) | wallet: ${position.token1.wallet} | collateral: ${position.token1.collateral} | asset: ${position.token1.asset} | debt: ${position.token1.debt}`;
-    logTrade(msg2);
-    console.log(msg2);
-
-    return position;
-  } catch (error) {
-    console.error('[Position Check] Error checking position');
-    throw error;
+    // Aggregate token1
+    if (position.token1) {
+      aggregated.token1.collateral += Number(position.token1.collateral || 0);
+      aggregated.token1.debt += Number(position.token1.debt || 0);
+      aggregated.token1.asset += Number(position.token1.asset || 0);
+      if (aggregated.token1.usdPrice == null && position.token1.usdPrice) {
+        aggregated.token1.usdPrice = Number(position.token1.usdPrice);
+      }
+    }
   }
+
+  // Calculate nets
+  aggregated.token0.net = aggregated.token0.collateral + aggregated.token0.asset - aggregated.token0.debt;
+  aggregated.token1.net = aggregated.token1.collateral + aggregated.token1.asset - aggregated.token1.debt;
+  aggregated.token0.usdNet = aggregated.token0.net * (aggregated.token0.usdPrice || 0);
+  aggregated.token1.usdNet = aggregated.token1.net * (aggregated.token1.usdPrice || 0);
+
+  return aggregated;
+}
+
+
+/**
+ * Pure merge function: combines wallet position and protocol position.
+ * No network calls - just data transformation.
+ *
+ * @param {Object} walletPosition - From tokenService.readPosition()
+ * @param {Object} protocolPosition - From provider.readPosition() aggregated
+ * @returns {Object} Merged position with calculated net values
+ */
+export function mergePositions(walletPosition, protocolPosition) {
+  const position = {
+    token0: { ...walletPosition.token0 },
+    token1: { ...walletPosition.token1 },
+  };
+
+  // Add protocol data to token0
+  position.token0.collateral = Number(protocolPosition.token0.collateral);
+  position.token0.debt = Number(protocolPosition.token0.debt);
+  position.token0.asset = Number(protocolPosition.token0.asset);
+  position.token0.net = position.token0.wallet + position.token0.collateral + position.token0.asset - position.token0.debt;
+  position.token0.usdPrice = Number(protocolPosition.token0.usdPrice);
+  position.token0.usdNet = Number(protocolPosition.token0.usdNet) + position.token0.wallet * Number(protocolPosition.token0.usdPrice);
+
+  // Add protocol data to token1
+  position.token1.collateral = Number(protocolPosition.token1.collateral);
+  position.token1.debt = Number(protocolPosition.token1.debt);
+  position.token1.asset = Number(protocolPosition.token1.asset);
+  position.token1.net = position.token1.wallet + position.token1.collateral + position.token1.asset - position.token1.debt;
+  position.token1.usdPrice = Number(protocolPosition.token1.usdPrice);
+  position.token1.usdNet = Number(protocolPosition.token1.usdNet) + position.token1.wallet * Number(protocolPosition.token1.usdPrice);
+
+  // Log position summary
+  const msg1 = `[Position] ${position.token0.symbol} NET: ${position.token0.net.toFixed(6)} ($${position.token0.usdNet.toFixed(2)}) | wallet: ${position.token0.wallet} | collateral: ${position.token0.collateral} | asset: ${position.token0.asset} | debt: ${position.token0.debt}`;
+  logTrade(msg1);
+  console.log(msg1);
+
+  const msg2 = `[Position] ${position.token1.symbol} NET: ${position.token1.net.toFixed(6)} ($${position.token1.usdNet.toFixed(2)}) | wallet: ${position.token1.wallet} | collateral: ${position.token1.collateral} | asset: ${position.token1.asset} | debt: ${position.token1.debt}`;
+  logTrade(msg2);
+  console.log(msg2);
+
+  return position;
 }
 
 export function buildSigningWallet(chain, walletIndex) {

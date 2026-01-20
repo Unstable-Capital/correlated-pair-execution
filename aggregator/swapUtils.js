@@ -2,87 +2,56 @@ import { getQuote, swap } from './aggregatorFunctions.js';
 import { adapters } from './list.js';
 import { ethers } from 'ethers';
 import { logTrade } from '../services/logger.js';
-import { erc20Abi, chainlinkEthUsdFeed, chainlinkAggregatorV3Abi } from '../config/rpcConfig.js';
+import { erc20Abi, chainlinkAggregatorV3Abi } from '../config/abis/index.js';
+import { chainlinkEthUsdFeed } from '../config/addresses.js';
 import { getBaselineSlippage } from './slippageConfig.js';
 import { getSlippageHistoryManager } from './slippageHistory.js';
+import { isMeanRevertSignal } from '../services/constants.js';
 
-// Slippage adjustment parameters
+// Import shared utilities from services/swap
+import {
+  TradeDirection,
+  SLIPPAGE_BOUNDS,
+  actionToSwapDirection,
+  calculateTargetPrice,
+  applySlippageBounds,
+} from '../services/swap/swapConstants.js';
+
+// Slippage adjustment parameters (adaptive mode specific)
 const SLIPPAGE_ADJUSTMENT = {
   multiplier: 1.5,              // Multiplier for slippage adjustment
   successRateHigh: 0.95,        // Above this, can try tighter slippage
   successRateLow: 0.88,         // Below this, need more slippage
-  minSlippage: 0.05,            // Minimum 0.05%
-  maxSlippage: 2.0              // Maximum 2.0%
+  ...SLIPPAGE_BOUNDS,           // Use shared min/max bounds
 };
 
-/**
- * Calculate target price for targetBps slippage mode.
- *
- * Exported for unit testing.
- *
- * @param {Object} params
- * @param {number|null} params.meanPrice - Mean price for target calculation
- * @param {number|null} params.executionFloorBps - Execution floor in basis points
- * @param {string} params.swapDirection - 'TOKEN0_TO_TOKEN1' or 'TOKEN1_TO_TOKEN0'
- * @returns {{targetPrice: number|null, warning: string|null, error: string|null}}
- */
-export function calculateTargetPrice({ meanPrice, executionFloorBps, swapDirection }) {
-  if (meanPrice === null || meanPrice === undefined) {
-    return { targetPrice: null, warning: 'meanPrice not set', error: null };
-  }
-
-  if (!executionFloorBps || executionFloorBps <= 0) {
-    return { targetPrice: null, warning: null, error: 'executionFloorBps required and must be > 0' };
-  }
-
-  const bpsFactor = executionFloorBps / 10000;
-  let targetPrice;
-
-  if (swapDirection === 'TOKEN1_TO_TOKEN0') {
-    // Swapping token1 → token0: want lower price (more token0 output)
-    targetPrice = meanPrice * (1 - bpsFactor);
-  } else if (swapDirection === 'TOKEN0_TO_TOKEN1') {
-    // Swapping token0 → token1: want higher price (more token1 output)
-    targetPrice = meanPrice * (1 + bpsFactor);
-  } else {
-    // No swap direction - use mean as target
-    targetPrice = meanPrice;
-  }
-
-  return { targetPrice, warning: null, error: null };
-}
+// Timeout for individual adapter quote requests (ms)
+const QUOTE_TIMEOUT_MS = 5000;
 
 /**
- * Check if a quote price meets the target price threshold.
- *
- * Exported for unit testing.
- *
- * @param {number} quotePrice - The price from the aggregator quote
- * @param {number} targetPrice - The calculated target price
- * @param {string} swapDirection - 'TOKEN0_TO_TOKEN1' or 'TOKEN1_TO_TOKEN0'
- * @returns {boolean} - True if quote meets the target
+ * Wrap a promise with a timeout. Returns null if timeout is reached.
+ * @param {Promise} promise - The promise to wrap
+ * @param {number} timeoutMs - Timeout in milliseconds
+ * @param {string} label - Label for logging
+ * @returns {Promise} - Resolves to the promise result or null on timeout
  */
-export function quoteMeetsTarget(quotePrice, targetPrice, swapDirection) {
-  if (swapDirection === 'TOKEN1_TO_TOKEN0') {
-    // For TOKEN1_TO_TOKEN0: lower price is better, so quote must be <= target
-    return quotePrice <= targetPrice;
-  }
-  // For TOKEN0_TO_TOKEN1: higher price is better, so quote must be >= target
-  return quotePrice >= targetPrice;
-}
+async function withTimeout(promise, timeoutMs, label) {
+  let timeoutId;
+  const timeoutPromise = new Promise((resolve) => {
+    timeoutId = setTimeout(() => {
+      console.warn(`[Quote] ${label} timed out after ${timeoutMs}ms`);
+      resolve(null);
+    }, timeoutMs);
+  });
 
-/**
- * Calculate slippage percentage for targetBps mode.
- *
- * Exported for unit testing.
- *
- * @param {number} quotePrice - The price from the aggregator quote
- * @param {number} targetPrice - The calculated target price
- * @returns {number} - Slippage percentage, bounded by min/max
- */
-export function calculateTargetBpsSlippage(quotePrice, targetPrice) {
-  const rawSlippage = Math.abs((quotePrice - targetPrice) / quotePrice) * 100;
-  return Math.max(SLIPPAGE_ADJUSTMENT.minSlippage, Math.min(SLIPPAGE_ADJUSTMENT.maxSlippage, rawSlippage));
+  try {
+    const result = await Promise.race([promise, timeoutPromise]);
+    clearTimeout(timeoutId);
+    return result;
+  } catch (error) {
+    clearTimeout(timeoutId);
+    throw error;
+  }
 }
 
 /**
@@ -127,8 +96,12 @@ export function calculateTargetBpsSlippage(quotePrice, targetPrice) {
  * @param {boolean} [params.logComparison=true] - Whether to log the comparison table
  * @param {string} [params.slippageMethod='adaptive'] - 'adaptive' or 'targetBps'
  * @param {number|null} [params.meanPrice=null] - Mean price for targetBps mode
- * @param {number|null} [params.executionFloorBps=null] - Execution floor BPS for targetBps mode
- * @param {string|null} [params.action=null] - Trading action for directional target calculation (TOKEN0_LEVERAGE, TOKEN1_LEVERAGE, TOKEN0_DELEVERAGE, TOKEN1_DELEVERAGE)
+ * @param {number|null} [params.executionSignalBpsDiff=null] - BPS adjustment from signal for targetBps mode
+ * @param {string|null} [params.thresholdMethod='bps'] - 'bps' or 'percentile'
+ * @param {number|null} [params.signalBps=0] - Signal BPS (for BPS threshold mode)
+ * @param {number|null} [params.signalThresholdPrice=null] - Signal threshold price (for percentile mode)
+ * @param {string|null} [params.action=null] - Trading action for directional target calculation (LONG_TOKEN0, LONG_TOKEN1, CLOSE_LONG_TOKEN0, CLOSE_LONG_TOKEN1)
+ * @param {string|null} [params.signal=null] - Signal type (TOKEN0_BUY, TOKEN1_MEAN_REVERT, etc.) for slippage calculation
  * @returns {Promise<ComparedQuotesResult>}
  */
 export async function getComparedQuotes({
@@ -145,8 +118,12 @@ export async function getComparedQuotes({
   // Parameters for targetBps mode
   slippageMethod = 'adaptive',
   meanPrice = null,
-  executionFloorBps = null,
-  action = null
+  executionSignalBpsDiff = null,
+  thresholdMethod = 'bps',
+  signalBps = 0,
+  signalThresholdPrice = null,
+  action = null,
+  signal = null,
 }) {
   const historyManager = getSlippageHistoryManager();
 
@@ -165,46 +142,34 @@ export async function getComparedQuotes({
     if (meanPrice === null) {
       console.warn('[Quote] targetBps mode enabled but meanPrice not set - falling back to adaptive slippage behavior');
     } else {
-      if (!executionFloorBps || executionFloorBps <= 0) {
-        throw new Error('[Quote] executionFloorBps required and must be > 0 for targetBps slippage method');
+      const isMeanRevert = isMeanRevertSignal(signal);
+
+      if (executionSignalBpsDiff === null) {
+        throw new Error('[Quote] executionSignalBpsDiff required for targetBps slippage method');
       }
 
-      // meanPrice is already converted for Lido pairs (done in meanRevertSignal.js)
-      const bpsFactor = executionFloorBps / 10000;
+      // Determine swap direction from meta or action using shared utility
+      let swapDirection = meta.swapDirection || actionToSwapDirection(action);
 
-      // Calculate directional target price based on swap direction
-      // Flash loan swaps only handle 4 Action enums:
-      // - TOKEN0_LEVERAGE: borrow token1, swap token1 → token0, deposit token0 (TOKEN1_TO_TOKEN0)
-      // - TOKEN1_LEVERAGE: borrow token0, swap token0 → token1, deposit token1 (TOKEN0_TO_TOKEN1)
-      // - TOKEN0_DELEVERAGE: withdraw token0, swap token0 → token1, repay token1 (TOKEN0_TO_TOKEN1)
-      // - TOKEN1_DELEVERAGE: withdraw token1, swap token1 → token0, repay token0 (TOKEN1_TO_TOKEN0)
-      //
-      // Target price direction:
-      // - TOKEN1_TO_TOKEN0: buying token0, want price BELOW mean (more token0 per token1)
-      // - TOKEN0_TO_TOKEN1: buying token1, want price ABOVE mean (more token1 per token0)
-      let swapDirection = meta.swapDirection;
-      if (!swapDirection && action) {
-        // Map Action to swap direction
-        if (action === 'TOKEN0_LEVERAGE' || action === 'TOKEN1_DELEVERAGE') {
-          swapDirection = 'TOKEN1_TO_TOKEN0';
-        } else if (action === 'TOKEN1_LEVERAGE' || action === 'TOKEN0_DELEVERAGE') {
-          swapDirection = 'TOKEN0_TO_TOKEN1';
-        }
+      // Use shared calculateTargetPrice utility with full signal context
+      const { targetPrice: calcTarget, effectiveBps, warning } = calculateTargetPrice({
+        meanPrice,
+        executionSignalBpsDiff,
+        swapDirection,
+        isMeanRevert,
+        thresholdMethod,
+        signalBps,
+        signalThresholdPrice,
+      });
+
+      if (warning) {
+        console.warn(`[Quote] targetBps mode: ${warning} - using mean as target`);
       }
 
-      if (swapDirection === 'TOKEN1_TO_TOKEN0') {
-        // Swapping token1 → token0: want lower price (more token0 output)
-        targetPrice = meanPrice * (1 - bpsFactor);
-      } else if (swapDirection === 'TOKEN0_TO_TOKEN1') {
-        // Swapping token0 → token1: want higher price (more token1 output)
-        targetPrice = meanPrice * (1 + bpsFactor);
-      } else {
-        // No swap direction provided - use mean as target (neutral)
-        console.warn(`[Quote] targetBps mode but swapDirection not set (action=${action}) - using mean as target`);
-        targetPrice = meanPrice;
-      }
+      targetPrice = calcTarget ?? meanPrice;
 
-      console.log(`[Quote] Using targetBps mode: mean=${meanPrice.toFixed(10)}, floor=${executionFloorBps}bps, direction=${swapDirection}, target=${targetPrice.toFixed(10)}`);
+      const targetType = isMeanRevert ? 'mean-revert' : 'buy-signal';
+      console.log(`[Quote] Using targetBps mode (${targetType}): mean=${meanPrice.toFixed(10)}, effectiveBps=${effectiveBps?.toFixed(2) ?? 'N/A'}, direction=${swapDirection}, target=${targetPrice.toFixed(10)}`);
     }
   }
 
@@ -219,38 +184,42 @@ export async function getComparedQuotes({
     }
   }
 
-  // Get gas price
+  // Get gas price and ETH price for gas cost estimation
+  // Skip if meta.skipGasCostEstimation is true (saves 2-4 RPC calls)
   let gasPrice = BigInt(0);
-  if (provider) {
-    try {
-      const feeData = await provider.getFeeData();
-      if (feeData.gasPrice) {
-        gasPrice = feeData.gasPrice;
-      } else if (feeData.maxFeePerGas && feeData.maxPriorityFeePerGas) {
-        const latestBlock = await provider.getBlock('latest');
-        gasPrice = latestBlock?.baseFeePerGas
-          ? latestBlock.baseFeePerGas + feeData.maxPriorityFeePerGas
-          : feeData.maxFeePerGas;
-      }
-    } catch {
-      // Keep gasPrice as 0
-    }
-  }
-
-  // Get ETH price
   let nativeTokenPriceUsd = meta.nativeTokenPriceUsd || null;
-  if (!nativeTokenPriceUsd && provider && chainlinkEthUsdFeed[chain]) {
-    try {
-      const priceFeed = new ethers.Contract(
-        chainlinkEthUsdFeed[chain],
-        chainlinkAggregatorV3Abi,
-        provider
-      );
-      const roundData = await priceFeed.latestRoundData();
-      const decimals = await priceFeed.decimals();
-      nativeTokenPriceUsd = Number(ethers.formatUnits(roundData.answer, decimals));
-    } catch {
-      // Keep as null
+
+  if (!meta.skipGasCostEstimation) {
+    if (provider) {
+      try {
+        const feeData = await provider.getFeeData();
+        if (feeData.gasPrice) {
+          gasPrice = feeData.gasPrice;
+        } else if (feeData.maxFeePerGas && feeData.maxPriorityFeePerGas) {
+          const latestBlock = await provider.getBlock('latest');
+          gasPrice = latestBlock?.baseFeePerGas
+            ? latestBlock.baseFeePerGas + feeData.maxPriorityFeePerGas
+            : feeData.maxFeePerGas;
+        }
+      } catch {
+        // Keep gasPrice as 0
+      }
+    }
+
+    // Get ETH price from Chainlink if not provided
+    if (!nativeTokenPriceUsd && provider && chainlinkEthUsdFeed[chain]) {
+      try {
+        const priceFeed = new ethers.Contract(
+          chainlinkEthUsdFeed[chain],
+          chainlinkAggregatorV3Abi,
+          provider
+        );
+        const roundData = await priceFeed.latestRoundData();
+        const decimals = await priceFeed.decimals();
+        nativeTokenPriceUsd = Number(ethers.formatUnits(roundData.answer, decimals));
+      } catch {
+        // Keep as null
+      }
     }
   }
 
@@ -281,17 +250,27 @@ export async function getComparedQuotes({
         adapterSlippage = baselineSlippage;
       }
 
-      const quote = await getQuote({
-        protocol: adapter.name,
-        chain: chain,
-        from: fromToken,
-        to: toToken,
-        amount: amount,
-        extra: {
-          userAddress: userAddress,
-          slippage: adapterSlippage.toString()
-        }
-      });
+      // Wrap quote fetch with timeout to prevent hanging on unresponsive APIs
+      const quote = await withTimeout(
+        getQuote({
+          protocol: adapter.name,
+          chain: chain,
+          from: fromToken,
+          to: toToken,
+          amount: amount,
+          extra: {
+            userAddress: userAddress,
+            slippage: adapterSlippage.toString()
+          }
+        }),
+        QUOTE_TIMEOUT_MS,
+        adapter.name
+      );
+
+      // Handle timeout (returns null) or missing amountReturned
+      if (!quote) {
+        return null;
+      }
 
       // Validate required field - amountReturned must exist
       if (!quote.amountReturned) {
@@ -308,7 +287,17 @@ export async function getComparedQuotes({
         // quotePrice = output tokens per input token
         const quoteOutputNum = Number(ethers.formatUnits(quote.amountReturned, meta.toDecimals));
         const inputNum = Number(ethers.formatUnits(amount, meta.fromDecimals));
+
+        // Validate denominators before division
+        if (!Number.isFinite(inputNum) || inputNum <= 0) {
+          console.warn(`[Quote] ${adapter.name} invalid input amount: ${inputNum}, skipping`);
+          return null;
+        }
         const quotePrice = quoteOutputNum / inputNum;
+        if (!Number.isFinite(quotePrice) || quotePrice <= 0) {
+          console.warn(`[Quote] ${adapter.name} invalid quote price: ${quotePrice}, skipping`);
+          return null;
+        }
 
         // meanPrice and targetPrice are in token1/token0 terms
         // We need to compare correctly based on swap direction:
@@ -323,13 +312,19 @@ export async function getComparedQuotes({
         let effectiveTargetPrice; // In output/input terms for comparison
         const swapDirection = meta.swapDirection;
 
+        // Validate targetPrice before any potential division by it
+        if (!Number.isFinite(targetPrice) || targetPrice <= 0) {
+          console.warn(`[Quote] ${adapter.name} invalid target price: ${targetPrice}, skipping`);
+          return null;
+        }
+
         if (swapDirection === 'TOKEN1_TO_TOKEN0') {
           // Swapping token1 → token0
           // quotePrice = token0/token1 (output/input)
           // targetPrice = mean * (1 - bpsFactor) = max token1/token0 we're willing to pay
           // Convert to token0/token1: min we need to receive = 1/targetPrice
-          effectiveQuotePrice = 1 / quotePrice; // Convert to token1/token0 for logging
-          effectiveTargetPrice = 1 / targetPrice; // Min token0/token1 we need
+          effectiveQuotePrice = 1 / quotePrice; // Convert to token1/token0 for logging (quotePrice validated above)
+          effectiveTargetPrice = 1 / targetPrice; // Min token0/token1 we need (targetPrice validated above)
           meetTarget = quotePrice >= effectiveTargetPrice;
         } else if (swapDirection === 'TOKEN0_TO_TOKEN1') {
           // Swapping token0 → token1
@@ -515,8 +510,12 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
     // Extract slippage config from meta (passed from leverage/deleverage functions)
     const slippageMethod = meta.slippageMethod || 'adaptive';
     const meanPrice = meta.meanPrice || null;
-    const executionFloorBps = meta.executionFloorBps || null;
+    const executionSignalBpsDiff = meta.executionSignalBpsDiff ?? null;
+    const thresholdMethod = meta.thresholdMethod || 'bps';
+    const signalBps = meta.signalBps ?? 0;
+    const signalThresholdPrice = meta.signalThresholdPrice ?? null;
     const action = meta.action || null;
+    const signal = meta.signal || null;
 
     // Get compared quotes from all adapters
     const { quotes: validQuotes, gasPrice, nativeTokenPriceUsd, amountInUsd } = await getComparedQuotes({
@@ -533,8 +532,12 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
       // Pass slippage config for targetBps mode
       slippageMethod,
       meanPrice,
-      executionFloorBps,
-      action
+      executionSignalBpsDiff,
+      thresholdMethod,
+      signalBps,
+      signalThresholdPrice,
+      action,
+      signal,
     });
 
     // Try each quote in order until one succeeds
@@ -726,12 +729,7 @@ export async function getSwapQuote(chain, fromToken, toToken, amount, userAddres
     console.error('[Quote] Error getting quote');
     throw error;
   }
-} 
-
-export const TradeDirection = {
-  TOKEN0_TO_TOKEN1: 'TOKEN0_TO_TOKEN1',
-  TOKEN1_TO_TOKEN0: 'TOKEN1_TO_TOKEN0'
-};
+}
 
 /**
  * Get adapter-specific adjusted slippage based on historical success rate

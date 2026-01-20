@@ -172,7 +172,7 @@ describe('fetchHistoricalByBlock', () => {
 describe('blockFields configuration', () => {
   it('includes required fields for block-based queries', async () => {
     // Import the config
-    const { blockFields } = await import('../../config/historicalConfig.js');
+    const { blockFields } = await import('../../config/historical.js');
 
     assert.ok(blockFields.includes('logIndex'), 'Should include logIndex');
     assert.ok(blockFields.includes('transaction { blockNumber }'), 'Should include transaction.blockNumber');
@@ -181,7 +181,7 @@ describe('blockFields configuration', () => {
   });
 
   it('differs from time-based fields', async () => {
-    const { fields, blockFields } = await import('../../config/historicalConfig.js');
+    const { fields, blockFields } = await import('../../config/historical.js');
 
     // blockFields should have additional fields
     assert.ok(blockFields.length > fields.length, 'blockFields should have more fields');

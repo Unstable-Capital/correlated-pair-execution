@@ -27,6 +27,22 @@ export const adapters = [
 	// matchaV2
 ];
 
+/**
+ * Get all aggregator approval addresses for a given chain
+ * @param {string} chain - Chain name (e.g., 'base', 'ethereum')
+ * @returns {string[]} Array of unique approval addresses
+ */
+export function getAllApprovalAddresses(chain) {
+	const addresses = new Set();
+	for (const adapter of adapters) {
+		if (adapter.approvalAddress) {
+			const addr = adapter.approvalAddress(chain);
+			if (addr) addresses.add(addr.toLowerCase());
+		}
+	}
+	return [...addresses];
+}
+
 // export const inifiniteApprovalAllowed = [matcha.name, cowswap.name, matchaGasless.name];
 
 // export const adaptersWithApiKeys = {

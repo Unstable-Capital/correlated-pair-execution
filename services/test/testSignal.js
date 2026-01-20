@@ -1,30 +1,30 @@
 import { checkPosition } from '../utils.js';
 import { PK, RPC } from '../../config/walletConfig.js';
-import { chainId } from '../../config/chainIdConfig.js';
+import { chainId } from '../../config/chains.js';
 import { ethers } from 'ethers';
-import { address } from '../../config/addressConfig.js';
+import { address } from '../../config/addresses.js';
 import { initializeAaveContracts } from '../../leverage/aave.js';
-import { initializeTokenContracts } from '../../config/tokenConfig.js';
-import { createAaveProvider } from '../../leverage/providers.js';
+import { TokenService } from '../../services/TokenService.js';
+import { createAaveProvider } from '../../leverage/providers/index.js';
 
 async function main() {
   const wstethBaseAddress = '0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452';
   const wethBaseAddress = '0x4200000000000000000000000000000000000006';
   const userAddress = PK;
   
-  // Create provider and initialize token contracts using helper function
+  // Create provider and initialize token service
   const provider = new ethers.JsonRpcProvider(RPC, chainId.base);
-  
-  let tokenContracts;
+
+  let tokenService;
   try {
-    console.log('[Test] Initializing token contracts...');
-    tokenContracts = await initializeTokenContracts(wstethBaseAddress, wethBaseAddress, provider);
-    
-    console.log('[Test] Token contracts initialized successfully');
-    console.log(`[Test] - ${tokenContracts.token0Symbol}(${tokenContracts.token0Decimals} decimals): ${tokenContracts.addresses.token0}`);
-    console.log(`[Test] - ${tokenContracts.token1Symbol}(${tokenContracts.token1Decimals} decimals): ${tokenContracts.addresses.token1}`);
+    console.log('[Test] Initializing token service...');
+    tokenService = await TokenService.create(wstethBaseAddress, wethBaseAddress, provider);
+
+    console.log('[Test] Token service initialized successfully');
+    console.log(`[Test] - ${tokenService.getSymbol('token0')}(${tokenService.getDecimals('token0')} decimals): ${tokenService.getAddress('token0')}`);
+    console.log(`[Test] - ${tokenService.getSymbol('token1')}(${tokenService.getDecimals('token1')} decimals): ${tokenService.getAddress('token1')}`);
   } catch (error) {
-    console.error('[Test] Failed to initialize token contracts:', error);
+    console.error('[Test] Failed to initialize token service:', error);
     process.exit(1);
   }
   
@@ -49,7 +49,7 @@ async function main() {
   
   const lendingProvider = createAaveProvider({
     chain: 'base',
-    tokenContracts,
+    tokenService,
     aaveContracts,
   });
   if (!lendingProvider) {
@@ -57,7 +57,7 @@ async function main() {
   }
 
   const result = await checkPosition({
-    tokenContracts,
+    tokenService,
     userAddress,
     lendingProvider,
   });

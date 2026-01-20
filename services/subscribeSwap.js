@@ -1,4 +1,5 @@
-import { wsUrl, poolAbi } from "../config/websocketConfig.js";
+import { wsUrl } from "../config/urls.js";
+import { uniswapPoolAbi as poolAbi } from "../config/abis/index.js";
 import { WebSocketProvider, Contract } from "ethers";
 import { retry } from './retry.js';
 import { wrapProviderSend } from './rateLimiter.js';
@@ -45,7 +46,7 @@ export async function subscribeSwaps(onSwap, poolAddress, chain) {
     ) => {
       // Fetch block for timestamp (and fallback blockNumber) with retry + WS rate limiting
       const block = await retry(() => event.getBlock(), {
-        onRetry: (err, attempt) => console.error(`[SubscribeSwap] getBlock retry ${attempt} for tx=${event.transactionHash ?? 'unknown'}:`, err)
+        label: `[SubscribeSwap] getBlock tx=${event.transactionHash ?? 'unknown'}`
       }).catch(err => {
         console.error('[SubscribeSwap] Failed to get block after retries; skipping event:', err);
         return null;

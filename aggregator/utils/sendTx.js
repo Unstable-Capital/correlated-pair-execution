@@ -1,8 +1,9 @@
 import { ethers } from 'ethers';
 import { estimateGas, sendTransaction, sendCalls } from 'viem/actions';
+import { getGasLimit } from '../../config/gas.js';
 
 export async function sendTx(calls, signingWallet, options = {}) {
-  const { onReceipt } = options;
+  const { onReceipt, estimateGas: shouldEstimateGas = false } = options;
   if (!Array.isArray(calls) || calls.length === 0) {
     throw new Error('No calls provided');
   }
@@ -22,13 +23,18 @@ export async function sendTx(calls, signingWallet, options = {}) {
       value: value != null ? (typeof value === 'bigint' ? value : BigInt(value)) : undefined,
     };
 
-    // Estimate gas if not provided
+    // Determine gas limit if not provided
     if (!call.gas) {
-      const estimated = await signingWallet.estimateGas(txRequest);
-      // add 40% buffer
-
-			// console.log("estimated", estimated);
-      call.gas = (estimated * 14n) / 10n;
+      const fixedLimit = getGasLimit('swap', shouldEstimateGas);
+      if (fixedLimit) {
+        call.gas = fixedLimit;
+        // console.log(`[sendTx] Using fixed gas limit: ${fixedLimit}`);
+      } else {
+        const estimated = await signingWallet.estimateGas(txRequest);
+        // add 40% buffer
+        // console.log("estimated", estimated);
+        call.gas = (estimated * 14n) / 10n;
+      }
     }
     txRequest.gasLimit = call.gas;
 

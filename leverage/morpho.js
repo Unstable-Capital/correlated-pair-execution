@@ -7,9 +7,10 @@ import { apiSdk } from "@morpho-org/liquidation-sdk-viem";
 import { createPublicClient, formatEther, http } from "viem";
 import { base } from "viem/chains";
 import { logTrade } from "../services/logger.js";
-import { getChainAddresses } from "@morpho-org/blue-sdk"; 
-import { chainId } from "../config/chainIdConfig.js";
-import { BLUE_API_URL } from "../config/rpcConfig.js";
+import { getChainAddresses } from "@morpho-org/blue-sdk";
+import { chainId } from "../config/chains.js";
+import { getGasLimit } from "../config/gas.js";
+import { BLUE_API_URL } from "../config/urls.js";
 import { request, gql } from "graphql-request";
 
 // Lazy initialization of base client - only created when needed
@@ -80,6 +81,7 @@ export async function morphoSupplyCollateral({
   tokenSymbol,
   approve = true,
   onBehalfOf = null,
+  estimateGas = false,
 }) {
   const context = "Morpho SupplyCollateral";
   const params = validateMarketParams(marketParams, context);
@@ -111,11 +113,20 @@ export async function morphoSupplyCollateral({
     }
 
     console.log(`[${context}] Supplying collateral to Morpho Blue...`);
+
+    // Determine gas limit: use fixed limit or let ethers estimate
+    const gasLimit = getGasLimit('morphoSupplyCollateral', estimateGas);
+    const txOptions = gasLimit ? { gasLimit } : {};
+    if (gasLimit) {
+      console.log(`[${context}] Using fixed gas limit: ${gasLimit}`);
+    }
+
     const supplyTx = await signingMorphoBlue.supplyCollateral(
       params,
       weiAmount,
       onBehalf,
-      payload
+      payload,
+      txOptions
     );
     console.log(`[${context}] Supply transaction sent: ${supplyTx.hash}`);
     const supplyReceipt = await supplyTx.wait();
@@ -147,6 +158,7 @@ export async function morphoWithdrawCollateral({
   tokenSymbol,
   onBehalfOf = null,
   receiver = null,
+  estimateGas = false,
 }) {
   const context = "Morpho WithdrawCollateral";
   const params = validateMarketParams(marketParams, context);
@@ -179,11 +191,20 @@ export async function morphoWithdrawCollateral({
 
   try {
     console.log(`[${context}] Withdrawing collateral from Morpho Blue...`);
+
+    // Determine gas limit: use fixed limit or let ethers estimate
+    const gasLimit = getGasLimit('morphoWithdrawCollateral', estimateGas);
+    const txOptions = gasLimit ? { gasLimit } : {};
+    if (gasLimit) {
+      console.log(`[${context}] Using fixed gas limit: ${gasLimit}`);
+    }
+
     const withdrawTx = await signingMorphoBlue.withdrawCollateral(
       params,
       weiAmount,
       withdrawOnBehalf,
-      withdrawReceiver
+      withdrawReceiver,
+      txOptions
     );
     console.log(`[${context}] Withdraw transaction sent: ${withdrawTx.hash}`);
     const withdrawReceipt = await withdrawTx.wait();
@@ -216,6 +237,7 @@ export async function morphoBorrow({
   tokenSymbol,
   onBehalfOf = null,
   receiver = null,
+  estimateGas = false,
 }) {
   const context = "Morpho Borrow";
   const params = validateMarketParams(marketParams, context);
@@ -234,12 +256,21 @@ export async function morphoBorrow({
 
   try {
     console.log(`[${context}] Borrowing from Morpho Blue...`);
+
+    // Determine gas limit: use fixed limit or let ethers estimate
+    const gasLimit = getGasLimit('morphoBorrow', estimateGas);
+    const txOptions = gasLimit ? { gasLimit } : {};
+    if (gasLimit) {
+      console.log(`[${context}] Using fixed gas limit: ${gasLimit}`);
+    }
+
     const borrowTx = await signingMorphoBlue.borrow(
       params,
       weiAmount,
       ZERO_SHARES,
       borrowOnBehalf,
-      borrowReceiver
+      borrowReceiver,
+      txOptions
     );
     console.log(`[${context}] Borrow transaction sent: ${borrowTx.hash}`);
     const borrowReceipt = await borrowTx.wait();
@@ -272,6 +303,7 @@ export async function morphoRepay({
   tokenSymbol,
   approve = true,
   onBehalfOf = null,
+  estimateGas = false,
 }) {
   const context = "Morpho Repay";
   const params = validateMarketParams(marketParams, context);
@@ -339,12 +371,21 @@ export async function morphoRepay({
     }
 
     console.log(`[${context}] Repaying on Morpho Blue...`);
+
+    // Determine gas limit: use fixed limit or let ethers estimate
+    const gasLimit = getGasLimit('morphoRepay', estimateGas);
+    const txOptions = gasLimit ? { gasLimit } : {};
+    if (gasLimit) {
+      console.log(`[${context}] Using fixed gas limit: ${gasLimit}`);
+    }
+
     const repayTx = await signingMorphoBlue.repay(
       params,
       assetsAmount,
       sharesAmount,
       repayOnBehalf,
-      payload
+      payload,
+      txOptions
     );
     console.log(`[${context}] Repay transaction sent: ${repayTx.hash}`);
     const repayReceipt = await repayTx.wait();
@@ -377,6 +418,7 @@ export async function morphoSupplyVault({
   priceUsd,
   receiver = null,
   approve = true,
+  estimateGas = false,
 }) {
   const context = "Morpho SupplyVault";
   const signerAddress = ensureSignerAddress(signingVaultContract, context);
@@ -406,9 +448,18 @@ export async function morphoSupplyVault({
     }
 
     console.log(`[${context}] Supplying to Morpho vault...`);
+
+    // Determine gas limit: use fixed limit or let ethers estimate
+    const gasLimit = getGasLimit('morphoSupplyVault', estimateGas);
+    const txOptions = gasLimit ? { gasLimit } : {};
+    if (gasLimit) {
+      console.log(`[${context}] Using fixed gas limit: ${gasLimit}`);
+    }
+
     const depositTx = await signingVaultContract.deposit(
       weiAmount,
-      depositReceiver
+      depositReceiver,
+      txOptions
     );
     console.log(`[${context}] Deposit transaction sent: ${depositTx.hash}`);
     const depositReceipt = await depositTx.wait();
@@ -446,6 +497,7 @@ export async function morphoRedeemVault({
   assetDecimals = null,
   tokenSymbol,
   priceUsd,
+  estimateGas = false,
 }) {
   const context = "Morpho RedeemVault";
   const signerAddress = ensureSignerAddress(signingVaultContract, context);
@@ -511,10 +563,18 @@ export async function morphoRedeemVault({
       }
     }
 
+    // Determine gas limit: use fixed limit or let ethers estimate
+    const gasLimit = getGasLimit('morphoRedeemVault', estimateGas);
+    const txOptions = gasLimit ? { gasLimit } : {};
+    if (gasLimit) {
+      console.log(`[${context}] Using fixed gas limit: ${gasLimit}`);
+    }
+
     const redeemTx = await signingVaultContract.redeem(
       shares,
       redeemReceiver,
-      redeemOwner
+      redeemOwner,
+      txOptions
     );
     console.log(`[${context}] Redeem transaction sent: ${redeemTx.hash}`);
     const redeemReceipt = await redeemTx.wait();
@@ -700,6 +760,26 @@ export async function loadMorphoVaults(assetAddress, chain) {
   }
 }
 
+/**
+ * Load Morpho Blue markets for a given collateral/loan pair
+ * @param {string} collateralAddress - Collateral token address
+ * @param {string} loanAddress - Loan token address
+ * @param {string} chain - Chain name (e.g., 'base', 'arbitrum')
+ * @returns {Promise<Array<Object>>} Array of market objects with:
+ *   - id: Market unique key (hex string)
+ *   - totalSupplyAssets: Total supplied assets in wei (string) - use BigInt() to convert
+ *   - totalBorrowAssets: Total borrowed assets in wei (string) - use BigInt() to convert
+ *   - totalSupplyShares: Total supply shares in wei (string)
+ *   - totalBorrowShares: Total borrow shares in wei (string)
+ *   - lltv: Liquidation LTV as percentage string (e.g., "86.0")
+ *   - marketParams: Object with loanToken, collateralToken, oracle, irm, lltv
+ *   - Plus price and APY fields
+ *
+ * @example
+ * const markets = await loadMorphoPools(wstETH, WETH, 'base');
+ * const market = markets[0];
+ * const availableLiquidity = BigInt(market.totalSupplyAssets) - BigInt(market.totalBorrowAssets);
+ */
 export async function loadMorphoPools(collateralAddress, loanAddress, chain) {
   // 1) grab every whitelisted market id on Base
   const numericChainId = chainId[chain];
@@ -823,7 +903,9 @@ export async function loadMorphoPools(collateralAddress, loanAddress, chain) {
  * Load a single Morpho market by its unique key (faster than loadMorphoPools which fetches all)
  * @param {string} marketUniqueKey - The market's unique key (hex string)
  * @param {string} chain - Chain name (e.g., 'base', 'arbitrum')
- * @returns {Promise<Object>} Market data needed for provider creation
+ * @returns {Promise<Object>} Market data with same structure as loadMorphoPools items:
+ *   - totalSupplyAssets/totalBorrowAssets: in wei (string) - use BigInt() to convert
+ *   - See loadMorphoPools for full field list
  */
 export async function loadMorphoMarketById(marketUniqueKey, chain) {
   const numericChainId = chainId[chain];
@@ -969,137 +1051,3 @@ export async function loadMorphoVaultById(vaultAddress, chain) {
   return vault;
 }
 
-const isNotFoundError = (err) =>
-  err?.response?.errors?.some((e) =>
-    (e.message || "").toLowerCase().includes("no results matching")
-  );
-
-export async function fetchMorphoMarketPrices(marketUniqueKey, chainId) {
-  try {
-    const query = gql`
-      query MarketPrices($chainId: Int!, $marketUniqueKey: String!) {
-        marketByUniqueKey(chainId: $chainId, uniqueKey: $marketUniqueKey) {
-          loanAsset {
-            oraclePriceUsd
-          }
-          collateralAsset {
-            oraclePriceUsd
-          }
-        }
-      }
-    `;
-
-    const variables = { chainId, marketUniqueKey };
-    const { marketByUniqueKey } = await request(BLUE_API_URL, query, variables);
-    return marketByUniqueKey;
-  } catch (err) {
-    console.error(`[Morpho] Failed to fetch market prices for ${marketUniqueKey}:`, err);
-    throw err;
-  }
-}
-
-export async function fetchMorphoPoolUserPosition(userAddress, marketUniqueKey, chainId) {
-  try {
-    const query = gql`
-      query MarketPositionWithPrices(
-        $chainId: Int!
-        $marketUniqueKey: String!
-        $user: String!
-      ) {
-        marketPosition(
-          chainId: $chainId
-          marketUniqueKey: $marketUniqueKey
-          userAddress: $user
-        ) {
-          id
-          user { address }
-          market {
-            uniqueKey
-            loanAsset {
-              address
-              symbol
-              priceUsd
-              oraclePriceUsd
-            }
-            collateralAsset {
-              address
-              symbol
-              priceUsd
-              oraclePriceUsd
-            }
-          }
-          state {
-            supplyAssets
-            supplyAssetsUsd
-            borrowAssets
-            borrowAssetsUsd
-            collateral
-            collateralUsd
-          }
-          healthFactor
-        }
-      }
-    `;
-
-    const variables = { chainId, marketUniqueKey, user: userAddress };
-    const { marketPosition } = await request(BLUE_API_URL, query, variables);
-    return marketPosition || null;
-  } catch (err) {
-    if (isNotFoundError(err)) {
-      return null;
-    }
-    console.error(`[Morpho] Failed to fetch market position`);
-    throw err;
-  }
-}
-
-export async function fetchMorphoVaultUserPosition(chainId, vaultAddress, userAddress) {
-  try {
-    const query = gql`
-      query VaultPosition(
-        $chainId: Int!
-        $vaultAddress: String!
-        $user: String!
-      ) {
-        vaultPosition(
-          chainId: $chainId
-          vaultAddress: $vaultAddress
-          userAddress: $user
-        ) {
-          id
-          user { address }
-          vault {
-            address
-            symbol
-            asset {
-              address
-              symbol
-              decimals
-              priceUsd
-              oraclePriceUsd
-            }
-          }
-          state {
-            assets
-            assetsUsd
-            shares
-          }
-        }
-      }
-    `;
-
-    const variables = {
-      chainId,
-      vaultAddress: vaultAddress.toLowerCase(),
-      user: userAddress.toLowerCase(),
-    };
-    const { vaultPosition } = await request(BLUE_API_URL, query, variables);
-    return vaultPosition || null;
-  } catch (err) {
-    if (isNotFoundError(err)) {
-      return null;
-    }
-    console.error(`[Morpho] Failed to fetch vault user position`);
-    throw err;
-  }
-}

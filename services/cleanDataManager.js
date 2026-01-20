@@ -8,7 +8,7 @@
  *
  * Does NOT handle:
  * - Raw data storage (that's DataStore)
- * - Signal calculation (that's SignalEngine)
+ * - Signal calculation (that's PositionStateMachine)
  * - Triggering logic (that's Orchestrator)
  */
 
@@ -102,10 +102,20 @@ export class CleanDataManager {
     const nowKey = strategy.getCurrentUnitKey();
 
     // Seed prior records for carry-forward
+    // Try to find the exact previous record, or fall back to the closest earlier record
     const prevKey = strategy.getPreviousUnitKey(startKey);
-    const prevClean = this.cleanData.find(c => (c.blockNumber ?? c.timestamp) === prevKey);
+    let prevClean = this.cleanData.find(c => (c.blockNumber ?? c.timestamp) === prevKey);
     if (!prevClean) {
-      throw new Error(`[CleanDataManager] updateClean missing previous clean record at ${prevKey}`);
+      // Fall back to the closest clean record before startKey
+      prevClean = this.cleanData.filter(c => (c.blockNumber ?? c.timestamp) < startKey).pop();
+    }
+    if (!prevClean) {
+      // No clean data available before startKey - use the first clean record
+      prevClean = this.cleanData[0];
+      if (!prevClean) {
+        throw new Error(`[CleanDataManager] updateClean requires at least one clean record for carry-forward`);
+      }
+      console.log(`[CleanDataManager] No previous clean record before ${startKey}, using first record from ${prevClean.blockNumber ?? prevClean.timestamp}`);
     }
     let lastSwapRec = prevClean;
     let lastLidoRec = prevClean;
@@ -177,15 +187,36 @@ export class CleanDataManager {
 
   /**
    * Trim clean data older than configured window.
-   * Uses the same window as DataStore.
+   * Uses block-based trimming if windowBlocks is set, otherwise time-based.
+   * No fallback: if windowBlocks is set but no block info yet, skip trimming.
    */
   trimOld() {
+    const windowBlocks = this.dataStore.windowBlocks;
     const windowDays = this.dataStore.timeWindowDays;
-    const windowSecs = windowDays * 24 * 3600;
-    const cutoff = Math.floor(Date.now() / 1000) - windowSecs;
-    const firstInRange = this.cleanData.findIndex(r => r.timestamp >= cutoff);
-    if (firstInRange > 0) {
-      this.cleanData.splice(0, firstInRange);
+
+    if (windowBlocks) {
+      // Block-based trimming only — no fallback to time-based
+      const latestBlock = this.strategy.getCurrentUnitKey?.();
+      if (!latestBlock) {
+        // No block info yet, skip trimming (don't fall back to time-based)
+        return;
+      }
+      const cutoffBlock = latestBlock - windowBlocks;
+      const firstInRange = this.cleanData.findIndex(r => r.blockNumber >= cutoffBlock);
+      if (firstInRange > 0) {
+        this.cleanData.splice(0, firstInRange);
+      }
+      return;
+    }
+
+    // Time-based trimming (only if windowBlocks not configured)
+    if (windowDays) {
+      const windowSecs = windowDays * 24 * 3600;
+      const cutoff = Math.floor(Date.now() / 1000) - windowSecs;
+      const firstInRange = this.cleanData.findIndex(r => r.timestamp >= cutoff);
+      if (firstInRange > 0) {
+        this.cleanData.splice(0, firstInRange);
+      }
     }
   }
 

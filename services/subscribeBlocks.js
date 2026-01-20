@@ -3,7 +3,7 @@
  * Subscribes to new block headers via WebSocket for block-based strategies.
  */
 
-import { wsUrl } from "../config/websocketConfig.js";
+import { wsUrl } from "../config/urls.js";
 import { WebSocketProvider } from "ethers";
 import { wrapProviderSend } from './rateLimiter.js';
 

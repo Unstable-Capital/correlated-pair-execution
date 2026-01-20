@@ -23,26 +23,59 @@ Populate `.env` (see the committed sample) with the following keys:
 | `WALLETS_JSON` | JSON array of signing wallets; `walletIndex` selects the entry. |
 
 ### 3. Define trading pairs via `config.csv`
-`index.js` reads a row per pool when launched with `--config-csv`. Every column below is required:
+`index.js` reads a row per pool when launched with `--config-csv`.
+
+#### Required Columns
 
 | Column | Meaning |
 | --- | --- |
 | `chain` | `base`, `mainnet`, or `arbitrum`. |
 | `token0`, `token1` | Token addresses as expected by the pool. |
 | `poolAddress` | Uniswap V3 pool contract. |
-| `timeWindowDays` | Lookback window for historical analysis. |
+| `timeWindowDays` | Lookback window in days (required for `minuteBin` strategy, optional for `blockLastPrice`). |
 | `highPercentile`, `lowPercentile` | Percentile bands that gate the mean-reversion signal. |
 | `binSize` | Seconds per aggregation bucket. |
 | `walletIndex` | Index into `WALLETS_JSON`. |
 | `requireLido` | `true` to also fetch/merge Lido data for that pair. |
 | `safetyMarginPercent` | Buffer below the liquidation LTV. |
 | `roundingMarginPercent` | Extra cushion when rounding borrow targets. |
-| `targetNumTrades` | Number of desired leverage/deleverage cycles to fully leverage/deleverage a token, used for computing LTV. |
+| `targetNumTrades` | Number of leverage/deleverage cycles, used for computing target LTV. |
 | `approveToken` | Whether to push token approvals before each swap. |
-| `rollingRateLimitPeriodSec` / `rollingRateLimitNumRequest` | RPC throttling window and max calls (must match for all rows and should be specific to RPC provider). |
-| `logFile` | `true` to write a per-pair log file inside the timestamped run folder; `false` to print to console. |
+| `rollingRateLimitPeriodSec` | RPC throttling window in seconds (must match for all rows). |
+| `rollingRateLimitNumRequest` | RPC max calls per window (must match for all rows). |
+| `logFile` | `true` to write a per-pair log file; `false` to print to console. |
+| `flashLoan` | Flash loan mode: `token0`, `token1`, `both`, or `none`. |
+| `estimateGas` | `true` to use gas estimation RPC calls; `false` to use fixed gas limits (must match for all rows). |
 
-See committed `config.csv` for an example.
+#### Optional Columns
+
+| Column | Default | Meaning |
+| --- | --- | --- |
+| `strategyType` | `minuteBin` | Aggregation strategy: `minuteBin` (time-based) or `blockLastPrice` (block-based). |
+| `windowBlocks` | — | Number of blocks for lookback (required for `blockLastPrice` strategy). |
+| `thresholdMethod` | `percentile` | Signal threshold method: `percentile` (from distribution) or `bps` (fixed deviation). |
+| `signalBps` | — | BPS deviation from mean for signal threshold (required for `thresholdMethod=bps`). |
+| `slippageMethod` | `adaptive` | Swap slippage calculation: `adaptive` (fixed %) or `targetBps` (mean-based). |
+| `executionSignalBpsDiff` | — | BPS adjustment from signal price for execution (required for `slippageMethod=targetBps`). Positive=stricter, Negative=looser, Zero=at signal price. |
+| `manualSignal` | `false` | Start in manual signal mode (automatic signals disabled, use REPL to trigger). |
+| `skipOutlierRemoval` | `false` | Skip outlier removal in mean calculation. |
+
+Signal and slippage are independently configurable. Example: use percentile thresholds for signals but targetBps for execution filtering.
+
+#### Strategy Modes
+
+**Time-based (`minuteBin`)** — aggregates swaps into fixed time buckets:
+```csv
+chain,...,timeWindowDays,binSize,strategyType,windowBlocks
+base,...,7,120,minuteBin,
+```
+
+**Block-based (`blockLastPrice`)** — aggregates swaps by block number:
+```csv
+chain,...,timeWindowDays,binSize,strategyType,windowBlocks
+base,...,,120,blockLastPrice,3600
+```
+Note: `timeWindowDays` can be empty when using `blockLastPrice`.
 
 ### 4. Run the trade executor
 ```bash
@@ -54,26 +87,100 @@ This command will:
 3. Evaluate the mean-reversion signal and dispatch trades via `services/executor.js`.
 4. Persist NDJSON data plus logs under a timestamped folder in the repo root.
 
+#### Environment Variables
+
+| Variable | Purpose |
+| --- | --- |
+| `DRY_RUN=true` | Compute signals but skip execution. |
+| `DURATION_SECONDS=N` | Auto-stop after N seconds. |
+
+#### Interactive REPL Commands
+
+When running, an interactive terminal provides runtime control:
+
+| Command | Description |
+| --- | --- |
+| `pair <N>` | Switch to pair N. |
+| `pairs` | List all pairs. |
+| `signal <SIGNAL>` | Force a signal and run cycle. |
+| `cycle` | Run one pipeline cycle. |
+| `pause` / `resume` | Control automatic cycles. |
+| `status` | Show current state. |
+| `stop` | Stop gracefully. |
+| `help` | Show available commands. |
+
 **Direct CLI mode:** You can skip `config.csv` by repeating flags for each pair:
 ```bash
+# Time-based strategy (minuteBin)
 node index.js \
   --chain base \
   --token0 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 \
   --token1 0x4200000000000000000000000000000000000006 \
   --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e \
-  --time-window 14 \
-  --high-percentile 60 \
-  --low-percentile 40 \
-  --bin-size 60 \
+  --time-window-days 7 \
+  --high-percentile 85 \
+  --low-percentile 15 \
+  --bin-size 120 \
   --wallet-index 0 \
   --require-lido true \
-  --safety-margin 2 \
-  --rounding-margin 0.1 \
-  --target-num-trades 3 \
+  --safety-margin-percent 1.5 \
+  --rounding-margin-percent 0.1 \
+  --target-num-trades 10 \
   --approve-token false \
-  --rolling-rate-limit-period-sec 60 \
-  --rolling-rate-limit-num-request 30 \
-  --log-file true
+  --rolling-rate-limit-period-sec 1 \
+  --rolling-rate-limit-num-request 15 \
+  --log-file true \
+  --flash-loan both \
+  --estimate-gas false
+
+# Block-based strategy (blockLastPrice)
+node index.js \
+  --chain base \
+  --token0 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 \
+  --token1 0x4200000000000000000000000000000000000006 \
+  --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e \
+  --strategy-type blockLastPrice \
+  --window-blocks 3600 \
+  --high-percentile 85 \
+  --low-percentile 15 \
+  --bin-size 120 \
+  --wallet-index 0 \
+  --require-lido true \
+  --safety-margin-percent 1.5 \
+  --rounding-margin-percent 0.1 \
+  --target-num-trades 10 \
+  --approve-token false \
+  --rolling-rate-limit-period-sec 1 \
+  --rolling-rate-limit-num-request 15 \
+  --log-file true \
+  --flash-loan both \
+  --estimate-gas false
+
+# With BPS-based thresholds and targetBps slippage
+node index.js \
+  --chain base \
+  --token0 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 \
+  --token1 0x4200000000000000000000000000000000000006 \
+  --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e \
+  --time-window-days 7 \
+  --high-percentile 85 \
+  --low-percentile 15 \
+  --bin-size 120 \
+  --wallet-index 0 \
+  --require-lido true \
+  --safety-margin-percent 1.5 \
+  --rounding-margin-percent 0.1 \
+  --target-num-trades 10 \
+  --approve-token false \
+  --rolling-rate-limit-period-sec 1 \
+  --rolling-rate-limit-num-request 15 \
+  --log-file true \
+  --flash-loan both \
+  --estimate-gas false \
+  --threshold-method bps \
+  --signal-bps 50 \
+  --slippage-method targetBps \
+  --execution-signal-bps-diff -100
 ```
 Repeat the block to monitor multiple pools in one process.
 
@@ -103,12 +210,19 @@ node aggregator/cli.js swap \
 
 # Repo Structure
 
-- `config/` – Declarative endpoints (`rpcConfig.js`, `websocketConfig.js`, `historicalConfig.js`), token + address maps, and `config.csv` example.
-- `services/` – All runtime logic: historical backfillers (`fetchHistorical*.js`), websocket subscribers, the `executor`, `meanRevertSignal`, rate limiting, logging, and wallet helpers.
+- `config/` – Consolidated configuration: `chains.js` (RPC/WS URLs, chain IDs), `addresses.js` (contract addresses), `urls.js` (subgraph URLs), `historical.js` (fetch settings), `configParser.js` (CLI/CSV parsing), and `configValidation.js` (runtime config updates).
+- `services/` – Runtime logic:
+  - Data: `dataStore.js`, `cleanDataManager.js`, `fetchHistorical*.js`, `subscribeSwap.js`, `subscribeBlocks.js`
+  - Strategies: `strategies/aggregation/` (`MinuteBinStrategy`, `BlockLastPriceStrategy`)
+  - Signal: `meanRevertSignal.js`, `SignalExecutor.js`, `positionStateMachine.js`, `constants.js`
+  - Execution: `executor.js`, `pairInitializer.js`, `lidoFetcher.js`
+  - Actions: `actions/` (`ActionRegistry`, `LeverageHandler`, `SupplyWithdrawHandler`, `ErrorFixHandler`)
+  - Utilities: `rateLimiter.js`, `serialQueue.js`, `logger.js`, `wallets.js`, `repl.js`, `TokenService.js`
 - `aggregator/` – Modular swap aggregator with adapters (`adapters/*.js`), transaction utilities (`utils/`), and CLI entrypoint.
-- `leverage/` – Aave-specific contract initializers and `(de)leverage` functions for leveraged trading, plus `utils.js` used for LTV math.
-- `index.js` – Executor that wires configs, data fetchers, signals, and execution together. Accepts either CLI flags or `config.csv`.
-- `config.csv` – Source of truth for pools you want to monitor; consumed automatically when `--config-csv` is supplied.
+- `leverage/` – DeFi lending integrations: `aave.js`, `morpho.js`, `flashLoanLeverage.js`, `operations.js`, `leverageCalculator.js`, and `providers/` for multi-provider position management.
+- `test/` – Unit, integration, and e2e tests organized by module.
+- `index.js` – Entry point that wires configs, data fetchers, signals, and execution together.
+- `config.csv` – Source of truth for pools; consumed when `--config-csv` is supplied.
 
 ## Sample configuration and offline tests
 

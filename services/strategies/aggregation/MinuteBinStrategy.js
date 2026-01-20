@@ -30,6 +30,14 @@ export class MinuteBinStrategy extends AggregationStrategy {
     this.binSize = config.binSize;
     this.binOffsetSec = Number(config.binOffsetSec ?? 0) % this.binSize;
 
+    // Recommended debounce for serial queue: use the bin size
+    // Running signal more frequently than once per bin is wasteful
+    this.recommendedDebounceSecs = this.binSize;
+
+    console.log(
+      `[MinuteBinStrategy] binSize=${this.binSize}s, debounce=${this.recommendedDebounceSecs}s`
+    );
+
     // EventEmitter for 'dataReady' events
     this._emitter = new EventEmitter();
 

@@ -2,7 +2,7 @@ import { getTxs } from '../utils/getTxs.js';
 import { sendTx } from '../utils/sendTx.js';
 import { zeroAddress } from 'viem';
 import { extractSettledAmount } from '../utils/extractSettledAmount.js';
-import { chainId } from '../../config/chainIdConfig.js';
+import { chainId } from '../../config/chains.js';
 
 // https://docs.kyberswap.com/kyberswap-solutions/kyberswap-aggregator/aggregator-api-specification/evm-swaps
 export const chainToId = {

@@ -1,0 +1,1905 @@
+/**
+ * Interactive REPL Terminal
+ *
+ * Provides an interactive command-line interface for managing the trading system.
+ * Commands apply to the currently selected pair (use `pair <N>` to switch).
+ *
+ * Commands:
+ *   pair <N>         - Switch to pair N (0-indexed)
+ *   pairs            - List all pairs
+ *   signal           - Display current threshold info and computed signal
+ *   signal run       - Run cycle with computed signal
+ *   signal run <SIG> - Run cycle with forced signal
+ *   position         - Show position from cached provider state (no RPC calls)
+  position refresh - Fetch fresh position from chain
+ *   markets          - Show all available markets by category
+ *   unwind [id|idx]  - Close positions in a market
+ *   setmarket <role> <id> - Manually set best market for a role
+ *   recompute        - Recompute best markets from current position
+ *   pause            - Pause automatic event-driven cycles
+ *   resume           - Resume automatic event-driven cycles
+ *   quiet            - Suppress system logs (default)
+ *   verbose          - Show system logs on console
+ *   status           - Show current position and state
+ *   config [display]              - Show current configuration
+ *   config update <key> <value>   - Update a config value at runtime
+ *   config restore <key|all>      - Restore config to startup value
+ *   stop / exit      - Stop the system gracefully
+ *   help             - Show available commands
+ */
+
+import readline from 'readline';
+import { Signal } from './constants.js';
+import { enableQuietMode, disableQuietMode, isQuietMode, consoleWrite, writeToStream, printRpcStats, resetRpcStats } from './logger.js';
+import { CONFIG_FIELDS, getModifiableConfigs, validateConfigUpdate } from '../config/configValidation.js';
+import { ActionContext } from './actions/ActionContext.js';
+import { fetchPosition } from './utils.js';
+
+const VALID_SIGNALS = Object.values(Signal);
+
+/**
+ * Print to console, bypassing quiet mode.
+ */
+function print(...args) {
+  consoleWrite('log', ...args);
+}
+
+export class ReplTerminal {
+  /**
+   * @param {Object} options
+   * @param {Function} options.onStop - Callback for graceful shutdown
+   */
+  constructor(options) {
+    this.pairs = [];  // Array of { executor, logStream, label }
+    this.activePairIndex = 0;
+    this.onStop = options.onStop || (() => process.exit(0));
+    this.rl = null;
+    this.started = false;
+  }
+
+  /**
+   * Register a pair with the REPL.
+   * @param {Object} executor - Executor instance
+   * @param {WriteStream} logStream - Log file stream for this pair
+   * @param {string} label - Display label (e.g., "WETH/wstETH")
+   */
+  registerPair(executor, logStream, label) {
+    // Store a snapshot of startup config for restore functionality
+    const startupConfig = executor?.config ? { ...executor.config } : {};
+    this.pairs.push({ executor, logStream, label, startupConfig });
+  }
+
+  /**
+   * Get the currently active pair.
+   * @returns {Object|null} { executor, logStream, label } or null
+   */
+  getActivePair() {
+    return this.pairs[this.activePairIndex] || null;
+  }
+
+  /**
+   * Log to the active pair's log file.
+   */
+  logToActivePair(...args) {
+    const pair = this.getActivePair();
+    if (pair?.logStream) {
+      writeToStream(pair.logStream, `[Pair ${this.activePairIndex}]`, ...args);
+    }
+  }
+
+  /**
+   * Start the REPL terminal.
+   */
+  start() {
+    if (this.started) return;
+    this.started = true;
+
+    // Enable quiet mode by default - suppresses system logs, keeps REPL interactive
+    enableQuietMode();
+
+    this.rl = readline.createInterface({
+      input: process.stdin,
+      output: process.stdout,
+      prompt: this.getPrompt(),
+    });
+
+    const pairCount = this.pairs.length;
+    const pairLabel = this.getActivePair()?.label || 'no pairs';
+    print(`\n[REPL] Interactive terminal ready (quiet mode). ${pairCount} pair(s) loaded.`);
+    print(`[REPL] Active pair: ${this.activePairIndex} (${pairLabel})`);
+    print('[REPL] Type "help" for commands.');
+    this.rl.prompt();
+
+    this.rl.on('line', async (line) => {
+      await this.handleCommand(line.trim());
+      this.rl.setPrompt(this.getPrompt());
+      this.rl.prompt();
+    });
+
+    this.rl.on('close', () => {
+      print('\n[REPL] Terminal closed');
+      this.onStop();
+    });
+  }
+
+  /**
+   * Get the prompt string showing active pair.
+   */
+  getPrompt() {
+    const pair = this.getActivePair();
+    const label = pair?.label || '?';
+    return `\n[${this.activePairIndex}:${label}]> `;
+  }
+
+  /**
+   * Handle a command.
+   * @param {string} input - Raw command input
+   */
+  async handleCommand(input) {
+    if (!input) return;
+
+    const parts = input.split(/\s+/);
+    const cmd = parts[0].toLowerCase();
+    const args = parts.slice(1);
+
+    try {
+      switch (cmd) {
+        case 'help':
+        case 'h':
+        case '?':
+          this.showHelp();
+          break;
+
+        case 'pair':
+          this.handlePairSwitch(args);
+          break;
+
+        case 'pairs':
+        case 'list':
+          this.handleListPairs();
+          break;
+
+        case 'signal':
+        case 's':
+          await this.handleSignal(args);
+          break;
+
+        case 'position':
+        case 'pos':
+          await this.handlePosition(args);
+          break;
+
+        case 'status':
+        case 'st':
+          await this.handleStatus();
+          break;
+
+        case 'markets':
+        case 'm':
+          await this.handleMarkets();
+          break;
+
+        case 'unwind':
+        case 'u':
+          await this.handleUnwind(args);
+          break;
+
+        case 'setmarket':
+        case 'sm':
+          await this.handleSetMarket(args);
+          break;
+
+        case 'recompute':
+        case 'rc':
+          await this.handleRecompute();
+          break;
+
+        case 'config':
+        case 'cfg':
+          await this.handleConfig(args);
+          break;
+
+        case 'pause':
+        case 'p':
+          this.handlePause();
+          break;
+
+        case 'resume':
+        case 'r':
+          this.handleResume();
+          break;
+
+        case 'quiet':
+          this.handleQuiet();
+          break;
+
+        case 'verbose':
+        case 'v':
+          this.handleVerbose();
+          break;
+
+        case 'rpc':
+          if (args[0] === 'reset') {
+            resetRpcStats();
+            print('[REPL] RPC stats reset');
+          } else {
+            printRpcStats();
+          }
+          break;
+
+        case 'stop':
+        case 'exit':
+        case 'quit':
+        case 'q':
+          print('[REPL] Stopping...');
+          this.onStop();
+          break;
+
+        default:
+          print(`[REPL] Unknown command: ${cmd}. Type "help" for commands.`);
+      }
+    } catch (error) {
+      print(`[REPL] Error: ${error.message}`);
+    }
+  }
+
+  /**
+   * Show help message.
+   */
+  showHelp() {
+    print(`
+Available commands:
+  pair <N>         - Switch to pair N (0-indexed)
+  pairs            - List all available pairs
+                     Aliases: list
+  signal           - Display current threshold info and computed signal
+  signal run       - Run cycle with computed signal
+  signal run <SIG> - Run cycle with forced signal
+                     Signals: ${VALID_SIGNALS.join(', ')}
+                     Aliases: s
+  position         - Show position from cached provider state (no RPC calls)
+  position refresh - Fetch fresh position from chain
+                     Aliases: pos
+  markets          - Show all available markets by category
+                     Displays Aave, Morpho lending, and Morpho vaults
+                     with stats and marks selected best markets
+                     Aliases: m
+  unwind [id|idx]  - Close positions in a market
+                     Without args: list positions to unwind
+                     With arg: unwind by market ID or index
+                     Aliases: u
+  setmarket <role> <id> - Manually set best market for a role
+                     Roles: token0_borrow, token1_borrow, token0_earn, token1_earn
+                     Aliases: sm
+  recompute        - Recompute best markets from current position
+                     Use after unwinding orphan positions to restore optimal selection
+                     Aliases: rc
+  pause            - Pause automatic cycles (active pair only)
+                     Aliases: p
+  resume           - Resume automatic cycles (active pair only)
+                     Aliases: r
+  quiet            - Enable quiet mode (suppress system logs, default)
+  verbose          - Disable quiet mode (show all system logs)
+                     Aliases: v
+  status           - Show status of active pair
+                     Aliases: st
+  config [display] - Show configuration of active pair
+  config update <key> <value> - Update a config value
+  config restore <key|all>    - Restore config to startup value
+                     Aliases: cfg
+                     Modifiable: highPercentile, lowPercentile, signalBps,
+                       executionSignalBpsDiff, thresholdMethod, slippageMethod,
+                       dryRun, flashLoan, approveToken
+  rpc              - Show RPC call timing stats (aggregated)
+  rpc reset        - Reset RPC timing stats
+  stop             - Stop the system gracefully
+                     Aliases: exit, quit, q
+  help             - Show this help message
+                     Aliases: h, ?
+
+Examples:
+  > pairs                 # List all pairs
+  > pair 1                # Switch to pair 1
+  > signal                # Show current threshold info
+  > signal run            # Run cycle with computed signal
+  > signal run TOKEN1_BUY # Run cycle with forced signal
+  > position              # Show position (cached)
+  > position refresh      # Fetch fresh from chain
+  > markets               # Show all available markets
+  > unwind                # List positions to unwind
+  > unwind 0              # Unwind first position
+  > setmarket             # Show current market selections
+  > setmarket token0_borrow morpho:base:0x...  # Change borrow market for token0
+  > recompute             # Recompute best markets after unwinding positions
+  > pause                 # Pause automatic cycles for active pair
+`);
+  }
+
+  /**
+   * Handle pair switch command.
+   * @param {string[]} args - Command arguments
+   */
+  handlePairSwitch(args) {
+    if (args.length === 0) {
+      print(`[REPL] Usage: pair <N>`);
+      print(`       Current: ${this.activePairIndex}`);
+      return;
+    }
+
+    const index = parseInt(args[0], 10);
+    if (isNaN(index) || index < 0 || index >= this.pairs.length) {
+      print(`[REPL] Invalid pair index: ${args[0]}`);
+      print(`       Valid range: 0-${this.pairs.length - 1}`);
+      return;
+    }
+
+    this.activePairIndex = index;
+    const pair = this.getActivePair();
+    print(`[REPL] Switched to pair ${index} (${pair?.label || 'unknown'})`);
+  }
+
+  /**
+   * Handle list pairs command.
+   */
+  handleListPairs() {
+    if (this.pairs.length === 0) {
+      print('[REPL] No pairs registered');
+      return;
+    }
+
+    print('[REPL] Available pairs:');
+    for (let i = 0; i < this.pairs.length; i++) {
+      const pair = this.pairs[i];
+      const active = i === this.activePairIndex ? ' (active)' : '';
+      const paused = pair.executor?.isPaused?.() ? ' [PAUSED]' : '';
+      print(`  ${i}: ${pair.label}${active}${paused}`);
+    }
+  }
+
+  /**
+   * Handle signal command - display threshold info and optionally run cycle.
+   *
+   * Usage:
+   *   signal              - Display current threshold info only
+   *   signal run          - Run cycle with computed signal
+   *   signal run <SIGNAL> - Run cycle with forced signal
+   *
+   * @param {string[]} args - Command arguments
+   */
+  async handleSignal(args) {
+    const pair = this.getActivePair();
+    if (!pair) {
+      print('[REPL] No active pair');
+      return;
+    }
+
+    // Get threshold info for display
+    const thresholdInfo = pair.executor?.getThresholdInfo?.();
+
+    // Display threshold info
+    this.displayThresholdInfo(thresholdInfo, pair);
+
+    // Check if 'run' subcommand was provided
+    const subcommand = args[0]?.toLowerCase();
+    if (subcommand !== 'run') {
+      if (args.length > 0) {
+        print(`\n[REPL] Unknown subcommand: ${args[0]}`);
+        print('       Usage: signal run [SIGNAL]');
+      }
+      return;
+    }
+
+    // Parse optional forced signal
+    const forcedSignal = args[1]?.toUpperCase() || null;
+    if (forcedSignal && !VALID_SIGNALS.includes(forcedSignal)) {
+      print(`\n[REPL] Invalid signal: ${forcedSignal}`);
+      print(`       Valid signals: ${VALID_SIGNALS.join(', ')}`);
+      return;
+    }
+
+    // Run the cycle and capture result
+    let result = null;
+    if (forcedSignal) {
+      print(`\n[REPL] Running cycle with FORCED signal: ${forcedSignal}`);
+      this.logToActivePair(`[REPL] Running cycle with forced signal: ${forcedSignal}`);
+      if (pair.executor?.runPipelineWithSignal) {
+        result = await pair.executor.runPipelineWithSignal(forcedSignal);
+      }
+    } else {
+      const computedSignal = thresholdInfo?.computedSignal || 'UNKNOWN';
+      print(`\n[REPL] Running cycle with COMPUTED signal: ${computedSignal}`);
+      this.logToActivePair(`[REPL] Running cycle with computed signal: ${computedSignal}`);
+      if (pair.executor?.runPipeline) {
+        result = await pair.executor.runPipeline();
+      }
+    }
+
+    print('[REPL] Cycle complete');
+    this.logToActivePair('[REPL] Cycle complete');
+
+    // Show position from pipeline result - uses same data handler already fetched
+    // No separate fetch here to match production caching behavior exactly
+    if (result?.positionData) {
+      this.displayPositionData(pair, result.positionData, result.position);
+    } else if (result?.action === 'NO_ACTION') {
+      print(`\n[REPL] Position: ${result.position} (unchanged, used cached data)`);
+    } else {
+      print('\n[REPL] No position data returned from pipeline');
+    }
+  }
+
+  /**
+   * Display threshold info in a readable format.
+   * Mode-specific display: BPS mode shows bps diff, Percentile mode shows percentile.
+   * @param {Object|null} info - Threshold info from executor
+   * @param {Object} pair - Active pair
+   */
+  displayThresholdInfo(info, pair) {
+    const cfg = pair.executor?.config || {};
+    const requireLido = cfg.requireLido ?? false;
+    const valueLabel = requireLido ? 'Ratio' : 'Price';
+    const method = cfg.thresholdMethod || 'percentile';
+
+    print(`\n[REPL] Signal Analysis for ${pair.label}:`);
+    print('─'.repeat(60));
+
+    // Show threshold method and config at top
+    if (method === 'bps') {
+      print(`  Threshold Method: BPS (signalBps=${cfg.signalBps})`);
+    } else {
+      print(`  Threshold Method: Percentile (high=${cfg.highPercentile}%, low=${cfg.lowPercentile}%)`);
+    }
+    print('');
+
+    if (!info) {
+      print('  Unable to compute thresholds (insufficient data?)');
+      print('─'.repeat(60));
+      return;
+    }
+
+    const { thresholds, currentValue, currentValuePercentile, computedSignal, relativePosition } = info;
+
+    // Format numbers
+    const fmt = (n) => n?.toFixed(8) ?? 'N/A';
+
+    // Thresholds with mode-specific labels
+    if (method === 'bps') {
+      print(`  Thresholds:`);
+      print(`    High (+${cfg.signalBps}bps): ${fmt(thresholds.thresholdHigh)}`);
+      print(`    Mean:              ${fmt(thresholds.mu)}`);
+      print(`    Low  (-${cfg.signalBps}bps): ${fmt(thresholds.thresholdLow)}`);
+    } else {
+      print(`  Thresholds:`);
+      print(`    High (${cfg.highPercentile}%): ${fmt(thresholds.thresholdHigh)}`);
+      print(`    Mean:         ${fmt(thresholds.mu)}`);
+      print(`    Low  (${cfg.lowPercentile}%):  ${fmt(thresholds.thresholdLow)}`);
+    }
+
+    // Current value with mode-specific metric
+    print(`\n  Current ${valueLabel}: ${fmt(currentValue)}`);
+
+    if (method === 'bps') {
+      // Calculate current BPS diff from mean
+      const currentBpsDiff = thresholds.mu > 0
+        ? ((currentValue - thresholds.mu) / thresholds.mu) * 10000
+        : 0;
+      const bpsSign = currentBpsDiff >= 0 ? '+' : '';
+      print(`    BPS from Mean: ${bpsSign}${currentBpsDiff.toFixed(1)} bps`);
+    } else {
+      // Show percentile in percentile mode
+      if (currentValuePercentile != null) {
+        print(`    Percentile: ${currentValuePercentile.toFixed(1)}%`);
+      }
+    }
+
+    // Visual position indicator
+    const positionBar = this.renderPositionBar(relativePosition, method, cfg);
+    print(`    Position:   ${positionBar}`);
+
+    // Computed signal
+    print(`\n  Computed Signal: ${computedSignal}`);
+
+    print('─'.repeat(60));
+  }
+
+  /**
+   * Render a visual bar showing position relative to thresholds.
+   * @param {number} relativePosition - % from mean to threshold (-100 to +100+)
+   * @param {string} method - Threshold method ('bps' or 'percentile')
+   * @param {Object} cfg - Config object
+   * @returns {string}
+   */
+  renderPositionBar(relativePosition, method, cfg) {
+    const barWidth = 40;
+    const midPoint = Math.floor(barWidth / 2);
+
+    // Clamp to displayable range (-150% to +150%)
+    const clamped = Math.max(-150, Math.min(150, relativePosition));
+    const normalized = (clamped + 150) / 300; // 0 to 1
+    const position = Math.floor(normalized * barWidth);
+
+    let bar = '';
+    for (let i = 0; i < barWidth; i++) {
+      if (i === position) {
+        bar += '●';
+      } else if (i === midPoint) {
+        bar += '|';
+      } else {
+        bar += '-';
+      }
+    }
+
+    // Mode-specific label
+    let label;
+    if (method === 'bps') {
+      // Show how many bps toward the threshold
+      const signalBps = cfg.signalBps || 0;
+      const bpsToThreshold = Math.abs(relativePosition / 100 * signalBps);
+      if (relativePosition >= 0) {
+        label = `${bpsToThreshold.toFixed(1)}/${signalBps} bps → HIGH`;
+      } else {
+        label = `${bpsToThreshold.toFixed(1)}/${signalBps} bps → LOW`;
+      }
+    } else {
+      // Show percentage toward threshold
+      if (relativePosition >= 0) {
+        label = `${relativePosition.toFixed(0)}% → HIGH`;
+      } else {
+        label = `${Math.abs(relativePosition).toFixed(0)}% → LOW`;
+      }
+    }
+
+    return `[${bar}] ${label}`;
+  }
+
+  /**
+   * Handle pause command - pause automatic cycles.
+   */
+  handlePause() {
+    const pair = this.getActivePair();
+    if (!pair) {
+      print('[REPL] No active pair');
+      return;
+    }
+
+    if (pair.executor?.pause) {
+      pair.executor.pause();
+    }
+    print(`[REPL] Paused automatic cycles for pair ${this.activePairIndex} (${pair.label})`);
+    this.logToActivePair('[REPL] Automatic cycles paused');
+  }
+
+  /**
+   * Handle resume command - resume automatic cycles.
+   */
+  handleResume() {
+    const pair = this.getActivePair();
+    if (!pair) {
+      print('[REPL] No active pair');
+      return;
+    }
+
+    if (pair.executor?.resume) {
+      pair.executor.resume();
+    }
+    print(`[REPL] Resumed automatic cycles for pair ${this.activePairIndex} (${pair.label})`);
+    this.logToActivePair('[REPL] Automatic cycles resumed');
+  }
+
+  /**
+   * Handle quiet command - enable quiet mode.
+   */
+  handleQuiet() {
+    enableQuietMode();
+    print('[REPL] Quiet mode enabled - system logs suppressed');
+  }
+
+  /**
+   * Handle verbose command - disable quiet mode.
+   */
+  handleVerbose() {
+    disableQuietMode();
+    print('[REPL] Verbose mode enabled - showing all system logs');
+  }
+
+  /**
+   * Handle position command - display current position.
+   * Usage:
+   *   position         - Show position using cached provider state (no RPC calls)
+   *   position refresh - Fetch fresh position from chain (invalidates caches first)
+   *
+   * @param {string[]} [args] - Command arguments
+   */
+  async handlePosition(args = []) {
+    const pair = this.getActivePair();
+    if (!pair) {
+      print('[REPL] No active pair');
+      return;
+    }
+
+    const cfg = pair.executor?.config || {};
+    const signalExecutor = pair.executor?.signalExecutor;
+    const lendingProviderManager = cfg.lendingProviderManager;
+
+    if (!signalExecutor || !lendingProviderManager) {
+      print('[REPL] Position not available for this pair');
+      return;
+    }
+
+    const refresh = args[0]?.toLowerCase() === 'refresh';
+
+    if (refresh) {
+      print(`[REPL] Fetching fresh position from chain...`);
+      signalExecutor.invalidateCaches(cfg);
+    } else {
+      print(`[REPL] Position (from cached provider state, use 'position refresh' for fresh):`);
+    }
+
+    try {
+      // Get position data via SignalExecutor (uses cache-aware getPosition on lower layers)
+      const pos = await signalExecutor.getPositionData(cfg);
+
+      // Compute position state
+      const positionState = signalExecutor._determinePositionState(pos, cfg);
+
+      // Get token symbols
+      const t0Symbol = cfg.tokenService?.getSymbol?.('token0') || 'token0';
+      const t1Symbol = cfg.tokenService?.getSymbol?.('token1') || 'token1';
+      const t0Price = pos.token0?.usdPrice;
+      const t1Price = pos.token1?.usdPrice;
+
+      // Wallet balances
+      print(`\n  Wallet:`);
+      print(`    ${t0Symbol}: ${this.formatAmount(pos.token0?.wallet)} ($${this.formatUsd(pos.token0?.wallet, t0Price)})`);
+      print(`    ${t1Symbol}: ${this.formatAmount(pos.token1?.wallet)} ($${this.formatUsd(pos.token1?.wallet, t1Price)})`);
+
+      // Build market breakdown for display
+      const context = { userAddress: cfg.signer?.address };
+      const markets = this._buildMarketBreakdown(lendingProviderManager, context);
+
+      // Build market-to-roles mapping (a market can serve up to 4 roles)
+      const marketRoles = new Map(); // marketId -> { roles: [], position: {...} }
+
+      const addRole = (marketInfo, role) => {
+        if (!marketInfo?.id) return;
+        if (!marketRoles.has(marketInfo.id)) {
+          marketRoles.set(marketInfo.id, { roles: [], position: marketInfo.position });
+        }
+        marketRoles.get(marketInfo.id).roles.push(role);
+      };
+
+      // token0_BORROW = market where token0 is borrowed (token1 is collateral) = bestBorrow.token0
+      // token1_BORROW = market where token1 is borrowed (token0 is collateral) = bestBorrow.token1
+      addRole(markets.bestBorrow?.token0, `${t0Symbol}_BORROW`);
+      addRole(markets.bestBorrow?.token1, `${t1Symbol}_BORROW`);
+      addRole(markets.bestEarning?.token0, `${t0Symbol}_EARN`);
+      addRole(markets.bestEarning?.token1, `${t1Symbol}_EARN`);
+
+      // Display markets grouped by ID
+      print(`\n  Best Markets:`);
+      if (marketRoles.size === 0) {
+        print(`    (no markets selected)`);
+      }
+
+      for (const [marketId, { roles, position: mktPos }] of marketRoles) {
+        print(`    ${marketId} [${roles.join(', ')}]:`);
+
+        // Show token0 position if relevant
+        const t0Collateral = Number(mktPos?.token0?.collateral || 0);
+        const t0Debt = Number(mktPos?.token0?.debt || 0);
+        const t0Asset = Number(mktPos?.token0?.asset || 0);
+        if (t0Collateral > 0 || t0Debt > 0 || t0Asset > 0) {
+          if (t0Collateral > 0) {
+            print(`      ${t0Symbol} Collateral: ${this.formatAmount(t0Collateral)} ($${this.formatUsd(t0Collateral, t0Price)})`);
+          }
+          if (t0Debt > 0) {
+            print(`      ${t0Symbol} Debt:       ${this.formatAmount(t0Debt)} ($${this.formatUsd(t0Debt, t0Price)})`);
+          }
+          if (t0Asset > 0) {
+            print(`      ${t0Symbol} Asset:      ${this.formatAmount(t0Asset)} ($${this.formatUsd(t0Asset, t0Price)})`);
+          }
+        }
+
+        // Show token1 position if relevant
+        const t1Collateral = Number(mktPos?.token1?.collateral || 0);
+        const t1Debt = Number(mktPos?.token1?.debt || 0);
+        const t1Asset = Number(mktPos?.token1?.asset || 0);
+        if (t1Collateral > 0 || t1Debt > 0 || t1Asset > 0) {
+          if (t1Collateral > 0) {
+            print(`      ${t1Symbol} Collateral: ${this.formatAmount(t1Collateral)} ($${this.formatUsd(t1Collateral, t1Price)})`);
+          }
+          if (t1Debt > 0) {
+            print(`      ${t1Symbol} Debt:       ${this.formatAmount(t1Debt)} ($${this.formatUsd(t1Debt, t1Price)})`);
+          }
+          if (t1Asset > 0) {
+            print(`      ${t1Symbol} Asset:      ${this.formatAmount(t1Asset)} ($${this.formatUsd(t1Asset, t1Price)})`);
+          }
+        }
+
+        // If no non-zero positions, show zeros
+        if (t0Collateral === 0 && t0Debt === 0 && t0Asset === 0 &&
+            t1Collateral === 0 && t1Debt === 0 && t1Asset === 0) {
+          print(`      (no position)`);
+        }
+      }
+
+      // Display orphan markets (positions not in best markets)
+      const nonZeroMarketIds = new Set(lendingProviderManager.nonZeroMarketIds || []);
+      const bestMarketIds = new Set([...marketRoles.keys()]);
+      const orphanMarketIds = [...nonZeroMarketIds].filter(id => !bestMarketIds.has(id));
+
+      if (orphanMarketIds.length > 0) {
+        print(`\n  ⚠️  Orphan Markets (positions not in best markets):`);
+        for (const marketId of orphanMarketIds) {
+          const provider = lendingProviderManager.providerMap[marketId];
+          if (!provider) continue;
+
+          print(`    ${marketId} [${provider.marketType}]:`);
+          try {
+            const orphanPos = provider.readPosition();
+            let hasData = false;
+
+            // Show token0 position if relevant
+            const t0Collateral = Number(orphanPos?.token0?.collateral || 0);
+            const t0Debt = Number(orphanPos?.token0?.debt || 0);
+            const t0Asset = Number(orphanPos?.token0?.asset || 0);
+            if (t0Collateral > 0 || t0Debt > 0 || t0Asset > 0) {
+              hasData = true;
+              if (t0Collateral > 0) {
+                print(`      ${t0Symbol} Collateral: ${this.formatAmount(t0Collateral)} ($${this.formatUsd(t0Collateral, t0Price)})`);
+              }
+              if (t0Debt > 0) {
+                print(`      ${t0Symbol} Debt:       ${this.formatAmount(t0Debt)} ($${this.formatUsd(t0Debt, t0Price)})`);
+              }
+              if (t0Asset > 0) {
+                print(`      ${t0Symbol} Asset:      ${this.formatAmount(t0Asset)} ($${this.formatUsd(t0Asset, t0Price)})`);
+              }
+            }
+
+            // Show token1 position if relevant
+            const t1Collateral = Number(orphanPos?.token1?.collateral || 0);
+            const t1Debt = Number(orphanPos?.token1?.debt || 0);
+            const t1Asset = Number(orphanPos?.token1?.asset || 0);
+            if (t1Collateral > 0 || t1Debt > 0 || t1Asset > 0) {
+              hasData = true;
+              if (t1Collateral > 0) {
+                print(`      ${t1Symbol} Collateral: ${this.formatAmount(t1Collateral)} ($${this.formatUsd(t1Collateral, t1Price)})`);
+              }
+              if (t1Debt > 0) {
+                print(`      ${t1Symbol} Debt:       ${this.formatAmount(t1Debt)} ($${this.formatUsd(t1Debt, t1Price)})`);
+              }
+              if (t1Asset > 0) {
+                print(`      ${t1Symbol} Asset:      ${this.formatAmount(t1Asset)} ($${this.formatUsd(t1Asset, t1Price)})`);
+              }
+            }
+
+            if (!hasData) {
+              print(`      (position detected but values are zero)`);
+            }
+          } catch (err) {
+            print(`      (position unavailable: ${err.message})`);
+          }
+        }
+        print(`    → Use 'setmarket <id>' then 'unwind' to close orphan positions`);
+      }
+
+      // Aggregated totals with breakdown
+      print(`\n  Aggregated Totals:`);
+      print(`    ${t0Symbol}:`);
+      print(`      Wallet:     ${this.formatAmount(pos.token0?.wallet)} ($${this.formatUsd(pos.token0?.wallet, t0Price)})`);
+      print(`      Collateral: ${this.formatAmount(pos.token0?.collateral)} ($${this.formatUsd(pos.token0?.collateral, t0Price)})`);
+      print(`      Asset:      ${this.formatAmount(pos.token0?.asset)} ($${this.formatUsd(pos.token0?.asset, t0Price)})`);
+      print(`      Debt:       ${this.formatAmount(pos.token0?.debt)} ($${this.formatUsd(pos.token0?.debt, t0Price)})`);
+      print(`      Net:        ${this.formatAmount(pos.token0?.wallet + pos.token0?.collateral + pos.token0?.asset - pos.token0?.debt)} ($${this.formatUsd(1, pos.token0?.usdNet)})`);
+
+      print(`    ${t1Symbol}:`);
+      print(`      Wallet:     ${this.formatAmount(pos.token1?.wallet)} ($${this.formatUsd(pos.token1?.wallet, t1Price)})`);
+      print(`      Collateral: ${this.formatAmount(pos.token1?.collateral)} ($${this.formatUsd(pos.token1?.collateral, t1Price)})`);
+      print(`      Asset:      ${this.formatAmount(pos.token1?.asset)} ($${this.formatUsd(pos.token1?.asset, t1Price)})`);
+      print(`      Debt:       ${this.formatAmount(pos.token1?.debt)} ($${this.formatUsd(pos.token1?.debt, t1Price)})`);
+      print(`      Net:        ${this.formatAmount(pos.token1?.wallet + pos.token1?.collateral + pos.token1?.asset - pos.token1?.debt)} ($${this.formatUsd(1, pos.token1?.usdNet)})`);
+
+      const totalNet = (pos.token0?.usdNet || 0) + (pos.token1?.usdNet || 0);
+      print(`    Total Net: $${this.formatUsd(1, totalNet)}`);
+
+      print(`\n  Position: ${positionState || 'UNKNOWN'}`);
+
+      this.logToActivePair(refresh ? '[REPL] Position fetched (fresh)' : '[REPL] Position displayed (cached)');
+    } catch (error) {
+      print(`[REPL] Failed to get position: ${error.message}`);
+    }
+  }
+
+  /**
+   * Build market breakdown for display from LendingProviderManager.
+   * @private
+   * @param {Object} lendingProviderManager - Provider manager
+   * @param {Object} [context] - Context with userAddress
+   * @returns {Object} Market breakdown with position data per market
+   */
+  _buildMarketBreakdown(lendingProviderManager, context) {
+    const bestMarkets = lendingProviderManager.bestMarkets || {};
+    const providerMap = lendingProviderManager.providerMap || {};
+
+    const getMarketPosition = (marketInfo) => {
+      if (!marketInfo?.id) return null;
+      const provider = providerMap[marketInfo.id];
+      let position = null;
+      if (provider?.hasCachedPosition?.()) {
+        try {
+          position = provider.readPosition();
+        } catch {
+          // Cache incomplete
+        }
+      }
+      return {
+        id: marketInfo.id,
+        position,
+      };
+    };
+
+    return {
+      bestBorrow: {
+        token0: getMarketPosition(bestMarkets.bestBorrow?.token0),
+        token1: getMarketPosition(bestMarkets.bestBorrow?.token1),
+      },
+      bestEarning: {
+        token0: getMarketPosition(bestMarkets.bestEarning?.token0),
+        token1: getMarketPosition(bestMarkets.bestEarning?.token1),
+      },
+    };
+  }
+
+  /**
+   * Display position data from pipeline result (no RPC fetch needed).
+   * This is a lighter version of handlePosition() for post-action display.
+   * @param {Object} pair - Active pair
+   * @param {Object} positionData - Position data from checkPosition()
+   * @param {string} positionState - Position state string
+   */
+  displayPositionData(pair, positionData, positionState) {
+    const cfg = pair.executor?.config || {};
+    const t0Symbol = cfg.tokenService?.getSymbol?.('token0') || 'token0';
+    const t1Symbol = cfg.tokenService?.getSymbol?.('token1') || 'token1';
+    const t0Price = positionData?.token0?.usdPrice;
+    const t1Price = positionData?.token1?.usdPrice;
+
+    print(`\n[REPL] Position (from pipeline result):`);
+
+    // Aggregated totals
+    print(`  ${t0Symbol}:`);
+    print(`    Wallet:     ${this.formatAmount(positionData?.token0?.wallet)} ($${this.formatUsd(positionData?.token0?.wallet, t0Price)})`);
+    print(`    Collateral: ${this.formatAmount(positionData?.token0?.collateral)} ($${this.formatUsd(positionData?.token0?.collateral, t0Price)})`);
+    print(`    Asset:      ${this.formatAmount(positionData?.token0?.asset)} ($${this.formatUsd(positionData?.token0?.asset, t0Price)})`);
+    print(`    Debt:       ${this.formatAmount(positionData?.token0?.debt)} ($${this.formatUsd(positionData?.token0?.debt, t0Price)})`);
+    print(`    Net:        $${this.formatUsd(1, positionData?.token0?.usdNet)}`);
+
+    print(`  ${t1Symbol}:`);
+    print(`    Wallet:     ${this.formatAmount(positionData?.token1?.wallet)} ($${this.formatUsd(positionData?.token1?.wallet, t1Price)})`);
+    print(`    Collateral: ${this.formatAmount(positionData?.token1?.collateral)} ($${this.formatUsd(positionData?.token1?.collateral, t1Price)})`);
+    print(`    Asset:      ${this.formatAmount(positionData?.token1?.asset)} ($${this.formatUsd(positionData?.token1?.asset, t1Price)})`);
+    print(`    Debt:       ${this.formatAmount(positionData?.token1?.debt)} ($${this.formatUsd(positionData?.token1?.debt, t1Price)})`);
+    print(`    Net:        $${this.formatUsd(1, positionData?.token1?.usdNet)}`);
+
+    const totalNet = (positionData?.token0?.usdNet || 0) + (positionData?.token1?.usdNet || 0);
+    print(`  Total Net: $${this.formatUsd(1, totalNet)}`);
+
+    print(`\n  Position: ${positionState || 'UNKNOWN'}`);
+
+    this.logToActivePair('[REPL] Position displayed from pipeline result');
+  }
+
+  /**
+   * Format token amount for display.
+   * Shows "dust" when amount is non-zero but rounds to zero.
+   */
+  formatAmount(amount) {
+    if (amount == null) return '0.000000';
+    const num = Number(amount);
+    if (isNaN(num)) return '0.000000';
+    const formatted = num.toFixed(6);
+    // Show "dust" if non-zero amount rounds to zero
+    if (num !== 0 && formatted === '0.000000') {
+      return 'dust';
+    }
+    return formatted;
+  }
+
+  /**
+   * Format USD value for display.
+   * Shows "dust" when value is non-zero but rounds to zero.
+   */
+  formatUsd(amount, price) {
+    if (amount == null || price == null) return '0.00';
+    const num = Number(amount) * Number(price);
+    if (isNaN(num)) return '0.00';
+    const formatted = num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    // Show "dust" if non-zero value rounds to zero
+    if (num !== 0 && formatted === '0.00') {
+      return 'dust';
+    }
+    return formatted;
+  }
+
+  /**
+   * Handle status command.
+   */
+  async handleStatus() {
+    const pair = this.getActivePair();
+    if (!pair) {
+      print('[REPL] No active pair');
+      return;
+    }
+
+    print(`[REPL] Status for pair ${this.activePairIndex} (${pair.label}):`);
+    print(`  Cycles run: ${pair.executor?.cycleCount || 0}`);
+    print(`  Paused: ${pair.executor?.isPaused?.() ? 'YES' : 'NO'}`);
+    print(`  Quiet mode: ${isQuietMode() ? 'ON' : 'OFF'}`);
+  }
+
+  /**
+   * Handle markets command - display all available markets by category.
+   */
+  async handleMarkets() {
+    const pair = this.getActivePair();
+    if (!pair) {
+      print('[REPL] No active pair');
+      return;
+    }
+
+    const lendingProviderManager = pair.executor?.config?.lendingProviderManager;
+    if (!lendingProviderManager) {
+      print('[REPL] Lending provider manager not available');
+      return;
+    }
+
+    const providerMap = lendingProviderManager.providerMap || {};
+    const bestMarkets = lendingProviderManager.bestMarkets || {};
+    const cfg = pair.executor?.config || {};
+    const t0Symbol = cfg.tokenService?.getSymbol?.('token0') || 'token0';
+    const t1Symbol = cfg.tokenService?.getSymbol?.('token1') || 'token1';
+    const userAddress = cfg.signer?.address;
+    const context = { userAddress, tokenService: cfg.tokenService };
+
+    // Get non-zero market IDs (includes orphans)
+    const nonZeroMarketIds = new Set(lendingProviderManager.nonZeroMarketIds || []);
+
+    // Build set of best market IDs for marking
+    const bestMarketIds = new Set();
+    if (bestMarkets.bestBorrow?.token0?.id) bestMarketIds.add(bestMarkets.bestBorrow.token0.id);
+    if (bestMarkets.bestBorrow?.token1?.id) bestMarketIds.add(bestMarkets.bestBorrow.token1.id);
+    if (bestMarkets.bestEarning?.token0?.id) bestMarketIds.add(bestMarkets.bestEarning.token0.id);
+    if (bestMarkets.bestEarning?.token1?.id) bestMarketIds.add(bestMarkets.bestEarning.token1.id);
+
+    // Helper to get user position string for a provider
+    const getUserPositionStr = (provider) => {
+      if (!userAddress) return '';
+      try {
+        const pos = provider.readPosition();
+        const parts = [];
+        for (const slot of ['token0', 'token1']) {
+          const data = pos[slot];
+          if (!data) continue;
+          const collateral = Number(data.collateral || 0);
+          const debt = Number(data.debt || 0);
+          const asset = Number(data.asset || 0);
+          const symbol = slot === 'token0' ? t0Symbol : t1Symbol;
+          if (collateral > 0) parts.push(`${symbol} collateral=${collateral.toFixed(4)}`);
+          if (debt > 0) parts.push(`${symbol} debt=${debt.toFixed(4)}`);
+          if (asset > 0) parts.push(`${symbol} asset=${asset.toFixed(4)}`);
+        }
+        return parts.length > 0 ? `  📍 YOUR POSITION: ${parts.join(', ')}` : '';
+      } catch {
+        return '';
+      }
+    };
+
+    // Build map of marketId -> roles for selected markets
+    // bestBorrow.token0 = market for borrowing token0 (token1 is collateral)
+    // bestBorrow.token1 = market for borrowing token1 (token0 is collateral)
+    const selectedRoles = {};
+    if (bestMarkets.bestBorrow?.token0?.id) {
+      const id = bestMarkets.bestBorrow.token0.id;
+      selectedRoles[id] = selectedRoles[id] || [];
+      selectedRoles[id].push(`${t0Symbol}_BORROW`);
+    }
+    if (bestMarkets.bestBorrow?.token1?.id) {
+      const id = bestMarkets.bestBorrow.token1.id;
+      selectedRoles[id] = selectedRoles[id] || [];
+      selectedRoles[id].push(`${t1Symbol}_BORROW`);
+    }
+    if (bestMarkets.bestEarning?.token0?.id) {
+      const id = bestMarkets.bestEarning.token0.id;
+      selectedRoles[id] = selectedRoles[id] || [];
+      selectedRoles[id].push(`${t0Symbol}_EARN`);
+    }
+    if (bestMarkets.bestEarning?.token1?.id) {
+      const id = bestMarkets.bestEarning.token1.id;
+      selectedRoles[id] = selectedRoles[id] || [];
+      selectedRoles[id].push(`${t1Symbol}_EARN`);
+    }
+
+    // Group providers by type
+    const lendingProviders = [];
+    const earningProviders = [];
+    const bothProviders = [];
+
+    for (const [id, provider] of Object.entries(providerMap)) {
+      const isSelected = bestMarketIds.has(id);
+      const hasPosition = nonZeroMarketIds.has(id);
+      const isOrphan = hasPosition && !isSelected;
+      const roles = selectedRoles[id] || [];
+
+      if (provider.marketType === 'lending') {
+        lendingProviders.push({ id, provider, isSelected, hasPosition, isOrphan, roles });
+      } else if (provider.marketType === 'earning') {
+        earningProviders.push({ id, provider, isSelected, hasPosition, isOrphan, roles });
+      } else if (provider.marketType === 'both') {
+        bothProviders.push({ id, provider, isSelected, hasPosition, isOrphan, roles });
+      }
+    }
+
+    print(`\n[REPL] Available Markets for ${pair.label}`);
+    print('═'.repeat(100));
+
+    // Display Aave (both) markets
+    if (bothProviders.length > 0) {
+      print('\n  Aave (Lending + Earning):');
+      print('  ' + '─'.repeat(96));
+
+      for (const { id, provider, isSelected, hasPosition, isOrphan, roles } of bothProviders) {
+        const marker = isOrphan ? '⚠️' : (isSelected ? '★' : ' ');
+        const roleStr = roles.length > 0 ? ` [${roles.join(', ')}]` : '';
+        const orphanStr = isOrphan ? ' [ORPHAN - has position but not selected]' : '';
+
+        print(`  ${marker} ${id}${roleStr}${orphanStr}`);
+
+        // Show user position if any
+        const posStr = getUserPositionStr(provider);
+        if (posStr) print(`     ${posStr}`);
+
+        // Token0 stats
+        const t0Data = provider.tokenData?.token0;
+        if (t0Data) {
+          const supply = Number(t0Data.totalSupply || 0);
+          const borrow = Number(t0Data.totalBorrow || 0);
+          const supplyApy = (Number(t0Data.supplyApy || 0) * 100).toFixed(2);
+          const borrowApy = (Number(t0Data.borrowApy || 0) * 100).toFixed(2);
+          const utilization = supply > 0 ? ((borrow / supply) * 100).toFixed(1) : '0.0';
+          print(`      ${t0Symbol}: Supply=${supply.toFixed(2)}, Borrow=${borrow.toFixed(2)}, Util=${utilization}%, SupplyAPY=${supplyApy}%, BorrowAPY=${borrowApy}%`);
+        }
+
+        // Token1 stats
+        const t1Data = provider.tokenData?.token1;
+        if (t1Data) {
+          const supply = Number(t1Data.totalSupply || 0);
+          const borrow = Number(t1Data.totalBorrow || 0);
+          const supplyApy = (Number(t1Data.supplyApy || 0) * 100).toFixed(2);
+          const borrowApy = (Number(t1Data.borrowApy || 0) * 100).toFixed(2);
+          const utilization = supply > 0 ? ((borrow / supply) * 100).toFixed(1) : '0.0';
+          print(`      ${t1Symbol}: Supply=${supply.toFixed(2)}, Borrow=${borrow.toFixed(2)}, Util=${utilization}%, SupplyAPY=${supplyApy}%, BorrowAPY=${borrowApy}%`);
+        }
+      }
+    }
+
+    // Display Morpho Lending markets
+    if (lendingProviders.length > 0) {
+      print('\n  Morpho Lending Markets:');
+      print('  ' + '─'.repeat(96));
+
+      // Group by collateral token
+      const t0Lending = lendingProviders.filter(p => p.provider.collateralSlot === 'token0');
+      const t1Lending = lendingProviders.filter(p => p.provider.collateralSlot === 'token1');
+
+      if (t0Lending.length > 0) {
+        print(`\n    ${t0Symbol} Collateral → Borrow ${t1Symbol}:`);
+        for (const { id, provider, isSelected, hasPosition, isOrphan, roles } of t0Lending) {
+          const marker = isOrphan ? '⚠️' : (isSelected ? '★' : ' ');
+          const roleStr = roles.length > 0 ? ` [${roles.join(', ')}]` : '';
+          const orphanStr = isOrphan ? ' [ORPHAN]' : '';
+          // Use marketData for display (stored from loadMorphoPools)
+          const marketData = provider.marketData || {};
+          // lltv comes as "86.00%" string
+          const lltvStr = marketData.lltv || 'N/A';
+          const loanDecimals = provider.marketMetrics?.loanDecimals || 18;
+          const totalSupplyWei = BigInt(marketData.totalSupplyAssets || 0);
+          const totalBorrowWei = BigInt(marketData.totalBorrowAssets || 0);
+          // Show in token amounts (loan token = t1Symbol for t0Lending)
+          const totalSupply = Number(totalSupplyWei) / Math.pow(10, loanDecimals);
+          const totalBorrow = Number(totalBorrowWei) / Math.pow(10, loanDecimals);
+          const utilization = totalSupply > 0 ? (totalBorrow / totalSupply) * 100 : 0;
+          // borrowApy comes as "5.00%" string already formatted
+          const borrowApyStr = marketData.borrowApy || '0.00%';
+
+          print(`    ${marker} ${id}${roleStr}${orphanStr}`);
+          // Show user position if any
+          const posStr = getUserPositionStr(provider);
+          if (posStr) print(`       ${posStr}`);
+          print(`        LLTV=${lltvStr}, Supply=${totalSupply.toFixed(2)} ${t1Symbol}, Borrow=${totalBorrow.toFixed(2)} ${t1Symbol}, Util=${utilization.toFixed(1)}%, BorrowAPY=${borrowApyStr}`);
+        }
+      }
+
+      if (t1Lending.length > 0) {
+        print(`\n    ${t1Symbol} Collateral → Borrow ${t0Symbol}:`);
+        for (const { id, provider, isSelected, hasPosition, isOrphan, roles } of t1Lending) {
+          const marker = isOrphan ? '⚠️' : (isSelected ? '★' : ' ');
+          const roleStr = roles.length > 0 ? ` [${roles.join(', ')}]` : '';
+          const orphanStr = isOrphan ? ' [ORPHAN]' : '';
+          // Use marketData for display (stored from loadMorphoPools)
+          const marketData = provider.marketData || {};
+          // lltv comes as "86.00%" string
+          const lltvStr = marketData.lltv || 'N/A';
+          const loanDecimals = provider.marketMetrics?.loanDecimals || 18;
+          const totalSupplyWei = BigInt(marketData.totalSupplyAssets || 0);
+          const totalBorrowWei = BigInt(marketData.totalBorrowAssets || 0);
+          // Show in token amounts (loan token = t0Symbol for t1Lending)
+          const totalSupply = Number(totalSupplyWei) / Math.pow(10, loanDecimals);
+          const totalBorrow = Number(totalBorrowWei) / Math.pow(10, loanDecimals);
+          const utilization = totalSupply > 0 ? (totalBorrow / totalSupply) * 100 : 0;
+          // borrowApy comes as "5.00%" string already formatted
+          const borrowApyStr = marketData.borrowApy || '0.00%';
+
+          print(`    ${marker} ${id}${roleStr}${orphanStr}`);
+          // Show user position if any
+          const posStr = getUserPositionStr(provider);
+          if (posStr) print(`       ${posStr}`);
+          print(`        LLTV=${lltvStr}, Supply=${totalSupply.toFixed(2)} ${t0Symbol}, Borrow=${totalBorrow.toFixed(2)} ${t0Symbol}, Util=${utilization.toFixed(1)}%, BorrowAPY=${borrowApyStr}`);
+        }
+      }
+    }
+
+    // Display Morpho Earning (Vault) markets
+    if (earningProviders.length > 0) {
+      print('\n  Morpho Earning Vaults:');
+      print('  ' + '─'.repeat(96));
+
+      // Group by asset token
+      const t0Earning = earningProviders.filter(p => p.provider.assetSlot === 'token0');
+      const t1Earning = earningProviders.filter(p => p.provider.assetSlot === 'token1');
+
+      if (t0Earning.length > 0) {
+        print(`\n    ${t0Symbol} Vaults:`);
+        for (const { id, provider, isSelected, hasPosition, isOrphan, roles } of t0Earning) {
+          const marker = isOrphan ? '⚠️' : (isSelected ? '★' : ' ');
+          const roleStr = roles.length > 0 ? ` [${roles.join(', ')}]` : '';
+          const orphanStr = isOrphan ? ' [ORPHAN]' : '';
+          const vault = provider.vault || {};
+          const state = vault.state || {};
+          const totalAssets = state.totalAssets ? Number(state.totalAssets) / 1e18 : 0;
+          const apy = (Number(state.weeklyNetApy || 0) * 100).toFixed(2);
+          const name = vault.name || 'Unknown';
+
+          print(`    ${marker} ${id}${roleStr}${orphanStr}`);
+          // Show user position if any
+          const posStr = getUserPositionStr(provider);
+          if (posStr) print(`       ${posStr}`);
+          print(`        Name="${name}", TVL=${totalAssets.toFixed(2)} ${t0Symbol}, APY=${apy}%`);
+        }
+      }
+
+      if (t1Earning.length > 0) {
+        print(`\n    ${t1Symbol} Vaults:`);
+        for (const { id, provider, isSelected, hasPosition, isOrphan, roles } of t1Earning) {
+          const marker = isOrphan ? '⚠️' : (isSelected ? '★' : ' ');
+          const roleStr = roles.length > 0 ? ` [${roles.join(', ')}]` : '';
+          const orphanStr = isOrphan ? ' [ORPHAN]' : '';
+          const vault = provider.vault || {};
+          const state = vault.state || {};
+          const totalAssets = state.totalAssets ? Number(state.totalAssets) / 1e18 : 0;
+          const apy = (Number(state.weeklyNetApy || 0) * 100).toFixed(2);
+          const name = vault.name || 'Unknown';
+
+          print(`    ${marker} ${id}${roleStr}${orphanStr}`);
+          // Show user position if any
+          const posStr = getUserPositionStr(provider);
+          if (posStr) print(`       ${posStr}`);
+          print(`        Name="${name}", TVL=${totalAssets.toFixed(2)} ${t1Symbol}, APY=${apy}%`);
+        }
+      }
+    }
+
+    // Count orphan markets
+    const orphanCount = [...nonZeroMarketIds].filter(id => !bestMarketIds.has(id)).length;
+
+    print('\n' + '═'.repeat(100));
+    print(`  ★ = Selected best market (${bestMarketIds.size} total)`);
+    if (orphanCount > 0) {
+      print(`  ⚠️ = ORPHAN market with position (${orphanCount} total) - use 'setmarket' then 'unwind' to close`);
+    }
+    print('');
+  }
+
+  /**
+   * Handle unwind command - close all positions in a specific market.
+   * Uses existing infrastructure: stateMachine._getMultiMarketAction() + actionRegistry.execute()
+   * @param {string[]} args - Command arguments [marketId or index]
+   */
+  async handleUnwind(args) {
+    const pair = this.getActivePair();
+    if (!pair) {
+      print('[REPL] No active pair');
+      return;
+    }
+
+    const lendingProviderManager = pair.executor?.config?.lendingProviderManager;
+    const signalExecutor = pair.executor?.signalExecutor;
+    if (!lendingProviderManager || !signalExecutor) {
+      print('[REPL] Required components not available');
+      return;
+    }
+
+    const cfg = pair.executor?.config || {};
+    const t0Symbol = cfg.tokenService?.getSymbol?.('token0') || 'token0';
+    const t1Symbol = cfg.tokenService?.getSymbol?.('token1') || 'token1';
+    const context = { userAddress: cfg.signer?.address };
+
+    // Get providers with non-zero positions
+    const nonZeroProviders = lendingProviderManager.getNonZeroProviders(context);
+
+    if (nonZeroProviders.length === 0) {
+      print('[REPL] No positions to unwind');
+      return;
+    }
+
+    // If no argument provided, list available positions
+    if (args.length === 0) {
+      this._displayUnwindablePositions(nonZeroProviders, t0Symbol, t1Symbol, context);
+      return;
+    }
+
+    // Find the market to unwind
+    const target = args[0];
+    let targetProvider = null;
+
+    // Try to find by index first
+    const index = parseInt(target, 10);
+    if (!isNaN(index) && index >= 0 && index < nonZeroProviders.length) {
+      targetProvider = nonZeroProviders[index];
+    } else {
+      // Try to find by market ID (partial match)
+      targetProvider = nonZeroProviders.find(p =>
+        p.id === target || p.id.includes(target)
+      );
+    }
+
+    if (!targetProvider) {
+      print(`[REPL] Market not found: ${target}`);
+      print('Use "unwind" without arguments to see available positions');
+      return;
+    }
+
+    print(`\n[REPL] Unwinding ${targetProvider.id}...`);
+    this.logToActivePair(`[REPL] Unwinding ${targetProvider.id}`);
+
+    try {
+      // Build marketToUnwind object for the state machine
+      const marketToUnwind = this._buildMarketToUnwind(targetProvider, context);
+      if (!marketToUnwind) {
+        throw new Error('Could not determine how to unwind this market');
+      }
+
+      // Use existing state machine to determine action
+      const action = signalExecutor.stateMachine._getMultiMarketAction(marketToUnwind);
+      print(`[REPL] Executing ${action}...`);
+
+      // Build action context (similar to SignalExecutor._executeAction)
+      const targetLtvs = lendingProviderManager.getActiveMarketTargetLtv();
+      const actionContext = new ActionContext({
+        tokenService: cfg.tokenService,
+        signer: cfg.signer,
+        lendingProviderManager,
+        chain: cfg.chain,
+        approveToken: cfg.approveToken ?? false,
+        requireLido: cfg.requireLido ?? false,
+        signalPrice: null,
+        cfg,
+        getPosition: async () => {
+          return await fetchPosition({
+            tokenService: cfg.tokenService,
+            userAddress: cfg.signer.address,
+            lendingProviderManager,
+          });
+        },
+        determinePosition: () => {
+          const providers = lendingProviderManager.getNonZeroProviders(context);
+          return signalExecutor.stateMachine.determinePosition(providers, {});
+        },
+      });
+
+      // Execute via existing action registry
+      await signalExecutor.actionRegistry.execute(action, actionContext);
+
+      print('[REPL] Unwind complete');
+      this.logToActivePair('[REPL] Unwind complete');
+
+      // Show updated position
+      await this.handlePosition();
+    } catch (error) {
+      print(`[REPL] Unwind failed: ${error.message}`);
+      this.logToActivePair(`[REPL] Unwind failed: ${error.message}`);
+    }
+  }
+
+  /**
+   * Build marketToUnwind object from a provider.
+   * For 'both' (Aave), determines effective marketType from position state.
+   * @private
+   * @param {Object} provider - Provider instance
+   * @param {Object} [context] - Context with userAddress
+   */
+  _buildMarketToUnwind(provider, context) {
+    let pos = {};
+    if (provider.hasCachedPosition?.()) {
+      try {
+        pos = provider.readPosition();
+      } catch {
+        // Cache incomplete
+      }
+    }
+    const marketType = provider.marketType;
+
+    if (marketType === 'lending') {
+      return {
+        marketId: provider.id,
+        token: provider.collateralSlot,
+        marketType: 'lending',
+      };
+    }
+
+    if (marketType === 'earning') {
+      return {
+        marketId: provider.id,
+        token: provider.assetSlot,
+        marketType: 'earning',
+      };
+    }
+
+    if (marketType === 'both') {
+      // Aave - determine effective type from position
+      const t0Debt = Number(pos.token0?.debt || 0);
+      const t1Debt = Number(pos.token1?.debt || 0);
+      const t0Collateral = Number(pos.token0?.collateral || 0);
+      const t1Collateral = Number(pos.token1?.collateral || 0);
+      const t0Asset = Number(pos.token0?.asset || 0);
+      const t1Asset = Number(pos.token1?.asset || 0);
+
+      // Has debt → treat as lending (deleverage)
+      if (t0Debt > 0 || t1Debt > 0) {
+        let collateralSlot;
+        if (t0Collateral > 0 && t1Debt > 0) {
+          collateralSlot = 'token0';
+        } else if (t1Collateral > 0 && t0Debt > 0) {
+          collateralSlot = 'token1';
+        } else {
+          return null; // Unexpected state
+        }
+        return {
+          marketId: provider.id,
+          token: collateralSlot,
+          marketType: 'lending',
+        };
+      }
+
+      // No debt, has assets → treat as earning (withdraw)
+      if (t0Asset > 0) {
+        return {
+          marketId: provider.id,
+          token: 'token0',
+          marketType: 'earning',
+        };
+      }
+      if (t1Asset > 0) {
+        return {
+          marketId: provider.id,
+          token: 'token1',
+          marketType: 'earning',
+        };
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Display positions available to unwind.
+   * @private
+   * @param {Object[]} providers - Providers to display
+   * @param {string} t0Symbol - Token0 symbol
+   * @param {string} t1Symbol - Token1 symbol
+   * @param {Object} [context] - Context with userAddress
+   */
+  _displayUnwindablePositions(providers, t0Symbol, t1Symbol, context) {
+    print('\n[REPL] Positions available to unwind:');
+    print('─'.repeat(80));
+
+    providers.forEach((provider, idx) => {
+      const id = provider.id;
+      const marketType = provider.marketType;
+      let pos = {};
+      if (provider.hasCachedPosition?.()) {
+        try {
+          pos = provider.readPosition();
+        } catch {
+          // Cache incomplete
+        }
+      }
+
+      print(`\n  [${idx}] ${id} (${marketType})`);
+
+      if (marketType === 'lending') {
+        const collateralSlot = provider.collateralSlot;
+        const loanSlot = collateralSlot === 'token0' ? 'token1' : 'token0';
+        const collSymbol = collateralSlot === 'token0' ? t0Symbol : t1Symbol;
+        const loanSymbol = loanSlot === 'token0' ? t0Symbol : t1Symbol;
+
+        const collateral = Number(pos[collateralSlot]?.collateral || 0);
+        const debt = Number(pos[loanSlot]?.debt || 0);
+
+        print(`      Collateral: ${collateral.toFixed(6)} ${collSymbol}`);
+        print(`      Debt: ${debt.toFixed(6)} ${loanSymbol}`);
+        print(`      → deleverage ${collateralSlot}`);
+      } else if (marketType === 'earning') {
+        const assetSlot = provider.assetSlot;
+        const assetSymbol = assetSlot === 'token0' ? t0Symbol : t1Symbol;
+        const asset = Number(pos[assetSlot]?.asset || 0);
+
+        print(`      Asset: ${asset.toFixed(6)} ${assetSymbol}`);
+        print(`      → withdraw ${assetSlot}`);
+      } else if (marketType === 'both') {
+        const t0Collateral = Number(pos.token0?.collateral || 0);
+        const t0Debt = Number(pos.token0?.debt || 0);
+        const t0Asset = Number(pos.token0?.asset || 0);
+        const t1Collateral = Number(pos.token1?.collateral || 0);
+        const t1Debt = Number(pos.token1?.debt || 0);
+        const t1Asset = Number(pos.token1?.asset || 0);
+
+        if (t0Collateral > 0) print(`      ${t0Symbol} Collateral: ${t0Collateral.toFixed(6)}`);
+        if (t0Debt > 0) print(`      ${t0Symbol} Debt: ${t0Debt.toFixed(6)}`);
+        if (t0Asset > 0) print(`      ${t0Symbol} Asset: ${t0Asset.toFixed(6)}`);
+        if (t1Collateral > 0) print(`      ${t1Symbol} Collateral: ${t1Collateral.toFixed(6)}`);
+        if (t1Debt > 0) print(`      ${t1Symbol} Debt: ${t1Debt.toFixed(6)}`);
+        if (t1Asset > 0) print(`      ${t1Symbol} Asset: ${t1Asset.toFixed(6)}`);
+
+        // Show what action would be taken
+        if (t0Debt > 0 || t1Debt > 0) {
+          const slot = (t0Collateral > 0 && t1Debt > 0) ? 'token0' : 'token1';
+          print(`      → deleverage ${slot}`);
+        } else if (t0Asset > 0 || t1Asset > 0) {
+          const slot = t0Asset > 0 ? 'token0' : 'token1';
+          print(`      → withdraw ${slot}`);
+        }
+      }
+    });
+
+    print('\n' + '─'.repeat(80));
+    print('Usage: unwind <index>     (e.g., unwind 0)');
+    print('       unwind <marketId>  (partial match supported)');
+    print('');
+  }
+
+  /**
+   * Handle setmarket command - manually override best market selection.
+   * @param {string[]} args - Command arguments [role, marketId]
+   */
+  async handleSetMarket(args) {
+    const pair = this.getActivePair();
+    if (!pair) {
+      print('[REPL] No active pair');
+      return;
+    }
+
+    const lendingProviderManager = pair.executor?.config?.lendingProviderManager;
+    if (!lendingProviderManager) {
+      print('[REPL] Lending provider manager not available');
+      return;
+    }
+
+    const cfg = pair.executor?.config || {};
+    const t0Symbol = cfg.tokenService?.getSymbol?.('token0') || 'token0';
+    const t1Symbol = cfg.tokenService?.getSymbol?.('token1') || 'token1';
+    const bestMarkets = lendingProviderManager.bestMarkets || {};
+    const providerMap = lendingProviderManager.providerMap || {};
+
+    // Valid roles
+    // For borrowing: token0_borrow = borrow token0 (token1 collateral) = bestBorrow.token0 = TOKEN0_BORROW
+    // For earning: token0_earn means "earn on token0" = TOKEN0_EARNING
+    const roleMap = {
+      'token0_borrow': { category: 'bestBorrow', slot: 'token0' }, // borrow token0 (token1 collateral)
+      'token1_borrow': { category: 'bestBorrow', slot: 'token1' }, // borrow token1 (token0 collateral)
+      'token0_earn': { category: 'bestEarning', slot: 'token0' },
+      'token1_earn': { category: 'bestEarning', slot: 'token1' },
+      [`${t0Symbol.toLowerCase()}_borrow`]: { category: 'bestBorrow', slot: 'token0' },
+      [`${t1Symbol.toLowerCase()}_borrow`]: { category: 'bestBorrow', slot: 'token1' },
+      [`${t0Symbol.toLowerCase()}_earn`]: { category: 'bestEarning', slot: 'token0' },
+      [`${t1Symbol.toLowerCase()}_earn`]: { category: 'bestEarning', slot: 'token1' },
+    };
+
+    // If no argument provided, show usage
+    if (args.length < 2) {
+      print('\n[REPL] Set Market - Override best market selection');
+      print('─'.repeat(80));
+      print('\nUsage: setmarket <role> <marketId>');
+      print('\nRoles:');
+      print(`  token0_borrow / ${t0Symbol.toLowerCase()}_borrow  - Borrow ${t0Symbol} (${t1Symbol} collateral)`);
+      print(`  token1_borrow / ${t1Symbol.toLowerCase()}_borrow  - Borrow ${t1Symbol} (${t0Symbol} collateral)`);
+      print(`  token0_earn / ${t0Symbol.toLowerCase()}_earn  - Earning market for ${t0Symbol}`);
+      print(`  token1_earn / ${t1Symbol.toLowerCase()}_earn  - Earning market for ${t1Symbol}`);
+
+      print('\nCurrent selections:');
+      // token0_borrow = borrow token0 (token1 collateral) = bestBorrow.token0
+      print(`  ${t0Symbol}_BORROW: ${bestMarkets.bestBorrow?.token0?.id || 'none'} (borrow ${t0Symbol}, ${t1Symbol} collateral)`);
+      print(`  ${t1Symbol}_BORROW: ${bestMarkets.bestBorrow?.token1?.id || 'none'} (borrow ${t1Symbol}, ${t0Symbol} collateral)`);
+      print(`  ${t0Symbol}_EARN: ${bestMarkets.bestEarning?.token0?.id || 'none'}`);
+      print(`  ${t1Symbol}_EARN: ${bestMarkets.bestEarning?.token1?.id || 'none'}`);
+
+      print('\nExample: setmarket token0_borrow morpho:base:0x...');
+      print('Note: Use "markets" to see available market IDs');
+      print('Warning: If current market has positions, unwind first!');
+      print('');
+      return;
+    }
+
+    const role = args[0].toLowerCase();
+    const marketId = args[1];
+
+    // Validate role
+    const roleInfo = roleMap[role];
+    if (!roleInfo) {
+      print(`[REPL] Invalid role: ${role}`);
+      print(`Valid roles: ${Object.keys(roleMap).slice(0, 4).join(', ')}`);
+      return;
+    }
+
+    // Find the target provider
+    let targetProvider = null;
+    for (const [id, provider] of Object.entries(providerMap)) {
+      if (id === marketId || id.includes(marketId)) {
+        targetProvider = provider;
+        break;
+      }
+    }
+
+    if (!targetProvider) {
+      print(`[REPL] Market not found: ${marketId}`);
+      print('Use "markets" to see available market IDs');
+      return;
+    }
+
+    // Validate that the market can fulfill the role
+    const { category, slot } = roleInfo;
+    const isLending = category === 'bestBorrow';
+    const isEarning = category === 'bestEarning';
+
+    if (isLending) {
+      // Check if provider supports lending for this slot
+      if (targetProvider.marketType === 'earning') {
+        print(`[REPL] ${targetProvider.id} is an earning-only market, cannot be used for lending`);
+        return;
+      }
+      // For Morpho lending markets, collateralSlot must be the OPPOSITE of slot (the borrowed token)
+      // e.g., token0_borrow (borrow token0) needs collateralSlot='token1'
+      // For Aave (marketType='both'), either direction works
+      const requiredCollateral = slot === 'token0' ? 'token1' : 'token0';
+      if (targetProvider.marketType === 'lending' && targetProvider.collateralSlot !== requiredCollateral) {
+        print(`[REPL] ${targetProvider.id} uses ${targetProvider.collateralSlot} as collateral`);
+        print(`       To borrow ${slot}, you need a market with ${requiredCollateral} as collateral`);
+        return;
+      }
+    }
+
+    if (isEarning) {
+      // Check if provider supports earning for this slot
+      if (targetProvider.marketType === 'lending') {
+        print(`[REPL] ${targetProvider.id} is a lending-only market, cannot be used for earning`);
+        return;
+      }
+      if (targetProvider.marketType === 'earning' && targetProvider.assetSlot !== slot) {
+        print(`[REPL] ${targetProvider.id} does not support ${slot} earning (it's ${targetProvider.assetSlot})`);
+        return;
+      }
+    }
+
+    // Check if current market has positions
+    const currentMarketId = bestMarkets[category]?.[slot]?.id;
+    if (currentMarketId && currentMarketId !== targetProvider.id) {
+      const currentProvider = providerMap[currentMarketId];
+      if (currentProvider?.hasNonZeroPosition?.()) {
+        print(`[REPL] Warning: Current market ${currentMarketId} has positions!`);
+        print('You should unwind the position first with: unwind');
+        print('');
+        print('Proceeding with market switch anyway...');
+      }
+    }
+
+    // Get stats for the target provider to set in bestMarkets
+    let marketStats;
+    if (isLending) {
+      // Get lending stats - getTargetLtv/getTradingLtv expect the COLLATERAL slot, not borrowed
+      // slot = borrowed token, collateralSlot = opposite
+      const collateralSlot = slot === 'token0' ? 'token1' : 'token0';
+      const targetLtv = targetProvider.getTargetLtv?.(collateralSlot) || 0.8;
+      const tradingLtv = targetProvider.getTradingLtv?.(collateralSlot) || 0.7;
+      marketStats = {
+        id: targetProvider.id,
+        tradingLtv,
+        targetLtv,
+        liquidityToTargetUsage: 0, // Would need to recalculate
+      };
+    } else {
+      // Get earning stats
+      const vault = targetProvider.vault || {};
+      const state = vault.state || {};
+      marketStats = {
+        id: targetProvider.id,
+        tvlToken: 0,
+        tvlUsd: 0,
+        apy: Number(state.weeklyNetApy || 0),
+      };
+    }
+
+    // Update bestMarkets
+    if (!lendingProviderManager.bestMarkets[category]) {
+      lendingProviderManager.bestMarkets[category] = {};
+    }
+    lendingProviderManager.bestMarkets[category][slot] = marketStats;
+
+    // Update provider marketRoles
+    lendingProviderManager._updateProviderMarketRoles?.();
+
+    // For borrowing, slot IS the borrowed token (not collateral)
+    // e.g., token0_borrow (borrow token0) uses slot='token0'
+    let roleLabel;
+    if (isLending) {
+      const borrowedSymbol = slot === 'token0' ? t0Symbol : t1Symbol;
+      roleLabel = `${borrowedSymbol}_BORROW`;
+    } else {
+      roleLabel = `${slot === 'token0' ? t0Symbol : t1Symbol}_EARN`;
+    }
+    print(`[REPL] Updated ${roleLabel} to ${targetProvider.id}`);
+    this.logToActivePair(`[REPL] Set ${roleLabel} = ${targetProvider.id}`);
+
+    // Show updated selections
+    // token0_borrow = borrow token0 (token1 collateral) = bestBorrow.token0
+    print('\nUpdated selections:');
+    print(`  ${t0Symbol}_BORROW: ${lendingProviderManager.bestMarkets.bestBorrow?.token0?.id || 'none'} (borrow ${t0Symbol}, ${t1Symbol} collateral)`);
+    print(`  ${t1Symbol}_BORROW: ${lendingProviderManager.bestMarkets.bestBorrow?.token1?.id || 'none'} (borrow ${t1Symbol}, ${t0Symbol} collateral)`);
+    print(`  ${t0Symbol}_EARN: ${lendingProviderManager.bestMarkets.bestEarning?.token0?.id || 'none'}`);
+    print(`  ${t1Symbol}_EARN: ${lendingProviderManager.bestMarkets.bestEarning?.token1?.id || 'none'}`);
+    print('');
+  }
+
+  /**
+   * Handle recompute command - recompute best markets based on current position.
+   * Use this after unwinding orphan positions to restore optimal market selection.
+   */
+  async handleRecompute() {
+    const pair = this.getActivePair();
+    if (!pair) {
+      print('[REPL] No active pair');
+      return;
+    }
+
+    const cfg = pair.executor?.config || {};
+    const lendingProviderManager = cfg.lendingProviderManager;
+    const tokenService = cfg.tokenService;
+    const userAddress = cfg.signer?.address;
+
+    if (!lendingProviderManager) {
+      print('[REPL] Lending provider manager not available');
+      return;
+    }
+
+    if (!tokenService || !userAddress) {
+      print('[REPL] Required context not available (tokenService/userAddress)');
+      return;
+    }
+
+    const t0Symbol = tokenService.getSymbol?.('token0') || 'token0';
+    const t1Symbol = tokenService.getSymbol?.('token1') || 'token1';
+
+    print('\n[REPL] Recomputing best markets...');
+
+    // Show current selections before
+    print('\nCurrent selections:');
+    print(`  ${t0Symbol}_BORROW: ${lendingProviderManager.bestMarkets?.bestBorrow?.token0?.id || 'none'}`);
+    print(`  ${t1Symbol}_BORROW: ${lendingProviderManager.bestMarkets?.bestBorrow?.token1?.id || 'none'}`);
+    print(`  ${t0Symbol}_EARN: ${lendingProviderManager.bestMarkets?.bestEarning?.token0?.id || 'none'}`);
+    print(`  ${t1Symbol}_EARN: ${lendingProviderManager.bestMarkets?.bestEarning?.token1?.id || 'none'}`);
+
+    try {
+      const result = lendingProviderManager.recomputeBestMarkets({ tokenService, userAddress });
+
+      if (!result.success) {
+        print(`\n[REPL] Recompute failed: ${result.error}`);
+        return;
+      }
+
+      print('\nRecomputed selections:');
+      print(`  ${t0Symbol}_BORROW: ${lendingProviderManager.bestMarkets?.bestBorrow?.token0?.id || 'none'}`);
+      print(`  ${t1Symbol}_BORROW: ${lendingProviderManager.bestMarkets?.bestBorrow?.token1?.id || 'none'}`);
+      print(`  ${t0Symbol}_EARN: ${lendingProviderManager.bestMarkets?.bestEarning?.token0?.id || 'none'}`);
+      print(`  ${t1Symbol}_EARN: ${lendingProviderManager.bestMarkets?.bestEarning?.token1?.id || 'none'}`);
+
+      print('\n[REPL] Best markets recomputed successfully');
+      this.logToActivePair('[REPL] Best markets recomputed');
+    } catch (error) {
+      print(`\n[REPL] Recompute failed: ${error.message}`);
+    }
+  }
+
+  /**
+   * Handle config command with subcommands.
+   * @param {string[]} args - Command arguments
+   */
+  async handleConfig(args) {
+    const pair = this.getActivePair();
+    if (!pair) {
+      print('[REPL] No active pair');
+      return;
+    }
+
+    const subcommand = args[0]?.toLowerCase();
+
+    if (!subcommand || subcommand === 'display') {
+      this.handleConfigDisplay(pair);
+    } else if (subcommand === 'update') {
+      this.handleConfigUpdate(pair, args.slice(1));
+    } else if (subcommand === 'restore') {
+      this.handleConfigRestore(pair, args.slice(1));
+    } else {
+      print(`[REPL] Unknown config subcommand: ${subcommand}`);
+      print('  Usage:');
+      print('    config [display]              - Show current configuration');
+      print('    config update <key> <value>   - Update a config value');
+      print('    config restore <key>          - Restore config to startup value');
+      print('    config restore all            - Restore all configs to startup values');
+    }
+  }
+
+  /**
+   * Display current configuration.
+   */
+  handleConfigDisplay(pair) {
+    const cfg = pair.executor?.config || {};
+    const startupCfg = pair.startupConfig || {};
+
+    print(`\n[REPL] Configuration for pair ${this.activePairIndex} (${pair.label}):`);
+    print('');
+
+    // Group configs by modifiable status
+    const modifiable = getModifiableConfigs();
+
+    print('  Modifiable (use "config update <key> <value>"):');
+    for (const key of modifiable) {
+      const currentVal = cfg[key];
+      const startupVal = startupCfg[key];
+      const changed = currentVal !== startupVal ? ' (modified)' : '';
+      const displayVal = currentVal ?? 'N/A';
+      print(`    ${key}: ${displayVal}${changed}`);
+    }
+
+    print('');
+    print('  Fixed at startup:');
+    print(`    chain: ${cfg.chain || 'unknown'}`);
+    print(`    strategyType: ${cfg.strategyType || 'unknown'}`);
+    print(`    windowBlocks: ${cfg.windowBlocks ?? 'N/A'}`);
+    print(`    timeWindowDays: ${cfg.timeWindowDays ?? 'N/A'}`);
+    print(`    binSize: ${cfg.binSize ?? 'N/A'}`);
+    print(`    requireLido: ${cfg.requireLido ?? false}`);
+    print(`    safetyMarginPercent: ${cfg.safetyMarginPercent ?? 'N/A'}`);
+    print(`    roundingMarginPercent: ${cfg.roundingMarginPercent ?? 'N/A'}`);
+    print(`    targetNumTrades: ${cfg.targetNumTrades ?? 'N/A'}`);
+  }
+
+  /**
+   * Update a config value.
+   */
+  handleConfigUpdate(pair, args) {
+    if (args.length < 2) {
+      print('[REPL] Usage: config update <key> <value>');
+      print('  Modifiable configs: ' + getModifiableConfigs().join(', '));
+      return;
+    }
+
+    const key = args[0];
+    const value = args.slice(1).join(' ');
+    const cfg = pair.executor?.config;
+
+    if (!cfg) {
+      print('[REPL] No config available');
+      return;
+    }
+
+    // Validate and update
+    const result = validateConfigUpdate(key, value, cfg);
+    if (!result.valid) {
+      print(`[REPL] Error: ${result.error}`);
+      return;
+    }
+
+    const oldValue = cfg[key];
+    cfg[key] = result.value;
+
+    print(`[REPL] Updated ${key}: ${oldValue} -> ${result.value}`);
+    this.logToActivePair(`[REPL] Config updated: ${key} = ${result.value} (was: ${oldValue})`);
+  }
+
+  /**
+   * Restore config to startup value.
+   */
+  handleConfigRestore(pair, args) {
+    if (args.length === 0) {
+      print('[REPL] Usage: config restore <key>');
+      print('       config restore all - restore all modifiable configs');
+      print('  Modifiable configs: ' + getModifiableConfigs().join(', '));
+      return;
+    }
+
+    const key = args[0].toLowerCase();
+    const cfg = pair.executor?.config;
+    const startupCfg = pair.startupConfig || {};
+
+    if (!cfg) {
+      print('[REPL] No config available');
+      return;
+    }
+
+    if (key === 'all') {
+      // Restore all modifiable configs
+      const modifiable = getModifiableConfigs();
+      let restored = 0;
+      for (const k of modifiable) {
+        if (startupCfg[k] !== undefined && cfg[k] !== startupCfg[k]) {
+          cfg[k] = startupCfg[k];
+          print(`  Restored ${k}: ${cfg[k]}`);
+          restored++;
+        }
+      }
+      if (restored === 0) {
+        print('[REPL] No configs needed restoring');
+      } else {
+        print(`[REPL] Restored ${restored} config(s) to startup values`);
+        this.logToActivePair(`[REPL] Restored ${restored} config(s) to startup values`);
+      }
+      return;
+    }
+
+    // Restore single config
+    const field = CONFIG_FIELDS[key];
+    if (!field) {
+      print(`[REPL] Unknown config: ${key}`);
+      return;
+    }
+
+    if (!field.modifiable) {
+      print(`[REPL] ${key} is not modifiable`);
+      return;
+    }
+
+    if (startupCfg[key] === undefined) {
+      print(`[REPL] No startup value stored for ${key}`);
+      return;
+    }
+
+    const oldValue = cfg[key];
+    cfg[key] = startupCfg[key];
+
+    if (oldValue === cfg[key]) {
+      print(`[REPL] ${key} already at startup value: ${cfg[key]}`);
+    } else {
+      print(`[REPL] Restored ${key}: ${oldValue} -> ${cfg[key]}`);
+      this.logToActivePair(`[REPL] Config restored: ${key} = ${cfg[key]} (was: ${oldValue})`);
+    }
+  }
+
+  /**
+   * Stop the REPL terminal.
+   */
+  stop() {
+    if (this.rl) {
+      this.rl.close();
+      this.rl = null;
+    }
+    this.started = false;
+  }
+}

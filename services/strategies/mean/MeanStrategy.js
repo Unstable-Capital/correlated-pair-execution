@@ -25,10 +25,10 @@ export class MeanStrategy {
    * Compute mean and thresholds from a set of values.
    * @param {Array<number>} values - Price values (ratios or raw prices)
    * @param {Object} params - Computation parameters
-   * @param {number} params.highPct - Upper percentile (e.g., 95)
-   * @param {number} params.lowPct - Lower percentile (e.g., 5)
-   * @param {string} [params.slippageMethod] - 'targetBps' for BPS-based thresholds
-   * @param {number} [params.signalBps] - BPS value for targetBps method
+   * @param {number} params.highPct - Upper percentile (e.g., 95) - for thresholdMethod='percentile'
+   * @param {number} params.lowPct - Lower percentile (e.g., 5) - for thresholdMethod='percentile'
+   * @param {string} [params.thresholdMethod='percentile'] - 'percentile' or 'bps'
+   * @param {number} [params.signalBps] - BPS value for thresholdMethod='bps'
    * @returns {{mu: number, thresholdHigh: number, thresholdLow: number, sigma: number, filteredCount: number, outlierCount: number}}
    */
   compute(values, params) {
@@ -60,11 +60,11 @@ export class MeanStrategy {
    * This is a convenience method that combines extractValues and compute.
    * @param {Array<Object>} cleanData - Aggregated clean data records
    * @param {Object} params - Computation parameters
-   * @param {number} params.highPct - Upper percentile
-   * @param {number} params.lowPct - Lower percentile
+   * @param {number} params.highPct - Upper percentile (for thresholdMethod='percentile')
+   * @param {number} params.lowPct - Lower percentile (for thresholdMethod='percentile')
    * @param {boolean} params.requireLido - Whether to use Lido ratio mode
-   * @param {string} [params.slippageMethod] - Slippage calculation method
-   * @param {number} [params.signalBps] - BPS value for targetBps method
+   * @param {string} [params.thresholdMethod='percentile'] - 'percentile' or 'bps'
+   * @param {number} [params.signalBps] - BPS value for thresholdMethod='bps'
    * @returns {{mu: number|null, thresholdHigh: number|null, thresholdLow: number|null, currentValue: number|null, currentValuePercentile: number|null, lastMidPrice: number|null}}
    */
   computeThresholds(cleanData, params) {

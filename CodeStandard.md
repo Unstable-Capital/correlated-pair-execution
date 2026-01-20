@@ -319,7 +319,9 @@ await runTest2();  // STILL FAILS: nonce cached globally
 async function restartAnvil() {
   execSync('pkill -9 anvil 2>/dev/null');
   await sleep(1000);
-  execSync('anvil --fork-url https://mainnet.base.org --port 8545 --silent &');
+  // Note: --gas-price 1000000 (0.001 gwei) matches Base L2 gas prices
+  // Without this, Anvil defaults to 1 gwei causing 1000x higher gas costs
+  execSync('anvil --fork-url https://mainnet.base.org --port 8545 --gas-price 1000000 --silent &');
   await sleep(4000);
   return new ethers.JsonRpcProvider('http://127.0.0.1:8545');
 }

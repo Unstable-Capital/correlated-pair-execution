@@ -121,7 +121,7 @@ export function wrapProviderSend(provider, { queueName } = {}) {
             // Write RPC success CSV if available in context
             try {
               const ms = Date.now() - started;
-              logRpc(task.method, ms);
+              logRpc(task.method, ms, { timestamp: started, params: task.params });
             } catch {}
             task.resolve(result);
           })
@@ -129,7 +129,7 @@ export function wrapProviderSend(provider, { queueName } = {}) {
             const ms = Date.now() - started;
             console.log('[RPC-ERR]', { method: task.method, ms, err: err?.code || err?.message });
             try {
-              logRpcErr(task.method, ms, err);
+              logRpcErr(task.method, ms, err, { timestamp: started, params: task.params });
             } catch {}
             task.reject(err); // error is thrown to the caller (e.g. ethers) and handled there
           });

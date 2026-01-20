@@ -1,6 +1,10 @@
 import "dotenv/config";
 import { ethers } from "ethers";
-import { lidoImplAbi, lidoAddress, rpcUrl } from "../../config/rpcConfig.js";
+import { lidoImplAbi } from "../../config/abis/index.js";
+import { rpcUrl } from "../../config/urls.js";
+import { address } from "../../config/addresses.js";
+
+const lidoAddress = address.mainnet.lido;
 
 async function main() {
   console.log(lidoAddress);

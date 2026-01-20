@@ -31,7 +31,6 @@ import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import { flashLoanLeverage, flashLoanDeleverage } from '../../leverage/flashLoanLeverage.js';
 import { getOptimizedQuote } from '../../leverage/flashLoan/quoteHelper.js';
-import { TokenPair } from '../../config/tokenPair.js';
 import { getComparedQuotes, executeSwap } from '../../aggregator/swapUtils.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -121,6 +120,7 @@ async function startAnvil(rpcUrl) {
     const anvil = spawn('anvil', [
       '--fork-url', rpcUrl,
       '--port', '8545',
+      '--gas-price', '1000000',  // 0.001 gwei - matches Base mainnet
       '--silent',
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
 
@@ -180,50 +180,54 @@ function createMockLendingProviderManager({ position, tradingLtv }) {
   return {
     totalPosition: position,
     bestMarkets: {
-      bestLending: {
+      bestBorrow: {
         token0: { id: 'aave:base', tradingLtv: tradingLtv.token0 },
         token1: { id: 'aave:base', tradingLtv: tradingLtv.token1 },
       },
     },
     getActiveMarketTradingLtv() {
       return {
-        token0: this.bestMarkets.bestLending.token0?.tradingLtv || null,
-        token1: this.bestMarkets.bestLending.token1?.tradingLtv || null,
+        token0: this.bestMarkets.bestBorrow.token0?.tradingLtv || null,
+        token1: this.bestMarkets.bestBorrow.token1?.tradingLtv || null,
       };
     },
     getActiveMarketTargetLtv() {
       return { token0: 0.6, token1: 0.6 };
     },
-  };
-}
-
-/**
- * Create token contracts
- */
-function createTokenContracts(wallet) {
-  const token0 = new ethers.Contract(ADDRESSES.wstETH, ERC20_ABI, wallet);
-  const token1 = new ethers.Contract(ADDRESSES.WETH, WETH_ABI, wallet);
-
-  return {
-    token0,
-    token1,
-    token0Decimals: 18,
-    token1Decimals: 18,
-    addresses: {
-      token0: ADDRESSES.wstETH,
-      token1: ADDRESSES.WETH,
+    readAggregatedPosition(context) {
+      return this.totalPosition;
     },
   };
 }
 
 /**
- * Create TokenPair
+ * Create mock TokenService
  */
-function createTokenPair() {
-  return new TokenPair(
-    { address: ADDRESSES.wstETH, symbol: 'wstETH', decimals: 18 },
-    { address: ADDRESSES.WETH, symbol: 'WETH', decimals: 18 }
-  );
+function createMockTokenService(wallet) {
+  const token0Contract = new ethers.Contract(ADDRESSES.wstETH, ERC20_ABI, wallet);
+  const token1Contract = new ethers.Contract(ADDRESSES.WETH, WETH_ABI, wallet);
+
+  const tokens = {
+    token0: { address: ADDRESSES.wstETH, symbol: 'wstETH', decimals: 18 },
+    token1: { address: ADDRESSES.WETH, symbol: 'WETH', decimals: 18 },
+  };
+
+  const contracts = {
+    token0: token0Contract,
+    token1: token1Contract,
+  };
+
+  return {
+    token0: tokens.token0,
+    token1: tokens.token1,
+    contracts,
+    get: (slot) => tokens[slot],
+    getOppositeSlot: (slot) => slot === 'token0' ? 'token1' : 'token0',
+    getAddress: (slot) => tokens[slot].address,
+    getSymbol: (slot) => tokens[slot].symbol,
+    getDecimals: (slot) => tokens[slot].decimals,
+    getContract: (slot) => contracts[slot],
+  };
 }
 
 /**
@@ -264,9 +268,9 @@ async function testLeverageWithTargetBpsWide({ wallet, dataProvider, executorAdd
   log('  Expected: Should succeed - quotes should pass filter', 'dim');
 
   try {
-    const tokenContracts = createTokenContracts(wallet);
-    const tokenPair = createTokenPair();
-    const wstethContract = tokenContracts.token0;
+    // tokenService created above
+    const tokenService = createMockTokenService(wallet);
+    const wstethContract = tokenService.getContract('token0');
 
     // Check wallet balance
     const walletBalance = await wstethContract.balanceOf(wallet.address);
@@ -303,16 +307,16 @@ async function testLeverageWithTargetBpsWide({ wallet, dataProvider, executorAdd
     // Wide floor: 2% below current price with 100bps floor
     // This should easily pass all quotes
     const meanPrice = baselinePrice * 0.98;
-    const executionFloorBps = 100;
+    const executionBps = 100;
 
-    log(`  Mean: ${meanPrice.toFixed(6)}, Floor: ${executionFloorBps}bps`, 'dim');
+    log(`  Mean: ${meanPrice.toFixed(6)}, Floor: ${executionBps}bps`, 'dim');
     log(`  Target: ${(meanPrice * 1.01).toFixed(6)} (should be below current ${baselinePrice.toFixed(6)})`, 'dim');
 
     // Execute flash loan leverage WITH targetBps
     const result = await flashLoanLeverage({
       targetSlot: 'token0',
-      tokenPair,
-      tokenContracts,
+      tokenService,
+      tokenService,
       lendingProviderManager,
       signingWallet: wallet,
       chain: 'base',
@@ -320,8 +324,8 @@ async function testLeverageWithTargetBpsWide({ wallet, dataProvider, executorAdd
       // TargetBps parameters
       slippageMethod: 'targetBps',
       meanPrice,
-      executionFloorBps,
-      action: 'TOKEN0_LEVERAGE',
+      executionBps,
+      action: 'LONG_TOKEN0',
     });
 
     // Check position after
@@ -351,9 +355,9 @@ async function testLeverageWithTargetBpsTight({ wallet, executorAddress, baselin
   log('  Expected: Should abort - no quotes meet target', 'dim');
 
   try {
-    const tokenContracts = createTokenContracts(wallet);
-    const tokenPair = createTokenPair();
-    const wstethContract = tokenContracts.token0;
+    // tokenService created above
+    const tokenService = createMockTokenService(wallet);
+    const wstethContract = tokenService.getContract('token0');
 
     const walletBalance = await wstethContract.balanceOf(wallet.address);
     if (walletBalance === 0n) {
@@ -384,23 +388,23 @@ async function testLeverageWithTargetBpsTight({ wallet, executorAddress, baselin
     // Tight floor: 1% ABOVE current price with 5bps floor
     // This should filter all quotes
     const meanPrice = baselinePrice * 1.01;
-    const executionFloorBps = 5;
+    const executionBps = 5;
 
-    log(`  Mean: ${meanPrice.toFixed(6)}, Floor: ${executionFloorBps}bps`, 'dim');
+    log(`  Mean: ${meanPrice.toFixed(6)}, Floor: ${executionBps}bps`, 'dim');
     log(`  Target: ${(meanPrice * 1.0005).toFixed(6)} (should be above current ${baselinePrice.toFixed(6)})`, 'dim');
 
     await flashLoanLeverage({
       targetSlot: 'token0',
-      tokenPair,
-      tokenContracts,
+      tokenService,
+      tokenService,
       lendingProviderManager,
       signingWallet: wallet,
       chain: 'base',
       flashLoanExecutorAddress: executorAddress,
       slippageMethod: 'targetBps',
       meanPrice,
-      executionFloorBps,
-      action: 'TOKEN0_LEVERAGE',
+      executionBps,
+      action: 'LONG_TOKEN0',
     });
 
     // If we get here, it didn't abort as expected
@@ -428,7 +432,7 @@ async function testQuoteHelperWithTargetBps({ provider, userAddress, baselinePri
   try {
     // Test with wide floor (should get quotes)
     const meanPrice = baselinePrice * 0.98;
-    const executionFloorBps = 100;
+    const executionBps = 100;
 
     log(`  Calling getOptimizedQuote with targetBps...`, 'dim');
 
@@ -448,7 +452,7 @@ async function testQuoteHelperWithTargetBps({ provider, userAddress, baselinePri
       },
       slippageMethod: 'targetBps',
       meanPrice,
-      executionFloorBps,
+      executionBps,
     });
 
     const hasQuotes = result.all && result.all.length > 0;
@@ -471,8 +475,8 @@ async function testDeleverageWithTargetBps({ wallet, dataProvider, executorAddre
   log('  Expected: Should close position using targetBps slippage', 'dim');
 
   try {
-    const tokenContracts = createTokenContracts(wallet);
-    const tokenPair = createTokenPair();
+    // tokenService created above
+    const tokenService = createMockTokenService(wallet);
 
     // Get current position
     const [aTokenBefore] = await dataProvider.getUserReserveData(ADDRESSES.wstETH, wallet.address);
@@ -508,22 +512,22 @@ async function testDeleverageWithTargetBps({ wallet, dataProvider, executorAddre
 
     // Wide floor for deleverage - swap wstETH → WETH
     const meanPrice = baselinePrice * 1.02; // Slightly above current
-    const executionFloorBps = 500; // 5% floor
+    const executionBps = 500; // 5% floor
 
-    log(`  Mean: ${meanPrice.toFixed(6)}, Floor: ${executionFloorBps}bps`, 'dim');
+    log(`  Mean: ${meanPrice.toFixed(6)}, Floor: ${executionBps}bps`, 'dim');
 
     const result = await flashLoanDeleverage({
       collateralSlot: 'token0',
-      tokenPair,
-      tokenContracts,
+      tokenService,
+      tokenService,
       lendingProviderManager,
       signingWallet: wallet,
       chain: 'base',
       flashLoanExecutorAddress: executorAddress,
       slippageMethod: 'targetBps',
       meanPrice,
-      executionFloorBps,
-      action: 'TOKEN0_DELEVERAGE',
+      executionBps,
+      action: 'CLOSE_LONG_TOKEN0',
     });
 
     // Check position after
@@ -564,10 +568,10 @@ async function testExecuteSwapWithTargetBps({ wallet, baselinePrice }) {
 
     const swapAmount = ethers.parseEther('0.0001');
     const meanPrice = baselinePrice * 0.98; // 2% below current
-    const executionFloorBps = 100; // 1% floor
+    const executionBps = 100; // 1% floor
 
     log(`  Swapping ${ethers.formatEther(swapAmount)} WETH → wstETH with targetBps`, 'dim');
-    log(`  Mean: ${meanPrice.toFixed(6)}, Floor: ${executionFloorBps}bps`, 'dim');
+    log(`  Mean: ${meanPrice.toFixed(6)}, Floor: ${executionBps}bps`, 'dim');
 
     const result = await executeSwap(
       'base',
@@ -589,8 +593,8 @@ async function testExecuteSwapWithTargetBps({ wallet, baselinePrice }) {
         // TargetBps parameters (passed via meta)
         slippageMethod: 'targetBps',
         meanPrice,
-        executionFloorBps,
-        action: 'TOKEN0_LEVERAGE',
+        executionBps,
+        action: 'LONG_TOKEN0',
       }
     );
 
@@ -657,6 +661,15 @@ async function main() {
     const wallet = loadWallet(provider, walletIndex);
     log(`  Wallet: ${wallet.address}`, 'green');
 
+    // Fund wallet on fork (ensures enough ETH for gas)
+    if (!useMainnet) {
+      await provider.send('anvil_setBalance', [
+        wallet.address,
+        '0x8AC7230489E80000', // 10 ETH
+      ]);
+      log(`  Funded wallet with 10 ETH on fork`, 'dim');
+    }
+
     // Check balances
     logStep(2, 'Checking balances...');
     const wethContract = new ethers.Contract(ADDRESSES.WETH, ERC20_ABI, provider);
@@ -698,9 +711,10 @@ async function main() {
       });
 
       // Get calldata from rawQuote - different adapters store it differently
+      const bestRawQuote = quote.best.rawQuote;
       const calldata = quote.best.calldata
-        || quote.best.rawQuote?.data
-        || quote.best.rawQuote?.transaction?.data;
+        || bestRawQuote?.data
+        || bestRawQuote?.transaction?.data;
 
       if (!calldata) {
         throw new Error(`No calldata in quote from ${quote.best.protocol}`);
@@ -708,10 +722,16 @@ async function main() {
 
       const wethContractSigner = new ethers.Contract(ADDRESSES.WETH, WETH_ABI, wallet);
       await (await wethContractSigner.approve(quote.best.routerAddress, swapAmount)).wait();
+      // Estimate gas with buffer for safety
+      const estimatedGas = await wallet.estimateGas({
+        to: quote.best.routerAddress,
+        data: calldata,
+      });
+      const gasLimit = (estimatedGas * 150n) / 100n; // 50% buffer
       await (await wallet.sendTransaction({
         to: quote.best.routerAddress,
         data: calldata,
-        gasLimit: 500000,
+        gasLimit,
       })).wait();
 
       const newWstethBalance = await wstethContract.balanceOf(wallet.address);

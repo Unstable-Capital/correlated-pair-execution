@@ -10,7 +10,7 @@
  * Does NOT handle:
  * - Data fetching (that's done by subscribers/pollers)
  * - Data aggregation (that's done by Aggregator)
- * - Signal calculation (that's done by SignalEngine)
+ * - Signal calculation (that's done by PositionStateMachine)
  */
 
 import fs from 'fs';
@@ -21,7 +21,8 @@ export class DataStore {
    * @param {Object} config
    * @param {string} config.swapFilePath - Path to swap history file
    * @param {string} config.lidoFilePath - Path to Lido history file
-   * @param {number} config.timeWindowDays - Days of data to retain in memory
+   * @param {number} [config.timeWindowDays] - Days of data to retain (time-based mode)
+   * @param {number} [config.windowBlocks] - Number of blocks to retain (block-based mode)
    */
   constructor(config) {
     if (!config.swapFilePath) {
@@ -30,16 +31,19 @@ export class DataStore {
     if (!config.lidoFilePath) {
       throw new Error('[DataStore] config.lidoFilePath is required');
     }
-    if (!config.timeWindowDays || config.timeWindowDays <= 0) {
-      throw new Error('[DataStore] config.timeWindowDays must be positive');
+    if (!config.timeWindowDays && !config.windowBlocks) {
+      throw new Error('[DataStore] Either config.timeWindowDays or config.windowBlocks is required');
     }
 
     this.swapFilePath = config.swapFilePath;
     this.lidoFilePath = config.lidoFilePath;
     this.timeWindowDays = config.timeWindowDays;
+    this.windowBlocks = config.windowBlocks;
 
     this.swaps = [];
     this.lido = [];
+    this.latestBlockNumber = null;      // For swap block-based trimming
+    this.latestLidoBlockNumber = null;  // For Lido block-based trimming
   }
 
   /**
@@ -51,8 +55,18 @@ export class DataStore {
     this.swaps = swaps.map(s => this.normalizeSwap(s));
     this.lido = lido.map(r => this.normalizeLido(r));
 
-    this.trimOld(this.swaps);
-    this.trimOld(this.lido);
+    // Track latest block for block-based trimming
+    if (this.windowBlocks) {
+      if (this.swaps.length > 0) {
+        this.latestBlockNumber = Math.max(...this.swaps.map(s => s.blockNumber).filter(Boolean));
+      }
+      if (this.lido.length > 0) {
+        this.latestLidoBlockNumber = Math.max(...this.lido.map(r => r.blockNumber).filter(Boolean));
+      }
+    }
+
+    this.trimSwaps();
+    this.trimLido();
 
     console.log(`[DataStore] Initialized with ${this.swaps.length} swaps and ${this.lido.length} Lido records`);
   }
@@ -80,6 +94,11 @@ export class DataStore {
       const sqrtPrice = Number(swap.sqrtPriceX96);
       const sqrtRatio = sqrtPrice / Math.pow(2, 96);
       normalized.midPrice = Math.pow(sqrtRatio, 2);
+
+      // Validate calculated midPrice
+      if (!Number.isFinite(normalized.midPrice)) {
+        throw new Error(`[DataStore] Invalid midPrice calculated from sqrtPriceX96=${swap.sqrtPriceX96}`);
+      }
     }
 
     return normalized;
@@ -88,27 +107,61 @@ export class DataStore {
   /**
    * Normalize a Lido record.
    * @param {Object} record - Raw Lido record
-   * @returns {Object} - Normalized Lido record
+   * @returns {Object} - Normalized Lido record with timestamp, blockNumber, and lidoPrice
    */
   normalizeLido(record) {
+    // GraphQL returns blockTime, but we also support timestamp for compatibility
+    const timestamp = Number(record.blockTime || record.timestamp);
+
+    // GraphQL returns block, normalize to blockNumber
+    const blockNumber = record.block !== undefined
+      ? Number(record.block)
+      : (record.blockNumber !== undefined ? Number(record.blockNumber) : undefined);
+
+    const totalPooledEther = Number(record.totalPooledEther);
+    const totalShares = Number(record.totalShares);
+
+    // Calculate or use provided lidoPrice
+    let lidoPrice;
+    if (record.lidoPrice !== undefined) {
+      lidoPrice = Number(record.lidoPrice);
+    } else {
+      // Validate denominator before division
+      if (!totalPooledEther || totalPooledEther === 0) {
+        throw new Error(`[DataStore] Cannot normalize Lido record: totalPooledEther is ${totalPooledEther}`);
+      }
+      lidoPrice = totalShares / totalPooledEther;
+    }
+
+    // Validate numeric results
+    if (!Number.isFinite(lidoPrice)) {
+      throw new Error(`[DataStore] Invalid lidoPrice calculated: ${lidoPrice}`);
+    }
+
     return {
-      timestamp: Number(record.timestamp),
-      totalPooledEther: Number(record.totalPooledEther),
-      totalShares: Number(record.totalShares),
-      lidoPrice: record.lidoPrice !== undefined
-        ? Number(record.lidoPrice)
-        : (record.totalPooledEther ? Number(record.totalShares) / Number(record.totalPooledEther) : 0),
+      timestamp,
+      blockNumber,
+      totalPooledEther,
+      totalShares,
+      lidoPrice,
     };
   }
 
   /**
    * Append a new swap to memory and persist to file.
    * @param {Object} swap - New swap
+   * @returns {Object} - Normalized swap
    */
   async appendSwap(swap) {
     const normalized = this.normalizeSwap(swap);
     this.swaps.push(normalized);
-    this.trimOld(this.swaps);
+
+    // Update latest block for block-based trimming
+    if (this.windowBlocks && normalized.blockNumber) {
+      this.latestBlockNumber = Math.max(this.latestBlockNumber || 0, normalized.blockNumber);
+    }
+
+    this.trimSwaps();
 
     await fs.promises.appendFile(
       this.swapFilePath,
@@ -117,6 +170,8 @@ export class DataStore {
     );
 
     console.log(`[DataStore] Appended swap @${normalized.timestamp}, n=${this.swaps.length}`);
+
+    return normalized;
   }
 
   /**
@@ -126,7 +181,13 @@ export class DataStore {
   async appendLido(record) {
     const normalized = this.normalizeLido(record);
     this.lido.push(normalized);
-    this.trimOld(this.lido);
+
+    // Update latest block for block-based trimming
+    if (this.windowBlocks && normalized.blockNumber) {
+      this.latestLidoBlockNumber = Math.max(this.latestLidoBlockNumber || 0, normalized.blockNumber);
+    }
+
+    this.trimLido();
 
     await fs.promises.appendFile(
       this.lidoFilePath,
@@ -138,10 +199,58 @@ export class DataStore {
   }
 
   /**
-   * Trim records older than the configured window.
+   * Trim swaps based on configured window (block-based or time-based).
+   * No fallback: if windowBlocks is set but no block info yet, skip trimming.
+   */
+  trimSwaps() {
+    if (this.windowBlocks) {
+      // Block-based trimming only — no fallback to time-based
+      if (!this.latestBlockNumber) {
+        return; // No block info yet, skip trimming
+      }
+      const cutoffBlock = this.latestBlockNumber - this.windowBlocks;
+      const firstInRange = this.swaps.findIndex(r => r.blockNumber >= cutoffBlock);
+      if (firstInRange > 0) {
+        this.swaps.splice(0, firstInRange);
+      }
+      return;
+    }
+
+    // Time-based trimming (only if windowBlocks not configured)
+    if (this.timeWindowDays) {
+      this.trimByTime(this.swaps);
+    }
+  }
+
+  /**
+   * Trim Lido records based on configured window (block-based or time-based).
+   * No fallback: if windowBlocks is set but no block info yet, skip trimming.
+   */
+  trimLido() {
+    if (this.windowBlocks) {
+      // Block-based trimming only — no fallback to time-based
+      if (!this.latestLidoBlockNumber) {
+        return; // No block info yet, skip trimming
+      }
+      const cutoffBlock = this.latestLidoBlockNumber - this.windowBlocks;
+      const firstInRange = this.lido.findIndex(r => r.blockNumber >= cutoffBlock);
+      if (firstInRange > 0) {
+        this.lido.splice(0, firstInRange);
+      }
+      return;
+    }
+
+    // Time-based trimming (only if windowBlocks not configured)
+    if (this.timeWindowDays) {
+      this.trimByTime(this.lido);
+    }
+  }
+
+  /**
+   * Trim records older than the configured time window.
    * @param {Array<Object>} data - Array to trim (modified in place)
    */
-  trimOld(data) {
+  trimByTime(data) {
     const windowSecs = this.timeWindowDays * 24 * 3600;
     const cutoff = Math.floor(Date.now() / 1000) - windowSecs;
     const firstInRange = data.findIndex(r => r.timestamp >= cutoff);

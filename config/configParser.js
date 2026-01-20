@@ -1,0 +1,672 @@
+/**
+ * Configuration parsing and validation for CLI and CSV inputs.
+ * Extracts, validates, and normalizes configuration for trading pairs.
+ */
+
+import path from "path";
+import fs from "fs";
+import os from "os";
+import { JsonRpcProvider, Wallet } from "ethers";
+import { rpcUrl, wsUrl, uniswapSubgraphUrl } from "./urls.js";
+import { address } from "./addresses.js";
+import { wrapProviderSend } from "../services/rateLimiter.js";
+import { parseWalletsFromEnv } from "../services/wallets.js";
+
+// ---- Required keys and CSV header mapping ----
+export const REQUIRED_KEYS = [
+  'chain','token0','token1','poolAddress','timeWindowDays','highPercentile','lowPercentile','binSize','walletIndex',
+  'requireLido','safetyMarginPercent','roundingMarginPercent','targetNumTrades','approveToken','rollingRateLimitPeriodSec','rollingRateLimitNumRequest','logFile','flashLoan','estimateGas'
+];
+
+// All config keys including optional ones (for CSV output)
+export const ALL_CONFIG_KEYS = [
+  ...REQUIRED_KEYS,
+  'thresholdMethod', 'signalBps', 'slippageMethod', 'executionSignalBpsDiff', 'strategyType', 'windowBlocks', 'manualSignal', 'skipOutlierRemoval'
+];
+
+// Valid flash loan options
+export const VALID_FLASH_LOAN_OPTIONS = ['token0', 'token1', 'both', 'none'];
+
+// Valid slippage method options (for swap execution)
+export const VALID_SLIPPAGE_METHODS = ['adaptive', 'targetBps'];
+
+// Valid threshold method options (for signal generation)
+export const VALID_THRESHOLD_METHODS = ['percentile', 'bps'];
+
+// Valid strategy type options
+export const VALID_STRATEGY_TYPES = ['minuteBin', 'blockLastPrice'];
+
+// ---- CSV utilities / parsers ----
+function parseBool(value, fieldName) {
+  const v = String(value).trim().toLowerCase();
+  if (v === 'true') return true;
+  if (v === 'false') return false;
+  console.error(`[Main] ${fieldName} must be either true or false (got: ${value})`);
+  process.exit(1);
+}
+
+function parseCsvLine(line) {
+  const out = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (i + 1 < line.length && line[i + 1] === '"') { cur += '"'; i++; } else { inQuotes = false; }
+      } else { cur += ch; }
+    } else {
+      if (ch === ',') { out.push(cur); cur = ''; }
+      else if (ch === '"') { inQuotes = true; }
+      else { cur += ch; }
+    }
+  }
+  out.push(cur);
+  return out.map(s => s.trim());
+}
+
+// Convert CSV file into the provided config arrays (parse only; validation is in parseConfig)
+function csvToConfig(config, csvPath) {
+  const full = path.resolve(process.cwd(), csvPath || 'config.csv');
+  if (!fs.existsSync(full)) {
+    console.error(`[Main] --config-csv enabled but file not found: ${full}`);
+    process.exit(1);
+  }
+  const content = fs.readFileSync(full, 'utf8');
+  const lines = content.split(/\r?\n/).filter(l => l.trim() !== '');
+  if (lines.length === 0) { console.error('[Main] config.csv is empty'); process.exit(1); }
+  const header = parseCsvLine(lines[0]).map(h => h.trim());
+  const rows = lines.slice(1).map(parseCsvLine);
+  // Normalize row widths
+  const width = header.length;
+  for (const r of rows) { if (r.length !== width) { console.error('[Main] config.csv rows must match header width'); process.exit(1); } }
+
+  // Supported columns map to CLI names
+  const colIdx = Object.fromEntries(header.map((h, i) => [h, i]));
+  function col(name) {
+    const idx = (colIdx[name] ?? -1);
+    if (idx === -1) {
+      console.error(`[Main] config.csv missing required column: ${name}`);
+      process.exit(1);
+    }
+    return idx;
+  }
+
+  // push directly into provided config arrays (mirrors CLI route)
+  for (let rowIdx = 0; rowIdx < rows.length; rowIdx++) {
+    const r = rows[rowIdx];
+    config.chain.push(r[col('chain')]);
+    config.token0.push(r[col('token0')]);
+    config.token1.push(r[col('token1')]);
+    config.poolAddress.push(r[col('poolAddress')]);
+    // timeWindowDays is optional when windowBlocks is set
+    const rawTimeWindow = r[col('timeWindowDays')]?.trim();
+    config.timeWindowDays.push(rawTimeWindow ? Number(rawTimeWindow) : null);
+    config.highPercentile.push(Number(r[col('highPercentile')]));
+    config.lowPercentile.push(Number(r[col('lowPercentile')]));
+    config.binSize.push(Number(r[col('binSize')]));
+    config.walletIndex.push(Number(r[col('walletIndex')]));
+    try { config.requireLido.push(parseBool(r[col('requireLido')], 'requireLido')); } catch { console.error(`[Main] Invalid boolean at row ${rowIdx + 2} for require-lido`); process.exit(1); }
+    config.safetyMarginPercent.push(Number(r[col('safetyMarginPercent')]));
+    config.roundingMarginPercent.push(Number(r[col('roundingMarginPercent')]));
+    config.targetNumTrades.push(Number(r[col('targetNumTrades')]));
+    try { config.approveToken.push(parseBool(r[col('approveToken')], 'approveToken')); } catch { console.error(`[Main] Invalid boolean at row ${rowIdx + 2} for approve-token`); process.exit(1); }
+    config.rollingRateLimitPeriodSec.push(Number(r[col('rollingRateLimitPeriodSec')]));
+    config.rollingRateLimitNumRequest.push(Number(r[col('rollingRateLimitNumRequest')]));
+    try { config.logFile.push(parseBool(r[col('logFile')], 'logFile')); } catch { console.error(`[Main] Invalid boolean at row ${rowIdx + 2} for log-file`); process.exit(1); }
+    // Parse flashLoan (token0/token1/both/none)
+    const rawFlashLoan = r[col('flashLoan')];
+    if (rawFlashLoan == null) {
+      console.error(`[Main] Missing flashLoan at row ${rowIdx + 2}: must be token0/token1/both/none`);
+      process.exit(1);
+    }
+    const flashLoanVal = rawFlashLoan.toLowerCase().trim();
+    if (!VALID_FLASH_LOAN_OPTIONS.includes(flashLoanVal)) {
+      console.error(`[Main] Invalid flashLoan '${flashLoanVal}' at row ${rowIdx + 2}: must be token0/token1/both/none`);
+      process.exit(1);
+    }
+    config.flashLoan.push(flashLoanVal);
+
+    // Parse estimateGas (required - defaults to false, meaning use fixed gas limits)
+    const rawEstimateGas = r[col('estimateGas')];
+    if (rawEstimateGas == null) {
+      config.estimateGas.push(false);
+    } else {
+      try {
+        config.estimateGas.push(parseBool(rawEstimateGas, 'estimateGas'));
+      } catch {
+        console.error(`[Main] Invalid boolean at row ${rowIdx + 2} for estimateGas`);
+        process.exit(1);
+      }
+    }
+
+    // Parse thresholdMethod (optional - defaults to 'percentile')
+    const thresholdMethodCol = colIdx['thresholdMethod'];
+    if (thresholdMethodCol !== undefined && thresholdMethodCol !== -1) {
+      const rawThresholdMethod = r[thresholdMethodCol]?.toLowerCase().trim() || 'percentile';
+      if (!VALID_THRESHOLD_METHODS.includes(rawThresholdMethod)) {
+        console.error(`[Main] Invalid thresholdMethod '${rawThresholdMethod}' at row ${rowIdx + 2}: must be percentile/bps`);
+        process.exit(1);
+      }
+      config.thresholdMethod.push(rawThresholdMethod);
+    } else {
+      config.thresholdMethod.push('percentile');
+    }
+
+    // Parse signalBps (optional - required only for thresholdMethod='bps')
+    const signalBpsCol = colIdx['signalBps'];
+    if (signalBpsCol !== undefined && signalBpsCol !== -1) {
+      const rawSignalBps = r[signalBpsCol]?.trim();
+      config.signalBps.push(rawSignalBps ? Number(rawSignalBps) : null);
+    } else {
+      config.signalBps.push(null);
+    }
+
+    // Parse slippageMethod (optional - defaults to 'adaptive')
+    const slippageMethodCol = colIdx['slippageMethod'];
+    if (slippageMethodCol !== undefined && slippageMethodCol !== -1) {
+      const rawSlippageMethod = r[slippageMethodCol]?.trim() || 'adaptive';
+      if (!VALID_SLIPPAGE_METHODS.includes(rawSlippageMethod)) {
+        console.error(`[Main] Invalid slippageMethod '${rawSlippageMethod}' at row ${rowIdx + 2}: must be adaptive/targetBps`);
+        process.exit(1);
+      }
+      config.slippageMethod.push(rawSlippageMethod);
+    } else {
+      config.slippageMethod.push('adaptive');
+    }
+
+    // Parse executionSignalBpsDiff (optional - required only for slippageMethod='targetBps')
+    const executionBpsDiffCol = colIdx['executionSignalBpsDiff'];
+    if (executionBpsDiffCol !== undefined && executionBpsDiffCol !== -1) {
+      const rawExecutionBpsDiff = r[executionBpsDiffCol]?.trim();
+      config.executionSignalBpsDiff.push(rawExecutionBpsDiff !== '' ? Number(rawExecutionBpsDiff) : null);
+    } else {
+      config.executionSignalBpsDiff.push(null);
+    }
+
+    // Parse strategyType (optional - defaults to 'minuteBin')
+    const strategyTypeCol = colIdx['strategyType'];
+    if (strategyTypeCol !== undefined && strategyTypeCol !== -1) {
+      const rawStrategyType = r[strategyTypeCol]?.trim() || 'minuteBin';
+      if (!VALID_STRATEGY_TYPES.includes(rawStrategyType)) {
+        console.error(`[Main] Invalid strategyType '${rawStrategyType}' at row ${rowIdx + 2}: must be minuteBin/blockLastPrice`);
+        process.exit(1);
+      }
+      config.strategyType.push(rawStrategyType);
+    } else {
+      config.strategyType.push('minuteBin');
+    }
+
+    // Parse windowBlocks (optional - required only for blockLastPrice strategy)
+    const windowBlocksCol = colIdx['windowBlocks'];
+    if (windowBlocksCol !== undefined && windowBlocksCol !== -1) {
+      const rawWindowBlocks = r[windowBlocksCol]?.trim();
+      config.windowBlocks.push(rawWindowBlocks ? Number(rawWindowBlocks) : null);
+    } else {
+      config.windowBlocks.push(null);
+    }
+
+    // Parse manualSignal (optional - defaults to false)
+    const manualSignalCol = colIdx['manualSignal'];
+    if (manualSignalCol !== undefined && manualSignalCol !== -1) {
+      const rawManualSignal = r[manualSignalCol]?.trim().toLowerCase();
+      config.manualSignal.push(rawManualSignal === 'true');
+    } else {
+      config.manualSignal.push(false);
+    }
+
+    // Parse skipOutlierRemoval (optional - defaults to false)
+    const skipOutlierRemovalCol = colIdx['skipOutlierRemoval'];
+    if (skipOutlierRemovalCol !== undefined && skipOutlierRemovalCol !== -1) {
+      const rawSkipOutlierRemoval = r[skipOutlierRemovalCol]?.trim().toLowerCase();
+      config.skipOutlierRemoval.push(rawSkipOutlierRemoval === 'true');
+    } else {
+      config.skipOutlierRemoval.push(false);
+    }
+  }
+}
+
+/**
+ * Convert config arrays to CSV string for persistence.
+ * Includes all config keys (required and optional) for complete reproducibility.
+ * @param {object} resolved - The resolved configuration object with arrays
+ * @returns {string} CSV formatted string
+ */
+export function configToCsv(resolved) {
+  const header = ALL_CONFIG_KEYS;
+  const lines = [header.join(',')];
+  const n = resolved.chain.length;
+  for (let i = 0; i < n; i++) {
+    const row = ALL_CONFIG_KEYS.map(k => {
+      const val = resolved[k]?.[i];
+      return val != null ? String(val) : '';
+    });
+    lines.push(row.join(','));
+  }
+  return lines.join(os.EOL) + os.EOL;
+}
+
+/**
+ * Parse and validate command-line arguments or CSV configuration.
+ * @returns {object} Validated configuration object with arrays for each setting
+ */
+export function parseConfig() {
+  const args = process.argv.slice(2);
+  const config = {
+    chain: [], token0: [], token1: [], poolAddress: [],
+    timeWindowDays: [], highPercentile: [], lowPercentile: [], binSize: [], walletIndex: [],
+    requireLido: [], safetyMarginPercent: [], roundingMarginPercent: [], targetNumTrades: [],
+    approveToken: [], rollingRateLimitPeriodSec: [], rollingRateLimitNumRequest: [], logFile: [],
+    flashLoan: [], estimateGas: [],
+    // Threshold configuration (for signal generation - defaults to percentile mode)
+    thresholdMethod: [], signalBps: [],
+    // Slippage configuration (for swap execution - defaults to adaptive mode)
+    slippageMethod: [], executionSignalBpsDiff: [],
+    // Strategy configuration (optional - defaults to minuteBin)
+    strategyType: [], windowBlocks: [],
+    // Manual signal mode (optional - defaults to false, meaning auto signals)
+    manualSignal: [],
+    // Skip outlier removal in mean calculation (optional - defaults to false)
+    skipOutlierRemoval: [],
+    // read config from CSV file (global)
+    configCsv: false,
+    configCsvPath: 'config.csv',
+    // derived values
+    provider: [], wallet: [],
+  };
+
+  for (let i = 0; i < args.length; i++) {
+    switch (args[i]) {
+      case '--config-csv':
+        config.configCsv = true;
+        // Optional custom path: --config-csv <path>
+        if (args[i + 1] && !args[i + 1].startsWith('--')) { config.configCsvPath = args[++i]; }
+        break;
+      case '--chain':
+        config.chain.push(args[++i]);
+        break;
+      case '--token0':
+        config.token0.push(args[++i]);
+        break;
+      case '--token1':
+        config.token1.push(args[++i]);
+        break;
+      case '--require-lido':
+        {
+          const v = args[++i];
+          config.requireLido.push(parseBool(v, '--require-lido'));
+        }
+        break;
+      case '--pool-address':
+    config.poolAddress.push(args[++i]);
+        break;
+      case '--time-window-days':
+        config.timeWindowDays.push(Number(args[++i]));
+        break;
+      case '--high-percentile':
+        config.highPercentile.push(Number(args[++i]));
+        break;
+      case '--low-percentile':
+        config.lowPercentile.push(Number(args[++i]));
+        break;
+      case '--safety-margin-percent':
+        config.safetyMarginPercent.push(Number(args[++i]));
+        break;
+      case '--rounding-margin-percent':
+        config.roundingMarginPercent.push(Number(args[++i]));
+        break;
+      case '--target-num-trades':
+        config.targetNumTrades.push(Number(args[++i]));
+        break;
+      case '--approve-token':
+        {
+          const v = args[++i];
+          config.approveToken.push(parseBool(v, '--approve-token'));
+        }
+        break;
+      case '--rolling-rate-limit-period-sec':
+        config.rollingRateLimitPeriodSec.push(Number(args[++i]));
+        break;
+      case '--rolling-rate-limit-num-request':
+        config.rollingRateLimitNumRequest.push(Number(args[++i]));
+        break;
+      case '--bin-size':
+        config.binSize.push(Number(args[++i]));
+        break;
+      case '--log-file':
+        {
+          const v = args[++i];
+          config.logFile.push(parseBool(v, '--log-file'));
+        }
+        break;
+      case '--flash-loan':
+        {
+          const v = args[++i].toLowerCase().trim();
+          if (!VALID_FLASH_LOAN_OPTIONS.includes(v)) {
+            console.error(`[Main] Invalid --flash-loan value: must be token0/token1/both/none`);
+            process.exit(1);
+          }
+          config.flashLoan.push(v);
+        }
+        break;
+      case '--estimate-gas':
+        {
+          const v = args[++i];
+          config.estimateGas.push(parseBool(v, '--estimate-gas'));
+        }
+        break;
+      case '--wallet-index':
+        config.walletIndex.push(Number(args[++i]));
+        break;
+      case '--threshold-method':
+        {
+          const v = args[++i].toLowerCase().trim();
+          if (!VALID_THRESHOLD_METHODS.includes(v)) {
+            console.error(`[Main] Invalid --threshold-method value: must be percentile/bps`);
+            process.exit(1);
+          }
+          config.thresholdMethod.push(v);
+        }
+        break;
+      case '--signal-bps':
+        config.signalBps.push(Number(args[++i]));
+        break;
+      case '--slippage-method':
+        {
+          const v = args[++i].toLowerCase().trim();
+          if (!VALID_SLIPPAGE_METHODS.includes(v)) {
+            console.error(`[Main] Invalid --slippage-method value: must be adaptive/targetBps`);
+            process.exit(1);
+          }
+          config.slippageMethod.push(v);
+        }
+        break;
+      case '--execution-signal-bps-diff':
+        config.executionSignalBpsDiff.push(Number(args[++i]));
+        break;
+      case '--strategy-type':
+        {
+          const v = args[++i].toLowerCase().trim();
+          if (!VALID_STRATEGY_TYPES.includes(v)) {
+            console.error(`[Main] Invalid --strategy-type value: must be minuteBin/blockLastPrice`);
+            process.exit(1);
+          }
+          config.strategyType.push(v);
+        }
+        break;
+      case '--window-blocks':
+        config.windowBlocks.push(Number(args[++i]));
+        break;
+      case '--manual-signal':
+        {
+          const v = args[++i];
+          config.manualSignal.push(parseBool(v, '--manual-signal'));
+        }
+        break;
+      case '--help':
+        console.log(`
+Usage: node index.js [options]
+
+Options:
+  --chain <chain>                               Chain to use (repeat per pair)
+  --token0 <address>                            First token address (repeat per pair)
+  --token1 <address>                            Second token address (repeat per pair)
+  --pool-address <address>                      Uniswap pool address (repeat per pair)
+  --time-window-days <days>                     Time window for signal calculation (repeat per pair)
+  --high-percentile <number>                    High percentile threshold (repeat per pair)
+  --low-percentile <number>                     Lower percentile threshold (repeat per pair)
+  --safety-margin-percent <percent>             Safety buffer below liquidation LTV (repeat per pair)
+  --rounding-margin-percent <percent>           Rounding buffer below collateral LTV (repeat per pair)
+  --target-num-trades <int>                     Leverage cycles to derive target LTV (repeat per pair)
+  --approve-token <true|false>                  Approve per-swap (repeat per pair)
+  --require-lido <true|false>                   Require Lido functionality (repeat per pair)
+  --rolling-rate-limit-period-sec <sec>         RPC limiter window (repeat per pair; must all match)
+  --rolling-rate-limit-num-request <n>          RPC limiter max requests (repeat per pair; must all match)
+  --bin-size <sec>                              Bin size in seconds (repeat per pair)
+  --wallet-index <int>                          Wallet index from WALLETS_JSON (repeat per pair)
+  --log-file <true|false>                       Enable per-pair log file (repeat per pair)
+  --flash-loan <token0|token1|both|none>        Flash loan mode for leverage/deleverage (repeat per pair)
+  --estimate-gas <true|false>                   Use gas estimation RPC calls (repeat per pair, default: false - uses fixed limits)
+  --threshold-method <percentile|bps>           Signal threshold calculation method (repeat per pair, default: percentile)
+  --signal-bps <number>                         BPS deviation from mean for signal thresholds (repeat per pair, required for threshold-method=bps)
+  --slippage-method <adaptive|targetBps>        Swap slippage calculation method (repeat per pair, default: adaptive)
+  --execution-signal-bps-diff <number>          BPS adjustment from signal price (repeat per pair, required for slippage-method=targetBps)
+                                                Positive=stricter, Negative=looser, Zero=at signal price
+  --strategy-type <minuteBin|blockLastPrice>    Aggregation strategy (repeat per pair, default: minuteBin)
+  --window-blocks <number>                      Number of blocks for lookback (repeat per pair, required for blockLastPrice)
+  --manual-signal <true|false>                  Start in manual signal mode (repeat per pair, default: false)
+  --config-csv [path]          Read pairs from CSV (default: ./config.csv); no other args allowed
+  --help                       Show this help message
+
+Environment Variables:
+  DRY_RUN=true                 Compute signals but skip execution
+  SINGLE_CYCLE=true            Run one signal cycle and exit
+  DURATION_SECONDS=N           Auto-stop after N seconds
+
+Examples:
+  # Base WETH/wstETH pair (mirrors config.csv values)
+  node index.js --chain base --wallet-index 0 --token0 0x4200000000000000000000000000000000000006 --token1 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --time-window-days 7 --high-percentile 85 --low-percentile 15 --bin-size 120 --require-lido true --safety-margin-percent 1.5 --rounding-margin-percent 0.1 --target-num-trades 10 --approve-token false --rolling-rate-limit-period-sec 1 --rolling-rate-limit-num-request 15 --log-file true --flash-loan both
+
+  # Arbitrum USDC/USDT pair (mirrors config.csv values, no Lido)
+  node index.js --chain arbitrum --wallet-index 0 --token0 0xaf88d065e77c8cC2239327C5EDb3A432268e5831 --token1 0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9 --pool-address 0xbE3aD6a5669Dc0B8b12FeBC03608860C31E2eef6 --time-window-days 7 --high-percentile 85 --low-percentile 15 --bin-size 120 --require-lido false --safety-margin-percent 1.5 --rounding-margin-percent 0.1 --target-num-trades 10 --approve-token false --rolling-rate-limit-period-sec 1 --rolling-rate-limit-num-request 15 --log-file true --flash-loan none
+
+  # Two pairs, same wallet different chains
+  node index.js --chain arbitrum --wallet-index 0 --token0 0xaf88d065e77c8cC2239327C5EDb3A432268e5831 --token1 0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9 --pool-address 0xbE3aD6a5669Dc0B8b12FeBC03608860C31E2eef6 --time-window-days 7 --high-percentile 85 --low-percentile 15 --bin-size 120 --require-lido false --safety-margin-percent 1.5 --rounding-margin-percent 0.1 --target-num-trades 10 --approve-token false --rolling-rate-limit-period-sec 1 --rolling-rate-limit-num-request 15 --log-file true --flash-loan none \\
+                --chain base     --wallet-index 0 --token0 0x4200000000000000000000000000000000000006 --token1 0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452 --pool-address 0x20E068D76f9E90b90604500B84c7e19dCB923e7e --time-window-days 7 --high-percentile 85 --low-percentile 15 --bin-size 120 --require-lido true --safety-margin-percent 1.5 --rounding-margin-percent 0.1 --target-num-trades 10 --approve-token false --rolling-rate-limit-period-sec 1 --rolling-rate-limit-num-request 15 --log-file true --flash-loan both
+        `);
+        process.exit(0);
+    }
+  }
+
+  // Validate required arguments
+  if (config.configCsv) {
+    // Guard: no other args should be provided with --config-csv
+    const otherProvided = REQUIRED_KEYS.some(k => Array.isArray(config[k]) && config[k].length > 0);
+    if (otherProvided) {
+      console.error('Error: When using --config-csv, no other configuration flags may be provided.');
+      process.exit(1);
+    }
+    csvToConfig(config, config.configCsvPath);
+  }
+
+  // Common required arrays check (applies to both CLI and CSV)
+  const commonLength = config[REQUIRED_KEYS[0]].length;
+  for (const k of REQUIRED_KEYS) {
+    const arr = config[k];
+    if (!Array.isArray(arr) || arr.length === 0) {
+      console.error(`Error: --${k} is required and must be provided per pair`); process.exit(1);
+    }
+    if (arr.length !== commonLength) {
+      console.error('Error: All repeated arguments must have the same number of entries'); process.exit(1);
+    }
+  }
+
+  // Numeric and boolean validations
+  function ensureAll(arr, pred, msg) { if (!arr.every(pred)) { console.error(msg); process.exit(1); } }
+  // timeWindowDays validation is deferred - checked per-pair after windowBlocks is filled
+  ensureAll(config.highPercentile, v => Number.isFinite(v), 'Error: high-percentile must be numbers');
+  ensureAll(config.lowPercentile, v => Number.isFinite(v), 'Error: low-percentile must be numbers');
+  ensureAll(config.binSize, v => Number.isFinite(v) && v > 0, 'Error: bin-size must be positive numbers');
+  ensureAll(config.walletIndex, v => Number.isInteger(v) && v >= 0, 'Error: wallet-index must be non-negative integers');
+  ensureAll(config.safetyMarginPercent, v => Number.isFinite(v), 'Error: safety-margin must be numbers');
+  ensureAll(config.roundingMarginPercent, v => Number.isFinite(v), 'Error: rounding-margin must be numbers');
+  ensureAll(config.targetNumTrades, v => Number.isInteger(v) && v > 0, 'Error: target-num-trades must be positive integers');
+  ensureAll(config.rollingRateLimitPeriodSec, v => Number.isFinite(v) && v > 0, 'Error: rolling-rate-limit-period must be positive numbers');
+  ensureAll(config.rollingRateLimitNumRequest, v => Number.isInteger(v) && v > 0, 'Error: rolling-rate-limit-num-request must be positive integers');
+  ensureAll(config.requireLido, v => typeof v === 'boolean', 'Error: require-lido must be true/false');
+  ensureAll(config.approveToken, v => typeof v === 'boolean', 'Error: approve-token must be true/false');
+  ensureAll(config.logFile, v => typeof v === 'boolean', 'Error: log-file must be true/false');
+  ensureAll(config.flashLoan, v => VALID_FLASH_LOAN_OPTIONS.includes(v), 'Error: flash-loan must be token0/token1/both/none');
+
+  // Fill in defaults for estimateGas (defaults to false - use fixed gas limits)
+  while (config.estimateGas.length < commonLength) {
+    config.estimateGas.push(false);
+  }
+  ensureAll(config.estimateGas, v => typeof v === 'boolean', 'Error: estimate-gas must be true/false');
+
+  // Enforce estimateGas identical across pairs (like rate limiter settings)
+  if (!config.estimateGas.every(v => v === config.estimateGas[0])) {
+    console.error('Error: estimate-gas must be identical across all pairs');
+    process.exit(1);
+  }
+
+  // Fill in defaults for optional threshold configuration (for CLI mode without explicit values)
+  while (config.thresholdMethod.length < commonLength) {
+    config.thresholdMethod.push('percentile');
+  }
+  while (config.signalBps.length < commonLength) {
+    config.signalBps.push(null);
+  }
+
+  // Fill in defaults for optional slippage configuration (for CLI mode without explicit values)
+  while (config.slippageMethod.length < commonLength) {
+    config.slippageMethod.push('adaptive');
+  }
+  while (config.executionSignalBpsDiff.length < commonLength) {
+    config.executionSignalBpsDiff.push(null);
+  }
+
+  // Validate threshold configuration
+  ensureAll(config.thresholdMethod, v => VALID_THRESHOLD_METHODS.includes(v), 'Error: threshold-method must be percentile/bps');
+
+  // Validate thresholdMethod='bps' requirements
+  for (let i = 0; i < commonLength; i++) {
+    if (config.thresholdMethod[i] === 'bps') {
+      if (config.signalBps[i] == null || !Number.isFinite(config.signalBps[i]) || config.signalBps[i] <= 0) {
+        console.error(`Error: signalBps is required and must be > 0 for pair ${i} when using thresholdMethod=bps`);
+        process.exit(1);
+      }
+    }
+  }
+
+  // Validate slippage configuration
+  ensureAll(config.slippageMethod, v => VALID_SLIPPAGE_METHODS.includes(v), 'Error: slippage-method must be adaptive/targetBps');
+
+  // Validate slippageMethod='targetBps' requirements
+  for (let i = 0; i < commonLength; i++) {
+    if (config.slippageMethod[i] === 'targetBps') {
+      // executionSignalBpsDiff can be negative (looser), zero (at signal), or positive (stricter)
+      if (config.executionSignalBpsDiff[i] == null || !Number.isFinite(config.executionSignalBpsDiff[i])) {
+        console.error(`Error: executionSignalBpsDiff is required for pair ${i} when using slippageMethod=targetBps`);
+        process.exit(1);
+      }
+    }
+  }
+
+  // Fill in defaults for optional strategy configuration (for CLI mode without explicit values)
+  while (config.strategyType.length < commonLength) {
+    config.strategyType.push('minuteBin');
+  }
+  while (config.windowBlocks.length < commonLength) {
+    config.windowBlocks.push(null);
+  }
+
+  // Fill in defaults for optional manual signal mode (for CLI mode without explicit values)
+  while (config.manualSignal.length < commonLength) {
+    config.manualSignal.push(false);
+  }
+
+  // Fill in defaults for optional skipOutlierRemoval (for CLI mode without explicit values)
+  while (config.skipOutlierRemoval.length < commonLength) {
+    config.skipOutlierRemoval.push(false);
+  }
+
+  // Validate manual signal configuration
+  ensureAll(config.manualSignal, v => typeof v === 'boolean', 'Error: manual-signal must be true/false');
+  ensureAll(config.skipOutlierRemoval, v => typeof v === 'boolean', 'Error: skip-outlier-removal must be true/false');
+
+  // Validate strategy configuration
+  ensureAll(config.strategyType, v => VALID_STRATEGY_TYPES.includes(v), 'Error: strategy-type must be minuteBin/blockLastPrice');
+
+  // Validate blockLastPrice requirements and timeWindowDays
+  for (let i = 0; i < commonLength; i++) {
+    if (config.strategyType[i] === 'blockLastPrice') {
+      if (config.windowBlocks[i] == null || !Number.isInteger(config.windowBlocks[i]) || config.windowBlocks[i] <= 0) {
+        console.error(`Error: windowBlocks is required and must be a positive integer for pair ${i} when using blockLastPrice strategy`);
+        process.exit(1);
+      }
+    }
+
+    // Require either windowBlocks or timeWindowDays (not both needed, but at least one)
+    const hasWindowBlocks = config.windowBlocks[i] != null && Number.isInteger(config.windowBlocks[i]) && config.windowBlocks[i] > 0;
+    const hasTimeWindow = config.timeWindowDays[i] != null && Number.isFinite(config.timeWindowDays[i]) && config.timeWindowDays[i] > 0;
+
+    if (!hasWindowBlocks && !hasTimeWindow) {
+      console.error(`Error: Either windowBlocks or timeWindowDays is required for pair ${i}`);
+      process.exit(1);
+    }
+
+    // Validate timeWindowDays if provided
+    if (config.timeWindowDays[i] != null && (!Number.isFinite(config.timeWindowDays[i]) || config.timeWindowDays[i] <= 0)) {
+      console.error(`Error: timeWindowDays must be a positive number for pair ${i}`);
+      process.exit(1);
+    }
+  }
+
+  // Enforce rolling rate limiter identical across pairs
+  const rlPeriodArrPA = config.rollingRateLimitPeriodSec.map(Number);
+  const rlMaxArrPA = config.rollingRateLimitNumRequest.map(Number);
+  if (!rlPeriodArrPA.every(v => v === rlPeriodArrPA[0]) || !rlMaxArrPA.every(v => v === rlMaxArrPA[0])) {
+    console.error('Error: rolling-rate-limit-period and rolling-rate-limit-num-request must be identical across all pairs');
+    process.exit(1);
+  }
+
+  // Resolve URLs and addresses for all chains
+  for (let i = 0; i < config.chain.length; i++) {
+    const chain = config.chain[i];
+    if (!rpcUrl[chain]) {
+      console.error(`[Main] Missing RPC URL for chain ${chain}`);
+      process.exit(1);
+    }
+    if (!wsUrl[chain]) {
+      console.error(`[Main] Missing WebSocket URL for chain ${chain}`);
+      process.exit(1);
+    }
+    if (!uniswapSubgraphUrl[chain]) {
+      console.error(`[Main] Missing Uniswap Subgraph URL for chain ${chain}`);
+      process.exit(1);
+    }
+    if (!address[chain] || !address[chain].aave || !address[chain].aave.poolProxy) {
+      console.error(`[Main] Missing Aave pool proxy address for chain ${chain}`);
+      process.exit(1);
+    }
+  }
+
+  // Provider array for all pairs (shared rate limiting RPC queue via wrap)
+  config.provider = config.chain.map(chain => new JsonRpcProvider(rpcUrl[chain]));
+  config.provider.forEach(provider => wrapProviderSend(provider, { queueName: "default" }));
+
+  // Validate wallet index
+  let wallets;
+  try {
+    wallets = parseWalletsFromEnv();
+  } catch (err) {
+    console.error(err.message || err);
+    process.exit(1);
+  }
+  if (config.walletIndex.some(idx => !Number.isInteger(idx) || idx < 0)) {
+    console.error('[Main] Invalid --wallet-index: must be non-negative integers');
+    process.exit(1);
+  }
+  const maxWalletIndex = Math.max(...config.walletIndex);
+  if (Number.isFinite(maxWalletIndex) && (maxWalletIndex + 1 > wallets.length)) {
+    console.error(`[Main] Wallet index out of range: max index ${maxWalletIndex}, available wallets ${wallets.length}`);
+    process.exit(1);
+  }
+
+  // Ensure no duplicate (chain, index) combinations
+  const seenCombo = new Set();
+  for (let i = 0; i < config.chain.length; i++) {
+    const key = `${config.chain[i]}|${config.walletIndex[i]}`;
+    if (seenCombo.has(key)) {
+      console.error(`[Main] Duplicate (chain, walletIndex) not allowed: ${key}`);
+      process.exit(1);
+    }
+    seenCombo.add(key);
+  }
+
+  // After validating wallet index, construct and save Wallet objects
+  config.wallet = config.walletIndex.map((wIdx, i) => new Wallet(wallets[wIdx].sk, config.provider[i]));
+
+  return config;
+}
