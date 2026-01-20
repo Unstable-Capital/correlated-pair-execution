@@ -4,21 +4,18 @@
  * High-level wrapper functions that integrate FlashLoanExecutor with
  * the main trading system. Handles:
  * - Protocol detection (Aave/Morpho)
- * - Auto-approval with buffer
  * - Flash loan provider selection
  * - Position calculation
+ *
+ * Note: Approvals (credit delegation, aToken, Morpho authorization) are handled
+ * at startup by preApproveFlashLoan() in pairInitializer.js
  */
 
 import { ethers } from 'ethers';
-import { address } from '../config/addresses.js';
 import {
   FlashLoanExecutor,
   LendingProtocol,
-  ensureCreditDelegation,
-  ensureATokenApproval,
-  ensureMorphoAuthorization,
   selectBestFlashLoanProvider,
-  FLASH_LOAN_ADDRESSES,
 } from './flashLoan/index.js';
 import {
   calculateLeverageUsdBased,
@@ -209,21 +206,8 @@ export async function flashLoanLeverage({
 
   console.log(`[FlashLoan Leverage] Flash loan amount: ${flashLoanAmount.toFixed(6)} (${ethers.formatUnits(flashLoanAmountWei, debtDecimals)})`);
 
-  // Auto-approve based on protocol
-  const aavePoolAddress = address[chain]?.aave?.poolProxy;
-
-  if (protocolType === 'aave') {
-    if (!aavePoolAddress) {
-      throw new Error(`[FlashLoan Leverage] Aave pool proxy address not configured for chain: ${chain}`);
-    }
-    await ensureCreditDelegation(debtToken, flashLoanExecutorAddress, flashLoanAmountWei, signingWallet, aavePoolAddress);
-  } else {
-    const morphoAddress = FLASH_LOAN_ADDRESSES[chain]?.morphoBlue;
-    if (!morphoAddress) {
-      throw new Error(`[FlashLoan Leverage] Morpho address not configured for chain: ${chain}`);
-    }
-    await ensureMorphoAuthorization(flashLoanExecutorAddress, morphoAddress, signingWallet);
-  }
+  // Note: Approvals (credit delegation for Aave, authorization for Morpho) are handled
+  // at startup by preApproveFlashLoan() - no runtime approval checks needed
 
   // Detect contributions from wallet - both tokens can be contributed
   // Debt token is added before swap (increases swap input)
@@ -466,22 +450,8 @@ export async function flashLoanDeleverage({
 
   console.log(`[FlashLoan Deleverage] Flash loan amount: ${flashLoanAmount.toFixed(6)}`);
 
-  // Auto-approve based on protocol
-  const aavePoolAddress = address[chain]?.aave?.poolProxy;
-
-  if (protocolType === 'aave') {
-    if (!aavePoolAddress) {
-      throw new Error(`[FlashLoan Deleverage] Aave pool proxy address not configured for chain: ${chain}`);
-    }
-    // Approve max to ensure full aToken balance can be transferred
-    await ensureATokenApproval(collateralToken, flashLoanExecutorAddress, ethers.MaxUint256, signingWallet, aavePoolAddress);
-  } else {
-    const morphoAddress = FLASH_LOAN_ADDRESSES[chain]?.morphoBlue;
-    if (!morphoAddress) {
-      throw new Error(`[FlashLoan Deleverage] Morpho address not configured for chain: ${chain}`);
-    }
-    await ensureMorphoAuthorization(flashLoanExecutorAddress, morphoAddress, signingWallet);
-  }
+  // Note: Approvals (aToken approval for Aave, authorization for Morpho) are handled
+  // at startup by preApproveFlashLoan() - no runtime approval checks needed
 
   // Select flash loan provider
   const { FlashLoanProvider } = await import('./flashLoan/executor.js');
