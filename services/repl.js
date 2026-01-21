@@ -1297,6 +1297,8 @@ Examples:
           return await fetchPosition({
             tokenService: cfg.tokenService,
             userAddress: cfg.signer.address,
+            providers: lendingProviderManager.getBestMarkets(),
+            signer: cfg.signer,
             lendingProviderManager,
           });
         },

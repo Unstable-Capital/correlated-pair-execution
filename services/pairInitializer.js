@@ -450,12 +450,14 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
 
     try {
       // Populate provider caches with initial position data via multicall
+      // Also populates flash loan liquidity cache for trading cycle efficiency
       const providers = cfg.lendingProviderManager.getBestMarkets();
       await fetchPosition({
         tokenService: cfg.tokenService,
         userAddress: cfg.signer.address,
         providers,
         signer: cfg.signer,
+        lendingProviderManager: cfg.lendingProviderManager,
       });
     } catch (error) {
       console.error('[Main] Failed to fetch initial position:', error);

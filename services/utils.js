@@ -12,15 +12,17 @@ import { multicall } from './multicall.js';
  * Collects specs from:
  * - TokenService (wallet balances)
  * - Specified providers (protocol positions + prices)
+ * - LendingProviderManager (flash loan liquidity, if provided)
  *
  * @param {Object} params
  * @param {import('./TokenService.js').TokenService} params.tokenService - Token service
  * @param {string} params.userAddress - User address
  * @param {Array} params.providers - List of providers to fetch from (e.g., getBestMarkets() or all providers)
  * @param {import('ethers').Signer} [params.signer] - Signer for multicall (uses tokenService.signer if not provided)
+ * @param {Object} [params.lendingProviderManager] - LendingProviderManager for flash loan liquidity specs
  * @returns {Promise<Object>} Merged position with wallet + protocol data
  */
-export async function fetchPosition({ tokenService, userAddress, providers, signer }) {
+export async function fetchPosition({ tokenService, userAddress, providers, signer, lendingProviderManager }) {
   if (!tokenService) {
     throw new Error('[Position] fetchPosition requires tokenService');
   }
@@ -45,9 +47,14 @@ export async function fetchPosition({ tokenService, userAddress, providers, sign
     const specs = provider.getMulticallSpecs(context);
     protocolSpecs.push(...specs);
   }
-  const allSpecs = [...walletSpecs, ...protocolSpecs];
 
-  console.log(`[Position] Fetching ${allSpecs.length} data points via multicall (wallet: ${walletSpecs.length}, protocol: ${protocolSpecs.length})`);
+  // Get flash loan liquidity specs from manager (if provided)
+  // This is separate from provider specs since manager handles cross-cutting concerns
+  const flashLoanSpecs = lendingProviderManager?.getFlashLoanMulticallSpecs?.() || [];
+
+  const allSpecs = [...walletSpecs, ...protocolSpecs, ...flashLoanSpecs];
+
+  console.log(`[Position] Fetching ${allSpecs.length} data points via multicall (wallet: ${walletSpecs.length}, protocol: ${protocolSpecs.length}, flashLoan: ${flashLoanSpecs.length})`);
 
   // Step 2: Execute single multicall
   if (allSpecs.length > 0) {
@@ -76,6 +83,11 @@ export async function fetchPosition({ tokenService, userAddress, providers, sign
     tokenService.parseAndCacheResults(result.values, context);
     for (const provider of providers) {
       provider.parseAndCacheResults(result.values, context);
+    }
+
+    // Parse flash loan liquidity results into manager cache
+    if (lendingProviderManager?.parseFlashLoanResults) {
+      lendingProviderManager.parseFlashLoanResults(result.values);
     }
   }
 

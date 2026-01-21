@@ -333,6 +333,7 @@ export class SignalExecutor {
       userAddress: signer.address,
       providers,
       signer,
+      lendingProviderManager,
     });
   }
 

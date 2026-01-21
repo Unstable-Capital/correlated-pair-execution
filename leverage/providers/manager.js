@@ -1011,6 +1011,82 @@ export class LendingProviderManager extends ILendingProviderManager {
   }
 
   /**
+   * Get multicall specs for flash loan liquidity only.
+   * Called by fetchPosition to batch flash loan liquidity checks with other specs.
+   * @returns {Array<Object>} Multicall specs for flash loan liquidity
+   */
+  getFlashLoanMulticallSpecs() {
+    const specs = [];
+    const flashLoanAddrs = FLASH_LOAN_ADDRESSES[this.chain];
+
+    if (!flashLoanAddrs || !this.tokenService) {
+      return specs;
+    }
+
+    const erc20BalanceOfAbi = ['function balanceOf(address) view returns (uint256)'];
+    const token0Addr = this.tokenService.getAddress('token0');
+    const token1Addr = this.tokenService.getAddress('token1');
+
+    // Morpho liquidity for both tokens
+    if (flashLoanAddrs.morphoBlue) {
+      specs.push({
+        name: 'flashLoan:token0:morpho',
+        target: token0Addr,
+        abi: erc20BalanceOfAbi,
+        method: 'balanceOf',
+        args: [flashLoanAddrs.morphoBlue],
+      });
+      specs.push({
+        name: 'flashLoan:token1:morpho',
+        target: token1Addr,
+        abi: erc20BalanceOfAbi,
+        method: 'balanceOf',
+        args: [flashLoanAddrs.morphoBlue],
+      });
+    }
+
+    // Balancer liquidity for both tokens
+    if (flashLoanAddrs.balancerVault) {
+      specs.push({
+        name: 'flashLoan:token0:balancer',
+        target: token0Addr,
+        abi: erc20BalanceOfAbi,
+        method: 'balanceOf',
+        args: [flashLoanAddrs.balancerVault],
+      });
+      specs.push({
+        name: 'flashLoan:token1:balancer',
+        target: token1Addr,
+        abi: erc20BalanceOfAbi,
+        method: 'balanceOf',
+        args: [flashLoanAddrs.balancerVault],
+      });
+    }
+
+    return specs;
+  }
+
+  /**
+   * Parse flash loan liquidity results from multicall.
+   * Called by fetchPosition after multicall completes.
+   * @param {Object} values - Map of spec name -> decoded value from multicall
+   */
+  parseFlashLoanResults(values) {
+    if (values['flashLoan:token0:morpho'] !== undefined) {
+      this._flashLoanLiquidityCache.token0.morpho = values['flashLoan:token0:morpho'];
+    }
+    if (values['flashLoan:token1:morpho'] !== undefined) {
+      this._flashLoanLiquidityCache.token1.morpho = values['flashLoan:token1:morpho'];
+    }
+    if (values['flashLoan:token0:balancer'] !== undefined) {
+      this._flashLoanLiquidityCache.token0.balancer = values['flashLoan:token0:balancer'];
+    }
+    if (values['flashLoan:token1:balancer'] !== undefined) {
+      this._flashLoanLiquidityCache.token1.balancer = values['flashLoan:token1:balancer'];
+    }
+  }
+
+  /**
    * Build aggregated position from all provider caches.
    * This is the multicall version of readAggregatedPosition().
    * Each provider handles its own USD pricing (Aave from getReserveData, Morpho from oracle feeds).
