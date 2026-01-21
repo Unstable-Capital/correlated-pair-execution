@@ -240,12 +240,15 @@ export async function flashLoanLeverage({
     };
     console.log(`[FlashLoan Leverage] Forcing ${providerResult.providerName} flash loan provider`);
   } else {
+    // Use cached flash loan liquidity if available (from multicall at start of cycle)
+    const cachedLiquidity = lendingProviderManager.getFlashLoanLiquidity?.(debtSlot);
     providerResult = await selectBestFlashLoanProvider(
       debtToken,
       flashLoanAmountWei.toString(),
       chain,
       signingWallet.provider,
-      debtDecimals
+      debtDecimals,
+      cachedLiquidity
     );
     console.log(`[FlashLoan Leverage] Using ${providerResult.providerName} flash loan provider`);
   }
@@ -468,12 +471,15 @@ export async function flashLoanDeleverage({
     };
     console.log(`[FlashLoan Deleverage] Forcing ${providerResult.providerName} flash loan provider`);
   } else {
+    // Use cached flash loan liquidity if available (from multicall at start of cycle)
+    const cachedLiquidity = lendingProviderManager.getFlashLoanLiquidity?.(debtSlot);
     providerResult = await selectBestFlashLoanProvider(
       debtToken,
       flashLoanAmountWei.toString(),
       chain,
       signingWallet.provider,
-      debtDecimals
+      debtDecimals,
+      cachedLiquidity
     );
     console.log(`[FlashLoan Deleverage] Using ${providerResult.providerName} flash loan provider`);
   }

@@ -373,11 +373,22 @@ export class MorphoEarningProvider extends BaseProvider {
       throw new Error("[Morpho Earning] Vault contract missing on provider");
     }
 
+    // Use cached shares for "max" to avoid redundant balanceOf RPC call
+    let resolvedSharesAmount = amount;
+    if (amount === "max") {
+      const keys = this._cacheKeys();
+      const sharesEntry = this.cache.get(keys.shares);
+      if (sharesEntry.valid) {
+        resolvedSharesAmount = sharesEntry.value;
+      }
+      // If cache miss, morphoRedeemVault will fall back to balanceOf
+    }
+
     return morphoRedeemVault({
       signingVaultContract: this.signingVaultContract,
       receiver,
       owner: receiver, // For vault redemption, owner is typically the receiver
-      sharesAmount: amount,
+      sharesAmount: resolvedSharesAmount,
       assetDecimals,
       tokenSymbol,
       priceUsd,

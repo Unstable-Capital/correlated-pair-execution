@@ -96,15 +96,25 @@ export async function leverage({
     let collateralValueUsd;
     let currentDebtValueUsd;
 
+    // Read wallet balances (prefer cached values, fall back to direct read for tests)
+    let targetWalletNum, borrowWalletNum;
+    if (tokenService.hasPosition()) {
+      const cachedWalletPosition = tokenService.readPosition({ userAddress });
+      targetWalletNum = cachedWalletPosition[targetSlot].wallet;
+      borrowWalletNum = cachedWalletPosition[borrowSlot].wallet;
+    } else {
+      // Fallback for tests that don't populate cache
+      const [targetBal, borrowBal] = await Promise.all([
+        targetTokenContract.balanceOf(userAddress),
+        borrowTokenContract.balanceOf(userAddress),
+      ]);
+      targetWalletNum = parseFloat(ethers.formatUnits(targetBal, targetToken.decimals));
+      borrowWalletNum = parseFloat(ethers.formatUnits(borrowBal, borrowToken.decimals));
+    }
+
     if (isMorphoRatioBased) {
       // Morpho: Use ratio-based calculation (all in loan token terms)
       console.log(`[Leverage] Using Morpho ratio-based calculation (oracle price: ${morphoOracle.price})`);
-
-      // Get wallet balances for calculation
-      const targetWalletBalance = await targetTokenContract.balanceOf(userAddress);
-      const borrowWalletBalance = await borrowTokenContract.balanceOf(userAddress);
-      const targetWalletNum = parseFloat(ethers.formatUnits(targetWalletBalance, targetToken.decimals));
-      const borrowWalletNum = parseFloat(ethers.formatUnits(borrowWalletBalance, borrowToken.decimals));
 
       try {
         const leverageResult = calculateLeverageRatioBased({
@@ -142,11 +152,10 @@ export async function leverage({
     if (additionalBorrowValueUsd <= 0.01) {
       console.log(`[Leverage] Already at or above trading LTV (${((currentDebtValueUsd / collateralValueUsd) * 100).toFixed(1)}%). No additional borrowing needed.`);
 
-      // Swap any borrow tokens in wallet to target (collateral) token
-      const borrowWalletBalance = await borrowTokenContract.balanceOf(userAddress);
-      if (borrowWalletBalance > 0n) {
-        const borrowWalletBalanceHuman = ethers.formatUnits(borrowWalletBalance, borrowToken.decimals);
-        console.log(`[Leverage] Found ${borrowWalletBalanceHuman} ${borrowToken.symbol} in wallet. Swapping to ${targetToken.symbol}...`);
+      // Swap any borrow tokens in wallet to target (collateral) token (use cached balance)
+      if (borrowWalletNum > 0) {
+        const borrowWalletBalance = ethers.parseUnits(borrowWalletNum.toFixed(borrowToken.decimals), borrowToken.decimals);
+        console.log(`[Leverage] Found ${borrowWalletNum} ${borrowToken.symbol} in wallet. Swapping to ${targetToken.symbol}...`);
         await executeSwap(
           chain,
           borrowToken.address,
@@ -370,6 +379,17 @@ export async function deleverage({
     const collateralPriceUsd = parseFloat(providerPosition[collateralSlot].usdPrice);
     const debtPriceUsd = parseFloat(providerPosition[debtSlot].usdPrice);
 
+    // Read wallet balance (prefer cached values, fall back to direct read for tests)
+    let collateralWalletNum;
+    if (tokenService.hasPosition()) {
+      const cachedWalletPosition = tokenService.readPosition({ userAddress });
+      collateralWalletNum = cachedWalletPosition[collateralSlot].wallet;
+    } else {
+      // Fallback for tests that don't populate cache
+      const collateralBal = await collateralTokenContract.balanceOf(userAddress);
+      collateralWalletNum = parseFloat(ethers.formatUnits(collateralBal, collateralToken.decimals));
+    }
+
     console.log(`[Deleverage] Current ${collateralToken.symbol} collateral: ${currentCollateral} (~$${(currentCollateral * collateralPriceUsd).toFixed(2)})`);
     console.log(`[Deleverage] Current ${debtToken.symbol} debt: ${currentDebt} (~$${(currentDebt * debtPriceUsd).toFixed(2)})`);
 
@@ -449,11 +469,10 @@ export async function deleverage({
       console.log(`[Deleverage] Already at or below trading LTV. No collateral can be withdrawn.`);
       console.log(`[Deleverage] Checking wallet for debt tokens to repay...`);
 
-      // Swap any collateral tokens in wallet to debt token
-      const collateralWalletBalance = await collateralTokenContract.balanceOf(userAddress);
-      if (collateralWalletBalance > 0n) {
-        const collateralWalletBalanceHuman = ethers.formatUnits(collateralWalletBalance, collateralToken.decimals);
-        console.log(`[Deleverage] Found ${collateralWalletBalanceHuman} ${collateralToken.symbol} in wallet. Swapping to ${debtToken.symbol}...`);
+      // Swap any collateral tokens in wallet to debt token (use cached balance)
+      if (collateralWalletNum > 0) {
+        const collateralWalletBalance = ethers.parseUnits(collateralWalletNum.toFixed(collateralToken.decimals), collateralToken.decimals);
+        console.log(`[Deleverage] Found ${collateralWalletNum} ${collateralToken.symbol} in wallet. Swapping to ${debtToken.symbol}...`);
         await executeSwap(
           chain,
           collateralToken.address,
@@ -695,14 +714,12 @@ export async function fixSameTokenCollateralAndDebt({
   const tokenContract = tokenService.getContract(tokenSlot);
   const otherSlot = tokenService.getOppositeSlot(tokenSlot);
   const otherToken = tokenService.get(otherSlot);
-  const otherTokenContract = tokenService.getContract(otherSlot);
 
   const swapDirection = otherSlot === 'token0' ? TradeDirection.TOKEN0_TO_TOKEN1 : TradeDirection.TOKEN1_TO_TOKEN0;
 
   // Get position data - use the slot where we have collateral for lending provider
   const providerData = lendingProviderManager.readLendingPosition(otherSlot);
   const providerPosition = providerData.position;
-  const tradingLtv = providerData.tradingLtv;
 
   const collateral = parseFloat(providerPosition[tokenSlot].collateral);
   const debt = parseFloat(providerPosition[tokenSlot].debt);
@@ -718,11 +735,22 @@ export async function fixSameTokenCollateralAndDebt({
 
   let lastHash = '';
 
-  // Step 1: Check if we have the opposite token in wallet - swap it to debt token first
-  const otherWalletBalance = await otherTokenContract.balanceOf(userAddress);
-  if (otherWalletBalance > 0n) {
-    const otherWalletHuman = ethers.formatUnits(otherWalletBalance, otherToken.decimals);
-    console.log(`[FixSameTokenDebt] Found ${otherWalletHuman} ${otherToken.symbol} in wallet. Swapping to ${token.symbol}...`);
+  // Read wallet balance (prefer cached values, fall back to direct read for tests)
+  let otherWalletNum;
+  if (tokenService.hasPosition()) {
+    const cachedWalletPosition = tokenService.readPosition({ userAddress });
+    otherWalletNum = cachedWalletPosition[otherSlot].wallet;
+  } else {
+    // Fallback for tests that don't populate cache
+    const otherTokenContract = tokenService.getContract(otherSlot);
+    const otherBal = await otherTokenContract.balanceOf(userAddress);
+    otherWalletNum = parseFloat(ethers.formatUnits(otherBal, otherToken.decimals));
+  }
+
+  // Step 1: Check if we have the opposite token in wallet - swap it to debt token first (use cached balance)
+  if (otherWalletNum > 0) {
+    const otherWalletBalance = ethers.parseUnits(otherWalletNum.toFixed(otherToken.decimals), otherToken.decimals);
+    console.log(`[FixSameTokenDebt] Found ${otherWalletNum} ${otherToken.symbol} in wallet. Swapping to ${token.symbol}...`);
 
     await executeSwap(
       chain,
@@ -1515,9 +1543,24 @@ export async function fixSingleCollateralBothDebt({
 
   let lastHash = '';
 
-  // TIER 1: Check wallet balance of orphan debt token
-  const debtWalletBalance = await orphanDebtContract.balanceOf(userAddress);
-  const debtWalletHuman = parseFloat(ethers.formatUnits(debtWalletBalance, orphanDebtToken.decimals));
+  // Read wallet balances (prefer cached values, fall back to direct read for tests)
+  let debtWalletNum, collateralWalletNum;
+  if (tokenService.hasPosition()) {
+    const cachedWalletPosition = tokenService.readPosition({ userAddress });
+    debtWalletNum = cachedWalletPosition[orphanDebtSlot].wallet;
+    collateralWalletNum = cachedWalletPosition[collateralSlot].wallet;
+  } else {
+    // Fallback for tests that don't populate cache
+    const [debtBal, collateralBal] = await Promise.all([
+      orphanDebtContract.balanceOf(userAddress),
+      collateralContract.balanceOf(userAddress),
+    ]);
+    debtWalletNum = parseFloat(ethers.formatUnits(debtBal, orphanDebtToken.decimals));
+    collateralWalletNum = parseFloat(ethers.formatUnits(collateralBal, collateralToken.decimals));
+  }
+
+  // TIER 1: Check wallet balance of orphan debt token (use cached balance)
+  const debtWalletHuman = debtWalletNum;
 
   if (debtWalletHuman >= orphanDebt) {
     console.log(`[FixSingleCollateralBothDebt] TIER 1: Wallet has enough ${orphanDebtToken.symbol} (${debtWalletHuman}) to repay debt (${orphanDebt})`);
@@ -1560,9 +1603,8 @@ export async function fixSingleCollateralBothDebt({
     lastHash = repayHash;
   }
 
-  // TIER 2: Check collateral token in wallet and swap to debt token
-  const collateralWalletBalance = await collateralContract.balanceOf(userAddress);
-  const collateralWalletHuman = parseFloat(ethers.formatUnits(collateralWalletBalance, collateralToken.decimals));
+  // TIER 2: Check collateral token in wallet and swap to debt token (use cached balance)
+  const collateralWalletHuman = collateralWalletNum;
   const collateralWalletUsd = collateralWalletHuman * collateralPriceUsd;
 
   if (collateralWalletHuman > 0) {

@@ -337,7 +337,7 @@ export async function getFlashLoanLiquidity(token, providerAddress, provider) {
  * @param {number} [decimals=18] - Token decimals for formatting error messages
  * @returns {Promise<{provider: number, providerName: string, liquidity: BigInt}>}
  */
-export async function selectBestFlashLoanProvider(token, amount, chain, provider, decimals = 18) {
+export async function selectBestFlashLoanProvider(token, amount, chain, provider, decimals = 18, cachedLiquidity = null) {
   const { FlashLoanProvider } = await import('./executor.js');
   const addresses = FLASH_LOAN_ADDRESSES[chain];
 
@@ -347,8 +347,16 @@ export async function selectBestFlashLoanProvider(token, amount, chain, provider
 
   const amountBigInt = BigInt(amount);
 
+  // Use cached liquidity if available, otherwise fetch via RPC
+  let morphoLiquidity, balancerLiquidity;
+
+  if (cachedLiquidity?.morpho !== undefined) {
+    morphoLiquidity = cachedLiquidity.morpho;
+  } else {
+    morphoLiquidity = await getFlashLoanLiquidity(token, addresses.morphoBlue, provider);
+  }
+
   // Check Morpho first (preferred)
-  const morphoLiquidity = await getFlashLoanLiquidity(token, addresses.morphoBlue, provider);
   if (morphoLiquidity >= amountBigInt) {
     return {
       provider: FlashLoanProvider.MORPHO,
@@ -358,7 +366,12 @@ export async function selectBestFlashLoanProvider(token, amount, chain, provider
   }
 
   // Fall back to Balancer
-  const balancerLiquidity = await getFlashLoanLiquidity(token, addresses.balancerVault, provider);
+  if (cachedLiquidity?.balancer !== undefined) {
+    balancerLiquidity = cachedLiquidity.balancer;
+  } else {
+    balancerLiquidity = await getFlashLoanLiquidity(token, addresses.balancerVault, provider);
+  }
+
   if (balancerLiquidity >= amountBigInt) {
     return {
       provider: FlashLoanProvider.BALANCER,

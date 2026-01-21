@@ -87,14 +87,23 @@ export class SupplyWithdrawHandler extends ActionHandler {
     const targetPriceUsd = Number(aggregatedPos[tokenSlot].usdPrice);
     const oppositePriceUsd = Number(aggregatedPos[oppositeSlot].usdPrice);
 
-    // Step 1: Check if there's idle opposite token to swap first
-    const oppositeBalance = await oppositeTokenContract.balanceOf(signer.address);
-    if (oppositeBalance > 0n) {
-      const oppositeBalanceHuman = ethers.formatUnits(oppositeBalance, oppositeToken.decimals);
-      const oppositeValueUsd = Number(oppositeBalanceHuman) * oppositePriceUsd;
+    // Step 1: Check if there's idle opposite token to swap first (use cached balance)
+    let oppositeBalanceNum;
+    if (tokenService.hasPosition()) {
+      const cachedPos = tokenService.readPosition({ userAddress: signer.address });
+      oppositeBalanceNum = cachedPos[oppositeSlot].wallet;
+    } else {
+      // Fallback for tests that don't populate cache
+      const oppBal = await oppositeTokenContract.balanceOf(signer.address);
+      oppositeBalanceNum = parseFloat(ethers.formatUnits(oppBal, oppositeToken.decimals));
+    }
+
+    if (oppositeBalanceNum > 0) {
+      const oppositeBalance = ethers.parseUnits(oppositeBalanceNum.toFixed(oppositeToken.decimals), oppositeToken.decimals);
+      const oppositeValueUsd = oppositeBalanceNum * oppositePriceUsd;
 
       if (oppositeValueUsd >= SWAP_DUST_THRESHOLD_USD) {
-        console.log(`[SupplyWithdrawHandler] Found ${oppositeBalanceHuman} ${oppositeToken.symbol} (~$${oppositeValueUsd.toFixed(2)}) in wallet. Swapping to ${token.symbol}...`);
+        console.log(`[SupplyWithdrawHandler] Found ${oppositeBalanceNum} ${oppositeToken.symbol} (~$${oppositeValueUsd.toFixed(2)}) in wallet. Swapping to ${token.symbol}...`);
 
         const swapDirection = tokenSlot === 'token0' ? 'TOKEN1_TO_TOKEN0' : 'TOKEN0_TO_TOKEN1';
 
@@ -130,9 +139,9 @@ export class SupplyWithdrawHandler extends ActionHandler {
           }
         );
 
-        console.log(`[SupplyWithdrawHandler] Swapped ${oppositeBalanceHuman} ${oppositeToken.symbol} to ${token.symbol}`);
+        console.log(`[SupplyWithdrawHandler] Swapped ${oppositeBalanceNum} ${oppositeToken.symbol} to ${token.symbol}`);
       } else {
-        console.log(`[SupplyWithdrawHandler] Found ${oppositeBalanceHuman} ${oppositeToken.symbol} (~$${oppositeValueUsd.toFixed(2)}) - below dust threshold, skipping swap`);
+        console.log(`[SupplyWithdrawHandler] Found ${oppositeBalanceNum} ${oppositeToken.symbol} (~$${oppositeValueUsd.toFixed(2)}) - below dust threshold, skipping swap`);
       }
     }
 
