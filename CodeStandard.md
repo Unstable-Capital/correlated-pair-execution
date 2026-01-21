@@ -217,6 +217,12 @@ await retry(async () => {
 await rateLimiter.execute('mainnet-rpc', () => provider.getBlock());
 ```
 
+**RPC call placement:**
+1. **Read-only calls:**
+   - At program start: standalone or multicall, either is fine
+   - During trading cycle: if no sequential dependency, **must** batch into multicall (sequential awaits are slow)
+2. **Write (stateful) calls:** if approval required, add `approveToken=false` option to skip per-call approval (batch approvals at program start instead)
+
 ---
 
 ### State Management
