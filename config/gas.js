@@ -29,6 +29,9 @@ export const gasLimits = {
 
   // Swap operations (aggregator routes)
   swap: 5_000_000,
+
+  // Token operations
+  approve: 500_000,
 };
 
 /**

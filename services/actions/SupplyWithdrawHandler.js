@@ -169,6 +169,7 @@ export class SupplyWithdrawHandler extends ActionHandler {
       receiver: signer.address,
       approve: approveToken === true,
       gasFetchPromise,
+      estimateGas: cfg?.estimateGas,
     });
 
     console.log(`[SupplyWithdrawHandler] Supplied ${balanceHuman} ${token.symbol} to earning market`);
@@ -182,7 +183,7 @@ export class SupplyWithdrawHandler extends ActionHandler {
   }
 
   async _executeWithdraw(tokenSlot, context) {
-    const { tokenService, signer, lendingProviderManager, requireLido, gasFetchPromise } = context;
+    const { tokenService, signer, lendingProviderManager, requireLido, gasFetchPromise, cfg } = context;
 
     const token = tokenService.get(tokenSlot);
     const tokenContract = tokenService.getContract(tokenSlot);
@@ -209,6 +210,7 @@ export class SupplyWithdrawHandler extends ActionHandler {
       tokenSymbol: token.symbol,
       receiver: signer.address,
       gasFetchPromise,
+      estimateGas: cfg?.estimateGas,
     });
 
     console.log(`[SupplyWithdrawHandler] Withdrew all ${token.symbol} from earning market`);

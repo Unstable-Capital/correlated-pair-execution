@@ -433,12 +433,27 @@ export async function morphoSupplyVault({
 
   let lastHash = "";
 
+  // Build common tx options (fee data) to use for all transactions
+  const baseTxOptions = {};
+  if (gasFetchPromise) {
+    const feeData = await gasFetchPromise;
+    if (feeData.maxFeePerGas) {
+      baseTxOptions.maxFeePerGas = feeData.maxFeePerGas;
+      baseTxOptions.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
+    } else if (feeData.gasPrice) {
+      baseTxOptions.gasPrice = feeData.gasPrice;
+    }
+  }
+
   try {
     if (approve) {
       console.log(`[${context}] Approving vault to spend assets...`);
+      const approveGasLimit = getGasLimit('approve', estimateGas);
+      const approveTxOptions = approveGasLimit ? { ...baseTxOptions, gasLimit: approveGasLimit } : { ...baseTxOptions };
       const approveTx = await signingAssetContract.approve(
         signingVaultContract.target,
-        weiAmount
+        weiAmount,
+        approveTxOptions
       );
       console.log(`[${context}] Approval transaction sent: ${approveTx.hash}`);
       const approveReceipt = await approveTx.wait();
@@ -452,20 +467,9 @@ export async function morphoSupplyVault({
 
     // Determine gas limit: use fixed limit or let ethers estimate
     const gasLimit = getGasLimit('morphoSupplyVault', estimateGas);
-    const txOptions = gasLimit ? { gasLimit } : {};
+    const txOptions = gasLimit ? { ...baseTxOptions, gasLimit } : { ...baseTxOptions };
     if (gasLimit) {
       console.log(`[${context}] Using fixed gas limit: ${gasLimit}`);
-    }
-
-    // Add pre-fetched gas data to avoid redundant RPC calls
-    if (gasFetchPromise) {
-      const feeData = await gasFetchPromise;
-      if (feeData.maxFeePerGas) {
-        txOptions.maxFeePerGas = feeData.maxFeePerGas;
-        txOptions.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
-      } else if (feeData.gasPrice) {
-        txOptions.gasPrice = feeData.gasPrice;
-      }
     }
 
     const depositTx = await signingVaultContract.deposit(

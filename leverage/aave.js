@@ -179,13 +179,27 @@ export async function aaveSupply({
 
   let lastHash = '';
 
+  // Build common tx options (fee data) to use for all transactions
+  const baseTxOptions = {};
+  if (gasFetchPromise) {
+    const feeData = await gasFetchPromise;
+    if (feeData.maxFeePerGas) {
+      baseTxOptions.maxFeePerGas = feeData.maxFeePerGas;
+      baseTxOptions.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
+    } else if (feeData.gasPrice) {
+      baseTxOptions.gasPrice = feeData.gasPrice;
+    }
+  }
+
   try {
     // Step 1: Approve token spending (if needed)
     if (approve) {
       console.log('[Aave Supply] Approving token spending...');
-      const approveTx = await signingSupplyTokenContract.approve(signingAavePool.target, amountInWei);
+      const approveGasLimit = getGasLimit('approve', estimateGas);
+      const approveTxOptions = approveGasLimit ? { ...baseTxOptions, gasLimit: approveGasLimit } : { ...baseTxOptions };
+      const approveTx = await signingSupplyTokenContract.approve(signingAavePool.target, amountInWei, approveTxOptions);
       console.log('[Aave Supply] Approval transaction sent:', approveTx.hash);
-      
+
       // Wait for approval confirmation
       const approveReceipt = await approveTx.wait();
       console.log('[Aave Supply] Approval confirmed in block:', approveReceipt.blockNumber);
@@ -209,16 +223,7 @@ export async function aaveSupply({
     }
 
     // Build transaction overrides with pre-fetched gas data (if available)
-    const txOverrides = { gasLimit };
-    if (gasFetchPromise) {
-      const feeData = await gasFetchPromise;
-      if (feeData.maxFeePerGas) {
-        txOverrides.maxFeePerGas = feeData.maxFeePerGas;
-        txOverrides.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
-      } else if (feeData.gasPrice) {
-        txOverrides.gasPrice = feeData.gasPrice;
-      }
-    }
+    const txOverrides = { ...baseTxOptions, gasLimit };
 
     const supplyTx = await signingAavePool.supply(signingSupplyTokenContract.target, amountInWei, signerAddress, referralCode, txOverrides);
     console.log('[Aave Supply] Supply transaction sent:', supplyTx.hash);

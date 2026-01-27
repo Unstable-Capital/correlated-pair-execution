@@ -377,7 +377,7 @@ export class AaveProvider extends BaseProvider {
   }
 
   // Supply for earnings (same as supplyCollateral for Aave)
-  async supply({ tokenContract, amount, assetDecimals, priceUsd, tokenSymbol, approve, gasFetchPromise }) {
+  async supply({ tokenContract, amount, assetDecimals, priceUsd, tokenSymbol, approve, gasFetchPromise, estimateGas = false }) {
     if (!tokenContract) {
       throw new Error('[AaveProvider.supply] tokenContract is required');
     }
@@ -392,11 +392,12 @@ export class AaveProvider extends BaseProvider {
       approve,
       referralCode: 0,
       gasFetchPromise,
+      estimateGas,
     });
   }
 
   // Withdraw for earnings (same as withdrawCollateral for Aave)
-  async withdraw({ tokenContract, amount, assetDecimals, priceUsd, tokenSymbol, receiver, gasFetchPromise }) {
+  async withdraw({ tokenContract, amount, assetDecimals, priceUsd, tokenSymbol, receiver, gasFetchPromise, estimateGas = false }) {
     if (!tokenContract) {
       throw new Error('[AaveProvider.withdraw] tokenContract is required');
     }
@@ -410,6 +411,7 @@ export class AaveProvider extends BaseProvider {
       tokenSymbol,
       to: receiver,
       gasFetchPromise,
+      estimateGas,
     });
   }
 
