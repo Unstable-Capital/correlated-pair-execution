@@ -68,6 +68,8 @@ export async function flashLoanLeverage({
   protocols = null,
   // Gas estimation: false = use fixed limits (default), true = estimate gas
   estimateGas = false,
+  // Pre-fetched gas data promise (from SignalExecutor, runs in parallel with quote fetching)
+  gasFetchPromise = null,
 }) {
   console.log(`[FlashLoan Leverage] Starting leverage for ${targetSlot}...`);
 
@@ -304,6 +306,7 @@ export async function flashLoanLeverage({
     signal,
     action: leverageAction,
     estimateGas,
+    gasFetchPromise,
   });
 
   console.log(`[FlashLoan Leverage] Completed: ${result.txHash}`);
@@ -352,6 +355,8 @@ export async function flashLoanDeleverage({
   action = null,
   // Force specific flash loan provider ('balancer' or 'morpho')
   forceFlashLoanProvider = null,
+  // Pre-fetched gas data promise (from SignalExecutor, runs in parallel with quote fetching)
+  gasFetchPromise = null,
 }) {
   console.log(`[FlashLoan Deleverage] Starting deleverage for ${collateralSlot}...`);
 
@@ -562,6 +567,7 @@ export async function flashLoanDeleverage({
     signal,
     action: deleverageAction,
     estimateGas,
+    gasFetchPromise,
   });
 
   console.log(`[FlashLoan Deleverage] Completed: ${result.txHash}`);

@@ -58,7 +58,7 @@ export class LeverageHandler extends ActionHandler {
   }
 
   async _executeLeverage(targetSlot, context) {
-    const { tokenService, signer, lendingProviderManager, chain, cfg } = context;
+    const { tokenService, signer, lendingProviderManager, chain, cfg, gasFetchPromise } = context;
     const { approveToken, signalPrice, signal, requireLido } = context;
 
     const tokenSymbol = tokenService.getSymbol(targetSlot);
@@ -91,6 +91,8 @@ export class LeverageHandler extends ActionHandler {
         estimateGas: cfg.estimateGas,
         // Use cached provider from startup to skip redundant liquidity check
         forceFlashLoanProvider: cfg.flashLoanProviders?.[debtSlot],
+        // Pre-fetched gas data (runs in parallel with quote fetching)
+        gasFetchPromise,
       });
     } else {
       txResult = await leverage({
@@ -126,7 +128,7 @@ export class LeverageHandler extends ActionHandler {
   }
 
   async _executeDeleverage(collateralSlot, context) {
-    const { tokenService, signer, lendingProviderManager, chain, cfg } = context;
+    const { tokenService, signer, lendingProviderManager, chain, cfg, gasFetchPromise } = context;
     const { approveToken, signalPrice, signal, requireLido } = context;
 
     const tokenSymbol = tokenService.getSymbol(collateralSlot);
@@ -159,6 +161,8 @@ export class LeverageHandler extends ActionHandler {
         estimateGas: cfg.estimateGas,
         // Use cached provider from startup to skip redundant liquidity check
         forceFlashLoanProvider: cfg.flashLoanProviders?.[debtSlot],
+        // Pre-fetched gas data (runs in parallel with quote fetching)
+        gasFetchPromise,
       });
     } else {
       txResult = await deleverage({

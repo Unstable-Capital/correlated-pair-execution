@@ -436,6 +436,10 @@ export class SignalExecutor {
     // Mark execution start for cycle profiling
     logMilestone('EXECUTION_START', { action });
 
+    // Pre-fetch gas data in parallel with action execution
+    // This runs concurrently with quote fetching, saving ~3s on the critical path
+    const gasFetchPromise = signer.provider.getFeeData();
+
     // Track first tx for profiling
     let firstTxLogged = false;
 
@@ -455,6 +459,10 @@ export class SignalExecutor {
       // Handlers should push to this when a tx succeeds
       // Used to determine if cache should be invalidated (any successful tx = state changed)
       successfulTxHashes,
+
+      // Pre-fetched gas data promise (runs in parallel with quote fetching)
+      // Await this before sending transactions to avoid redundant RPC calls
+      gasFetchPromise,
 
       // Cycle profiling: call this before sending first transaction
       logFirstTx: () => {

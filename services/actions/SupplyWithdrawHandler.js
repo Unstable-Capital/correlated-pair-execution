@@ -57,7 +57,7 @@ export class SupplyWithdrawHandler extends ActionHandler {
   }
 
   async _executeSupply(tokenSlot, context) {
-    const { tokenService, signer, lendingProviderManager, requireLido, approveToken, chain, cfg } = context;
+    const { tokenService, signer, lendingProviderManager, requireLido, approveToken, chain, cfg, gasFetchPromise } = context;
     const { signalPrice, signal } = context;
 
     const token = tokenService.get(tokenSlot);
@@ -139,6 +139,8 @@ export class SupplyWithdrawHandler extends ActionHandler {
             action: `${tokenSlot.toUpperCase()}_SUPPLY`,
             // Skip gas cost estimation RPC calls (saves 2-4s)
             skipGasCostEstimation: true,
+            // Pre-fetched gas data (runs in parallel with quote fetching)
+            gasFetchPromise,
           }
         );
 
@@ -166,6 +168,7 @@ export class SupplyWithdrawHandler extends ActionHandler {
       tokenSymbol: token.symbol,
       receiver: signer.address,
       approve: approveToken === true,
+      gasFetchPromise,
     });
 
     console.log(`[SupplyWithdrawHandler] Supplied ${balanceHuman} ${token.symbol} to earning market`);
@@ -179,7 +182,7 @@ export class SupplyWithdrawHandler extends ActionHandler {
   }
 
   async _executeWithdraw(tokenSlot, context) {
-    const { tokenService, signer, lendingProviderManager, requireLido } = context;
+    const { tokenService, signer, lendingProviderManager, requireLido, gasFetchPromise } = context;
 
     const token = tokenService.get(tokenSlot);
     const tokenContract = tokenService.getContract(tokenSlot);
@@ -205,6 +208,7 @@ export class SupplyWithdrawHandler extends ActionHandler {
       priceUsd: Number(aggregatedPos[tokenSlot].usdPrice),
       tokenSymbol: token.symbol,
       receiver: signer.address,
+      gasFetchPromise,
     });
 
     console.log(`[SupplyWithdrawHandler] Withdrew all ${token.symbol} from earning market`);

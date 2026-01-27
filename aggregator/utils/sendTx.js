@@ -3,9 +3,15 @@ import { estimateGas, sendTransaction, sendCalls } from 'viem/actions';
 import { getGasLimit } from '../../config/gas.js';
 
 export async function sendTx(calls, signingWallet, options = {}) {
-  const { onReceipt, estimateGas: shouldEstimateGas = false } = options;
+  const { onReceipt, estimateGas: shouldEstimateGas = false, gasFetchPromise = null } = options;
   if (!Array.isArray(calls) || calls.length === 0) {
     throw new Error('No calls provided');
+  }
+
+  // Pre-fetch gas data if promise provided (avoids redundant RPC calls per transaction)
+  let feeData = null;
+  if (gasFetchPromise) {
+    feeData = await gasFetchPromise;
   }
 
   let lastHash = '';
@@ -16,12 +22,22 @@ export async function sendTx(calls, signingWallet, options = {}) {
     if (typeof to !== 'string' || data == '0x') {
       throw new Error('Malformed transaction payload');
     }
-    // Build transaction request
+    // Build transaction request with pre-fetched fee data
     const txRequest = {
       to,
       data,
       value: value != null ? (typeof value === 'bigint' ? value : BigInt(value)) : undefined,
     };
+
+    // Add fee data to avoid ethers refetching it
+    if (feeData) {
+      if (feeData.maxFeePerGas) {
+        txRequest.maxFeePerGas = feeData.maxFeePerGas;
+        txRequest.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
+      } else if (feeData.gasPrice) {
+        txRequest.gasPrice = feeData.gasPrice;
+      }
+    }
 
     // Determine gas limit if not provided
     if (!call.gas) {

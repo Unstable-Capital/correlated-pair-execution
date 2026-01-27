@@ -168,6 +168,7 @@ export async function aaveSupply({
   approve = true,
   referralCode = 0,
   estimateGas = false,
+  gasFetchPromise = null,
 }) {
   // Convert amount to wei using provided decimals
   const amountInWei = ethers.parseUnits(amount.toString(), assetDecimals);
@@ -207,7 +208,19 @@ export async function aaveSupply({
       console.log(`[Aave Supply] Using fixed gas limit: ${gasLimit}`);
     }
 
-    const supplyTx = await signingAavePool.supply(signingSupplyTokenContract.target, amountInWei, signerAddress, referralCode, { gasLimit });
+    // Build transaction overrides with pre-fetched gas data (if available)
+    const txOverrides = { gasLimit };
+    if (gasFetchPromise) {
+      const feeData = await gasFetchPromise;
+      if (feeData.maxFeePerGas) {
+        txOverrides.maxFeePerGas = feeData.maxFeePerGas;
+        txOverrides.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
+      } else if (feeData.gasPrice) {
+        txOverrides.gasPrice = feeData.gasPrice;
+      }
+    }
+
+    const supplyTx = await signingAavePool.supply(signingSupplyTokenContract.target, amountInWei, signerAddress, referralCode, txOverrides);
     console.log('[Aave Supply] Supply transaction sent:', supplyTx.hash);
 
     // Wait for supply confirmation
@@ -249,6 +262,7 @@ export async function aaveWithdraw({
   tokenSymbol,
   to = null,
   estimateGas = false,
+  gasFetchPromise = null,
 }) {
   // Default to signer address if no 'to' address specified
   const signerAddress = signingAavePool.runner.address;
@@ -310,7 +324,19 @@ export async function aaveWithdraw({
       console.log(`[Aave Withdraw] Using fixed gas limit: ${gasLimit}`);
     }
 
-    const withdrawTx = await signingAavePool.withdraw(tokenAddress, amountInWei, withdrawTo, { gasLimit });
+    // Build transaction overrides with pre-fetched gas data (if available)
+    const txOverrides = { gasLimit };
+    if (gasFetchPromise) {
+      const feeData = await gasFetchPromise;
+      if (feeData.maxFeePerGas) {
+        txOverrides.maxFeePerGas = feeData.maxFeePerGas;
+        txOverrides.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
+      } else if (feeData.gasPrice) {
+        txOverrides.gasPrice = feeData.gasPrice;
+      }
+    }
+
+    const withdrawTx = await signingAavePool.withdraw(tokenAddress, amountInWei, withdrawTo, txOverrides);
     console.log('[Aave Withdraw] Withdraw transaction sent:', withdrawTx.hash);
     
     // Wait for withdrawal confirmation

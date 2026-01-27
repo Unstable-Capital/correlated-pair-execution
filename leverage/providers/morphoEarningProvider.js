@@ -354,7 +354,7 @@ export class MorphoEarningProvider extends BaseProvider {
   }
 
   // Common interface: tokenContract not used (vault has internal asset contract)
-  async supply({ tokenContract, amount, assetDecimals, priceUsd, tokenSymbol, receiver = null, approve = true }) {
+  async supply({ tokenContract, amount, assetDecimals, priceUsd, tokenSymbol, receiver = null, approve = true, gasFetchPromise }) {
     if (!this.signingVaultContract || !this.signingAssetContract) {
       throw new Error("[Morpho Earning] Vault or asset contract missing on provider");
     }
@@ -368,11 +368,12 @@ export class MorphoEarningProvider extends BaseProvider {
       priceUsd,
       receiver,
       approve,
+      gasFetchPromise,
     });
   }
 
   // Common interface: tokenContract not used, amount maps to sharesAmount for vault redemption
-  async withdraw({ tokenContract, amount = "max", assetDecimals, priceUsd, tokenSymbol, receiver = null }) {
+  async withdraw({ tokenContract, amount = "max", assetDecimals, priceUsd, tokenSymbol, receiver = null, gasFetchPromise }) {
     if (!this.signingVaultContract) {
       throw new Error("[Morpho Earning] Vault contract missing on provider");
     }
@@ -397,6 +398,7 @@ export class MorphoEarningProvider extends BaseProvider {
       tokenSymbol,
       priceUsd,
       shareDecimals: this.shareDecimals,
+      gasFetchPromise,
     });
   }
 

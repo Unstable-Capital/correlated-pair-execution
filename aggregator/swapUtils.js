@@ -516,6 +516,7 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
     const signalThresholdPrice = meta.signalThresholdPrice ?? null;
     const action = meta.action || null;
     const signal = meta.signal || null;
+    const gasFetchPromise = meta.gasFetchPromise || null;
 
     // Get compared quotes from all adapters
     const { quotes: validQuotes, gasPrice, nativeTokenPriceUsd, amountInUsd } = await getComparedQuotes({
@@ -592,7 +593,8 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
           rawQuote: quote.rawQuote || quote,
           extra: {
             slippage: validQuotes[i].quotedSlippage.toString(),
-            eip5792: Object.keys(eip5792).length > 0 ? eip5792 : undefined
+            eip5792: Object.keys(eip5792).length > 0 ? eip5792 : undefined,
+            gasFetchPromise
           }
         });
 

@@ -419,6 +419,7 @@ export async function morphoSupplyVault({
   receiver = null,
   approve = true,
   estimateGas = false,
+  gasFetchPromise = null,
 }) {
   const context = "Morpho SupplyVault";
   const signerAddress = ensureSignerAddress(signingVaultContract, context);
@@ -454,6 +455,17 @@ export async function morphoSupplyVault({
     const txOptions = gasLimit ? { gasLimit } : {};
     if (gasLimit) {
       console.log(`[${context}] Using fixed gas limit: ${gasLimit}`);
+    }
+
+    // Add pre-fetched gas data to avoid redundant RPC calls
+    if (gasFetchPromise) {
+      const feeData = await gasFetchPromise;
+      if (feeData.maxFeePerGas) {
+        txOptions.maxFeePerGas = feeData.maxFeePerGas;
+        txOptions.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
+      } else if (feeData.gasPrice) {
+        txOptions.gasPrice = feeData.gasPrice;
+      }
     }
 
     const depositTx = await signingVaultContract.deposit(
@@ -499,6 +511,7 @@ export async function morphoRedeemVault({
   priceUsd,
   estimateGas = false,
   shareDecimals = null,  // Pass from provider to avoid RPC call
+  gasFetchPromise = null,
 }) {
   const context = "Morpho RedeemVault";
   const signerAddress = ensureSignerAddress(signingVaultContract, context);
@@ -565,6 +578,17 @@ export async function morphoRedeemVault({
     const txOptions = gasLimit ? { gasLimit } : {};
     if (gasLimit) {
       console.log(`[${context}] Using fixed gas limit: ${gasLimit}`);
+    }
+
+    // Add pre-fetched gas data to avoid redundant RPC calls
+    if (gasFetchPromise) {
+      const feeData = await gasFetchPromise;
+      if (feeData.maxFeePerGas) {
+        txOptions.maxFeePerGas = feeData.maxFeePerGas;
+        txOptions.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
+      } else if (feeData.gasPrice) {
+        txOptions.gasPrice = feeData.gasPrice;
+      }
     }
 
     const redeemTx = await signingVaultContract.redeem(

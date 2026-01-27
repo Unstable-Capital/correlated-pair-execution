@@ -384,8 +384,11 @@ export function printCycleAnalysis(cycleResult, printFn = null) {
   print(`${'Elapsed'.padStart(10)} ${'Duration'.padStart(10)} ${'Type'.padEnd(12)} ${'Name'}`);
   print('-'.repeat(100));
 
-  // Print events in order
-  for (const event of events) {
+  // Sort events by elapsed time for correct timeline display
+  const sortedEvents = [...events].sort((a, b) => a.elapsed - b.elapsed);
+
+  // Print events in chronological order
+  for (const event of sortedEvents) {
     const elapsed = `${event.elapsed}ms`.padStart(10);
     const duration = event.type === 'RPC' ? `${event.durationMs}ms`.padStart(10) : ''.padStart(10);
     const type = event.type.padEnd(12);

@@ -140,7 +140,7 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 	};
 }
 
-export async function swap({ signingWallet, tokens, fromAmount, from, rawQuote, eip5792, chain}) {
+export async function swap({ signingWallet, tokens, fromAmount, from, rawQuote, eip5792, chain, gasFetchPromise}) {
 	const txs = getTxs({
 		fromAddress: signingWallet.address,
 		routerAddress: rawQuote.routerAddress,
@@ -154,6 +154,7 @@ export async function swap({ signingWallet, tokens, fromAmount, from, rawQuote, 
 
 	let settledAmount = null;
 	const { hash: txHash, gasUsed } = await sendTx(txs, signingWallet, {
+		gasFetchPromise,
 		onReceipt: (receipt) => {
 			const value = extractSettledAmount(receipt, tokens?.toToken?.address, signingWallet.address);
 			if (value != null) {

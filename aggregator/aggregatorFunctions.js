@@ -35,6 +35,9 @@ export async function swap({ protocol, chain, signingWallet, from, to, amount, e
   if (extra.eip5792) {
     swapArgs.eip5792 = extra.eip5792;
   }
+  if (extra.gasFetchPromise) {
+    swapArgs.gasFetchPromise = extra.gasFetchPromise;
+  }
 
   return adapter.swap(swapArgs);
 }

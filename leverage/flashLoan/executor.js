@@ -111,6 +111,7 @@ export class FlashLoanExecutor {
     signal = null,
     action = null,
     estimateGas = false,
+    gasFetchPromise = null,
   }) {
     // Validate Morpho requires market params
     if (lendingProtocol === LendingProtocol.MORPHO && !morphoMarketParams) {
@@ -207,6 +208,19 @@ export class FlashLoanExecutor {
     // Determine gas limit: use fixed limit or estimate
     let gasLimit = getGasLimit('flashLoanLeverage', estimateGas);
 
+    // Build transaction overrides with pre-fetched gas data (if available)
+    // This avoids redundant eth_gasPrice/eth_maxPriorityFeePerGas RPC calls
+    const txOverrides = {};
+    if (gasFetchPromise) {
+      const feeData = await gasFetchPromise;
+      if (feeData.maxFeePerGas) {
+        txOverrides.maxFeePerGas = feeData.maxFeePerGas;
+        txOverrides.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
+      } else if (feeData.gasPrice) {
+        txOverrides.gasPrice = feeData.gasPrice;
+      }
+    }
+
     if (flashLoanProvider === FlashLoanProvider.BALANCER) {
       if (!gasLimit) {
         // Estimate gas and apply buffer
@@ -218,7 +232,7 @@ export class FlashLoanExecutor {
       }
 
       logMilestone('ETHERS_TX_SENT', { operation: 'leverage', provider: 'balancer' });
-      tx = await this.contract.leverageWithBalancer(...leverageArgs, { gasLimit });
+      tx = await this.contract.leverageWithBalancer(...leverageArgs, { ...txOverrides, gasLimit });
     } else {
       if (!gasLimit) {
         // Estimate gas and apply buffer
@@ -230,7 +244,7 @@ export class FlashLoanExecutor {
       }
 
       logMilestone('ETHERS_TX_SENT', { operation: 'leverage', provider: 'morpho' });
-      tx = await this.contract.leverageWithMorpho(...leverageArgs, { gasLimit });
+      tx = await this.contract.leverageWithMorpho(...leverageArgs, { ...txOverrides, gasLimit });
     }
 
     console.log(`[FlashLoan Executor] Transaction sent: ${tx.hash}`);
@@ -306,6 +320,7 @@ export class FlashLoanExecutor {
     signal = null,
     action = null,
     estimateGas = false,
+    gasFetchPromise = null,
   }) {
     // Validate Morpho requires market params
     if (lendingProtocol === LendingProtocol.MORPHO && !morphoMarketParams) {
@@ -435,6 +450,19 @@ export class FlashLoanExecutor {
     // Determine gas limit: use fixed limit or estimate
     let gasLimit = getGasLimit('flashLoanDeleverage', estimateGas);
 
+    // Build transaction overrides with pre-fetched gas data (if available)
+    // This avoids redundant eth_gasPrice/eth_maxPriorityFeePerGas RPC calls
+    const txOverrides = {};
+    if (gasFetchPromise) {
+      const feeData = await gasFetchPromise;
+      if (feeData.maxFeePerGas) {
+        txOverrides.maxFeePerGas = feeData.maxFeePerGas;
+        txOverrides.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
+      } else if (feeData.gasPrice) {
+        txOverrides.gasPrice = feeData.gasPrice;
+      }
+    }
+
     if (flashLoanProvider === FlashLoanProvider.BALANCER) {
       if (!gasLimit) {
         // Estimate gas and apply buffer
@@ -446,7 +474,7 @@ export class FlashLoanExecutor {
       }
 
       logMilestone('ETHERS_TX_SENT', { operation: 'deleverage', provider: 'balancer' });
-      tx = await this.contract.deleverageWithBalancer(...deleverageArgs, { gasLimit });
+      tx = await this.contract.deleverageWithBalancer(...deleverageArgs, { ...txOverrides, gasLimit });
     } else {
       if (!gasLimit) {
         // Estimate gas and apply buffer
@@ -458,7 +486,7 @@ export class FlashLoanExecutor {
       }
 
       logMilestone('ETHERS_TX_SENT', { operation: 'deleverage', provider: 'morpho' });
-      tx = await this.contract.deleverageWithMorpho(...deleverageArgs, { gasLimit });
+      tx = await this.contract.deleverageWithMorpho(...deleverageArgs, { ...txOverrides, gasLimit });
     }
 
     console.log(`[FlashLoan Executor] Transaction sent: ${tx.hash}`);
