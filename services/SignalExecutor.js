@@ -26,7 +26,7 @@
  *   });
  */
 
-import { logTrade } from './logger.js';
+import { logTrade, logMilestone, consoleWrite } from './logger.js';
 import { PositionStateMachine } from './positionStateMachine.js';
 import { ArithmeticMeanStrategy } from './strategies/mean/ArithmeticMeanStrategy.js';
 import { actionRegistry as defaultActionRegistry } from './actions/index.js';
@@ -99,6 +99,7 @@ export class SignalExecutor {
           thresholds.currentValue
         );
       }
+      logMilestone('SIGNAL_DETERMINED', { signal });
 
       // Step 4: Get position data (uses lower-level caches in TokenService and providers)
       const positionData = await this.getPositionData(config);
@@ -106,6 +107,7 @@ export class SignalExecutor {
       // Step 5: Determine position state and action
       const { position, action, token0TargetLTV, token1TargetLTV } =
         this._determinePositionAndAction(positionData, signal, config);
+      logMilestone('ACTION_DETERMINED', { position, action });
 
       // Step 6: Log non-trivial actions
       if (action !== Action.NO_ACTION) {
@@ -134,13 +136,17 @@ export class SignalExecutor {
         );
         // Refresh position after successful action
         // Invalidate lower caches and fetch fresh data
+        let positionRefreshAttempted = false; // Track to avoid double-fetch in catch
         if (successfulTxHashes.length > 0) {
           this._invalidateLowerCaches(config);
+          positionRefreshAttempted = true;
           const refreshedData = await this.getPositionData(config);
           const refreshedPosition = this._determinePositionState(refreshedData, config);
           console.log(`[SignalExecutor] Position after ${action}: ${refreshedPosition}`);
           result = { ...result, position: refreshedPosition };
           resultPositionData = refreshedData;
+          // Fire-and-forget nonce refetch for next cycle (has internal try/catch)
+          this._refetchNonce(config);
         }
       }
 
@@ -159,6 +165,20 @@ export class SignalExecutor {
       // (e.g., approve succeeded but swap failed, or first of multiple txs succeeded)
       if (successfulTxHashes.length > 0) {
         this._invalidateLowerCaches(config);
+        // Refresh position so we know actual state after partial execution
+        // Skip if error came from position refresh to avoid double-fetch
+        if (!positionRefreshAttempted) {
+          try {
+            const refreshedData = await this.getPositionData(config);
+            const refreshedPosition = this._determinePositionState(refreshedData, config);
+            console.log(`[SignalExecutor] Position after error (partial execution): ${refreshedPosition}`);
+            this.position = refreshedPosition;
+          } catch (refreshErr) {
+            console.warn('[SignalExecutor] Failed to refresh position after error:', refreshErr.message);
+          }
+        }
+        // Fire-and-forget nonce refetch for next cycle (has internal try/catch)
+        this._refetchNonce(config);
       }
       // No successful txs: quote failures, RPC errors - don't invalidate
       throw err;
@@ -170,12 +190,13 @@ export class SignalExecutor {
   // ===========================================================================
 
   /**
-   * Invalidate lower-level caches (TokenService and providers).
+   * Invalidate lower-level caches (TokenService, providers, nonce).
    * Called after successful action execution to ensure fresh data on next read.
+   * Does NOT refetch - call _refetchCaches for that.
    * @private
    */
   _invalidateLowerCaches(config) {
-    const { tokenService, lendingProviderManager } = config;
+    const { tokenService, lendingProviderManager, signer } = config;
 
     // Invalidate TokenService wallet cache (both legacy and granular)
     if (tokenService) {
@@ -187,7 +208,30 @@ export class SignalExecutor {
       lendingProviderManager.invalidateAllCaches();
     }
 
+    // Invalidate nonce cache
+    const provider = signer?.provider;
+    if (provider && typeof provider.invalidateCachedNonce === 'function') {
+      provider.invalidateCachedNonce();
+    }
+
     console.log('[SignalExecutor] Lower-level caches invalidated');
+  }
+
+  /**
+   * Refetch nonce cache for next cycle.
+   * @private
+   */
+  async _refetchNonce(config) {
+    const { signer } = config;
+    const provider = signer?.provider;
+    if (provider) {
+      try {
+        await provider.send('eth_getTransactionCount', [signer.address, 'pending']);
+        consoleWrite('log', '[SignalExecutor] Nonce cache refreshed (fire-and-forget, appears after cycle)');
+      } catch (err) {
+        consoleWrite('warn', `[SignalExecutor] Failed to refresh nonce cache (fire-and-forget): ${err.message}`);
+      }
+    }
   }
 
   /**
@@ -389,6 +433,12 @@ export class SignalExecutor {
     const { tokenService, signer, lendingProviderManager, chain, approveToken } = config;
     const { action, signal, token0TargetLTV, token1TargetLTV } = transition;
 
+    // Mark execution start for cycle profiling
+    logMilestone('EXECUTION_START', { action });
+
+    // Track first tx for profiling
+    let firstTxLogged = false;
+
     // Build action context
     const actionContext = {
       tokenService,
@@ -405,6 +455,14 @@ export class SignalExecutor {
       // Handlers should push to this when a tx succeeds
       // Used to determine if cache should be invalidated (any successful tx = state changed)
       successfulTxHashes,
+
+      // Cycle profiling: call this before sending first transaction
+      logFirstTx: () => {
+        if (!firstTxLogged) {
+          logMilestone('ETHERS_TX_SENT');
+          firstTxLogged = true;
+        }
+      },
 
       // Callback for position re-checking during action execution
       getPositionData: async () => {

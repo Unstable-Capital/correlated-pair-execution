@@ -201,6 +201,117 @@ describe('wrapProviderSend', () => {
     });
   });
 
+  describe('nonce caching', () => {
+    it('caches eth_getTransactionCount response', async () => {
+      const provider = createMockProvider({ eth_getTransactionCount: '0x5' });
+      wrapProviderSend(provider);
+
+      // First call hits the provider
+      const result1 = await provider.send('eth_getTransactionCount', ['0xabc', 'pending']);
+      assert.strictEqual(result1, '0x5');
+      assert.strictEqual(provider.calls.length, 1);
+
+      // Second call uses cache
+      const result2 = await provider.send('eth_getTransactionCount', ['0xabc', 'pending']);
+      assert.strictEqual(result2, '0x5');
+      assert.strictEqual(provider.calls.length, 1); // Still 1, used cache
+    });
+
+    it('optimistically increments nonce after eth_sendRawTransaction', async () => {
+      const provider = createMockProvider({
+        eth_getTransactionCount: '0x5',
+        eth_sendRawTransaction: '0xtxhash123',
+      });
+      wrapProviderSend(provider);
+
+      // Fetch nonce (caches it and captures address)
+      const nonce1 = await provider.send('eth_getTransactionCount', ['0xabc', 'pending']);
+      assert.strictEqual(nonce1, '0x5');
+
+      // Send tx (should optimistically increment cached nonce)
+      await provider.send('eth_sendRawTransaction', ['0xsignedtx']);
+
+      // Next nonce read should return incremented value from cache (optimistic)
+      const nonce2 = await provider.send('eth_getTransactionCount', ['0xabc', 'pending']);
+      assert.strictEqual(nonce2, '0x6'); // 5 + 1 = 6
+
+      // No async validation fetch - nonce refresh happens at end of trade cycle
+      // Should have: 1 initial get + 1 send (no validation fetch)
+      assert.strictEqual(provider.calls.filter(c => c.method === 'eth_getTransactionCount').length, 1);
+      assert.strictEqual(provider.calls.filter(c => c.method === 'eth_sendRawTransaction').length, 1);
+    });
+
+    it('invalidateCachedNonce clears the cache', async () => {
+      const provider = createMockProvider({ eth_getTransactionCount: '0xa' });
+      wrapProviderSend(provider);
+
+      // Cache the nonce
+      await provider.send('eth_getTransactionCount', ['0xabc', 'pending']);
+      assert.strictEqual(provider.calls.length, 1);
+
+      // Second call uses cache
+      await provider.send('eth_getTransactionCount', ['0xabc', 'pending']);
+      assert.strictEqual(provider.calls.length, 1);
+
+      // Invalidate cache
+      provider.invalidateCachedNonce();
+
+      // Now should fetch from provider again
+      await provider.send('eth_getTransactionCount', ['0xabc', 'pending']);
+      assert.strictEqual(provider.calls.length, 2);
+    });
+
+    it('handles multiple sequential txs correctly', async () => {
+      const provider = createMockProvider({
+        eth_getTransactionCount: '0x0',
+        eth_sendRawTransaction: '0xtxhash',
+      });
+      wrapProviderSend(provider);
+
+      // Initial nonce fetch
+      const nonce0 = await provider.send('eth_getTransactionCount', ['0xabc', 'pending']);
+      assert.strictEqual(nonce0, '0x0');
+
+      // Send 3 transactions (each triggers optimistic increment, no async validation)
+      await provider.send('eth_sendRawTransaction', ['0xtx1']);
+      await provider.send('eth_sendRawTransaction', ['0xtx2']);
+      await provider.send('eth_sendRawTransaction', ['0xtx3']);
+
+      // Nonce should be optimistically incremented 3 times
+      const nonce3 = await provider.send('eth_getTransactionCount', ['0xabc', 'pending']);
+      assert.strictEqual(nonce3, '0x3'); // 0 + 3 = 3
+
+      // No async validation fetches - nonce refresh happens at end of trade cycle
+      // 1 initial fetch only (subsequent reads hit cache)
+      assert.strictEqual(provider.calls.filter(c => c.method === 'eth_getTransactionCount').length, 1);
+      assert.strictEqual(provider.calls.filter(c => c.method === 'eth_sendRawTransaction').length, 3);
+    });
+
+    it('invalidates nonce cache on tx failure', async () => {
+      const provider = createMockProvider({
+        eth_getTransactionCount: '0x5',
+        eth_sendRawTransaction: new Error('tx failed'),
+      });
+      wrapProviderSend(provider);
+
+      // Cache the nonce
+      await provider.send('eth_getTransactionCount', ['0xabc', 'pending']);
+      assert.strictEqual(provider.calls.length, 1);
+
+      // Second call uses cache
+      const cached = await provider.send('eth_getTransactionCount', ['0xabc', 'pending']);
+      assert.strictEqual(cached, '0x5');
+      assert.strictEqual(provider.calls.length, 1);
+
+      // Tx fails - should invalidate cache
+      await assert.rejects(() => provider.send('eth_sendRawTransaction', ['0xtx']));
+
+      // Next nonce fetch should hit provider (cache was invalidated)
+      await provider.send('eth_getTransactionCount', ['0xabc', 'pending']);
+      assert.strictEqual(provider.calls.filter(c => c.method === 'eth_getTransactionCount').length, 2);
+    });
+  });
+
   describe('queue name resolution', () => {
     it('uses explicit queueName option', async () => {
       const mockToken = createFixtureToken();

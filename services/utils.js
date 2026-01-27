@@ -108,8 +108,8 @@ export async function fetchPosition({ tokenService, userAddress, providers, sign
  */
 export function buildAggregatedPosition(providers, context) {
   const aggregated = {
-    token0: { usdPrice: null, collateral: 0, debt: 0, asset: 0, net: 0, usdNet: 0 },
-    token1: { usdPrice: null, collateral: 0, debt: 0, asset: 0, net: 0, usdNet: 0 },
+    token0: { usdPrice: null, collateral: 0, debt: 0, asset: 0, net: 0, usdNet: 0, collateralWei: 0n, debtWei: 0n, assetWei: 0n },
+    token1: { usdPrice: null, collateral: 0, debt: 0, asset: 0, net: 0, usdNet: 0, collateralWei: 0n, debtWei: 0n, assetWei: 0n },
   };
 
   for (const provider of providers) {
@@ -126,6 +126,10 @@ export function buildAggregatedPosition(providers, context) {
       aggregated.token0.collateral += Number(position.token0.collateral || 0);
       aggregated.token0.debt += Number(position.token0.debt || 0);
       aggregated.token0.asset += Number(position.token0.asset || 0);
+      // Aggregate raw wei values (BigInt arithmetic for precision)
+      aggregated.token0.collateralWei += BigInt(position.token0.collateralWei || 0);
+      aggregated.token0.debtWei += BigInt(position.token0.debtWei || 0);
+      aggregated.token0.assetWei += BigInt(position.token0.assetWei || 0);
       if (aggregated.token0.usdPrice == null && position.token0.usdPrice) {
         aggregated.token0.usdPrice = Number(position.token0.usdPrice);
       }
@@ -136,6 +140,10 @@ export function buildAggregatedPosition(providers, context) {
       aggregated.token1.collateral += Number(position.token1.collateral || 0);
       aggregated.token1.debt += Number(position.token1.debt || 0);
       aggregated.token1.asset += Number(position.token1.asset || 0);
+      // Aggregate raw wei values (BigInt arithmetic for precision)
+      aggregated.token1.collateralWei += BigInt(position.token1.collateralWei || 0);
+      aggregated.token1.debtWei += BigInt(position.token1.debtWei || 0);
+      aggregated.token1.assetWei += BigInt(position.token1.assetWei || 0);
       if (aggregated.token1.usdPrice == null && position.token1.usdPrice) {
         aggregated.token1.usdPrice = Number(position.token1.usdPrice);
       }
@@ -147,6 +155,14 @@ export function buildAggregatedPosition(providers, context) {
   aggregated.token1.net = aggregated.token1.collateral + aggregated.token1.asset - aggregated.token1.debt;
   aggregated.token0.usdNet = aggregated.token0.net * (aggregated.token0.usdPrice || 0);
   aggregated.token1.usdNet = aggregated.token1.net * (aggregated.token1.usdPrice || 0);
+
+  // Convert wei to strings for JSON serialization
+  aggregated.token0.collateralWei = aggregated.token0.collateralWei.toString();
+  aggregated.token0.debtWei = aggregated.token0.debtWei.toString();
+  aggregated.token0.assetWei = aggregated.token0.assetWei.toString();
+  aggregated.token1.collateralWei = aggregated.token1.collateralWei.toString();
+  aggregated.token1.debtWei = aggregated.token1.debtWei.toString();
+  aggregated.token1.assetWei = aggregated.token1.assetWei.toString();
 
   return aggregated;
 }
@@ -173,6 +189,10 @@ export function mergePositions(walletPosition, protocolPosition) {
   position.token0.net = position.token0.wallet + position.token0.collateral + position.token0.asset - position.token0.debt;
   position.token0.usdPrice = Number(protocolPosition.token0.usdPrice);
   position.token0.usdNet = Number(protocolPosition.token0.usdNet) + position.token0.wallet * Number(protocolPosition.token0.usdPrice);
+  // Raw wei for contract calls (no precision loss)
+  position.token0.collateralWei = protocolPosition.token0.collateralWei || "0";
+  position.token0.debtWei = protocolPosition.token0.debtWei || "0";
+  position.token0.assetWei = protocolPosition.token0.assetWei || "0";
 
   // Add protocol data to token1
   position.token1.collateral = Number(protocolPosition.token1.collateral);
@@ -181,6 +201,10 @@ export function mergePositions(walletPosition, protocolPosition) {
   position.token1.net = position.token1.wallet + position.token1.collateral + position.token1.asset - position.token1.debt;
   position.token1.usdPrice = Number(protocolPosition.token1.usdPrice);
   position.token1.usdNet = Number(protocolPosition.token1.usdNet) + position.token1.wallet * Number(protocolPosition.token1.usdPrice);
+  // Raw wei for contract calls (no precision loss)
+  position.token1.collateralWei = protocolPosition.token1.collateralWei || "0";
+  position.token1.debtWei = protocolPosition.token1.debtWei || "0";
+  position.token1.assetWei = protocolPosition.token1.assetWei || "0";
 
   // Log position summary
   const msg1 = `[Position] ${position.token0.symbol} NET: ${position.token0.net.toFixed(6)} ($${position.token0.usdNet.toFixed(2)}) | wallet: ${position.token0.wallet} | collateral: ${position.token0.collateral} | asset: ${position.token0.asset} | debt: ${position.token0.debt}`;

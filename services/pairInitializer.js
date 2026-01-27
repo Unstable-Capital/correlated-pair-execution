@@ -327,6 +327,15 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
     dryRun: config.dryRun ?? false,
   };
 
+  // Prime nonce cache for first transaction (saves ~3s on first tx of each cycle)
+  // This goes through the rate limiter queue and caches the result in the provider closure
+  try {
+    await cfg.signer.provider.send('eth_getTransactionCount', [cfg.signer.address, 'pending']);
+    console.log(`${pairPrefix} [Main] Nonce cache primed for ${cfg.signer.address.slice(0, 10)}...`);
+  } catch (err) {
+    console.warn(`${pairPrefix} [Main] Failed to prime nonce cache:`, err.message);
+  }
+
   // Log DRY_RUN mode if active
   if (cfg.dryRun) {
     console.log(`[Pair ${i}] [Main] DRY_RUN mode - actions will be computed but NOT executed`);

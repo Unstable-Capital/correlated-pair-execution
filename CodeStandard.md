@@ -93,6 +93,28 @@ const borrowAmountWei = ethers.parseUnits(
 );  // Returns BigInt
 ```
 
+**Rule 5: Preserve raw wei for exact-match contract calls**
+
+When position data originates from on-chain queries and will be used in contract calls that must match exact on-chain state (e.g., swap amounts that must equal actual balance):
+
+```javascript
+// Provider: store raw wei alongside formatted values
+return {
+  token0: {
+    collateral: ethers.formatUnits(collateralWei, decimals),  // for display/math
+    collateralWei: collateralWei.toString(),                   // for contracts
+  }
+};
+
+// Consumer: use raw wei for contract calls
+const amount = BigInt(position.collateralWei);  // ✅ Exact - no precision loss
+
+// ❌ BAD - Number round-trip loses precision for large values
+const amount = ethers.parseUnits(String(position.collateral), decimals);
+```
+
+Note: `toFixed()` (Rule 4) is safe for computed values with buffers/slippage. Use raw wei (Rule 5) when the contract call must match exact on-chain state.
+
 ---
 
 ### Null Handling

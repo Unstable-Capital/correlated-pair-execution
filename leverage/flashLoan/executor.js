@@ -13,6 +13,7 @@
 import { ethers } from 'ethers';
 import { getOptimizedQuote, getContractSwapParams, encodeMorphoMarketParams } from './quoteHelper.js';
 import { flashLoanExecutorAbi, getGasLimit } from '../../config/index.js';
+import { logMilestone } from '../../services/logger.js';
 
 // Gas buffer percentage (50% extra to account for flash loan complexity and varying swap routes)
 // Only used when gas estimation is enabled
@@ -143,6 +144,7 @@ export class FlashLoanExecutor {
     }
 
     // Get optimized swap quote
+    logMilestone('QUOTE_FETCH_START', { operation: 'leverage' });
     const quoteResult = await getOptimizedQuote({
       chain,
       fromToken: debtToken,
@@ -162,6 +164,7 @@ export class FlashLoanExecutor {
       signal,
       action,
     });
+    logMilestone('QUOTE_FETCH_COMPLETE', { protocol: quoteResult.best.protocol });
 
     const swapParams = getContractSwapParams(quoteResult.best);
     console.log(`[FlashLoan Executor] Using ${quoteResult.best.protocol} for swap`);
@@ -214,6 +217,7 @@ export class FlashLoanExecutor {
         console.log(`[FlashLoan Executor] Using fixed gas limit: ${gasLimit}`);
       }
 
+      logMilestone('ETHERS_TX_SENT', { operation: 'leverage', provider: 'balancer' });
       tx = await this.contract.leverageWithBalancer(...leverageArgs, { gasLimit });
     } else {
       if (!gasLimit) {
@@ -225,6 +229,7 @@ export class FlashLoanExecutor {
         console.log(`[FlashLoan Executor] Using fixed gas limit: ${gasLimit}`);
       }
 
+      logMilestone('ETHERS_TX_SENT', { operation: 'leverage', provider: 'morpho' });
       tx = await this.contract.leverageWithMorpho(...leverageArgs, { gasLimit });
     }
 
@@ -347,6 +352,7 @@ export class FlashLoanExecutor {
     }
 
     // Get optimized swap quote (collateral → debt token)
+    logMilestone('QUOTE_FETCH_START', { operation: 'deleverage' });
     const quoteResult = await getOptimizedQuote({
       chain,
       fromToken: collateralToken,
@@ -366,6 +372,7 @@ export class FlashLoanExecutor {
       signal,
       action,
     });
+    logMilestone('QUOTE_FETCH_COMPLETE', { protocol: quoteResult.best.protocol });
 
     const swapParams = getContractSwapParams(quoteResult.best);
     console.log(`[FlashLoan Executor] Using ${quoteResult.best.protocol} for swap`);
@@ -438,6 +445,7 @@ export class FlashLoanExecutor {
         console.log(`[FlashLoan Executor] Using fixed gas limit: ${gasLimit}`);
       }
 
+      logMilestone('ETHERS_TX_SENT', { operation: 'deleverage', provider: 'balancer' });
       tx = await this.contract.deleverageWithBalancer(...deleverageArgs, { gasLimit });
     } else {
       if (!gasLimit) {
@@ -449,6 +457,7 @@ export class FlashLoanExecutor {
         console.log(`[FlashLoan Executor] Using fixed gas limit: ${gasLimit}`);
       }
 
+      logMilestone('ETHERS_TX_SENT', { operation: 'deleverage', provider: 'morpho' });
       tx = await this.contract.deleverageWithMorpho(...deleverageArgs, { gasLimit });
     }
 

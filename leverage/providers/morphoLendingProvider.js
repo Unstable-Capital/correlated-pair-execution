@@ -424,6 +424,12 @@ export class MorphoLendingProvider extends BaseProvider {
     // oraclePrice: price of 1 collateral token in loan token terms, scaled by 1e36
     // Example: If wstETH/WETH oracle returns 1.15e36, then 1 wstETH = 1.15 WETH
     // This is the SAME price Morpho uses for liquidation calculations
+    // Raw wei values for contract calls (avoid Number precision loss)
+    const token0CollateralWei = this.collateralSlot === "token0" ? collateralWei.toString() : "0";
+    const token0DebtWei = loanSlot === "token0" ? borrowAssetsWei.toString() : "0";
+    const token1CollateralWei = this.collateralSlot === "token1" ? collateralWei.toString() : "0";
+    const token1DebtWei = loanSlot === "token1" ? borrowAssetsWei.toString() : "0";
+
     return {
       token0: {
         usdPrice: token0Usd,
@@ -432,6 +438,10 @@ export class MorphoLendingProvider extends BaseProvider {
         asset: "0",
         net: token0Net.toString(),
         usdNet: token0UsdNet.toString(),
+        // Raw wei for contract calls (no precision loss)
+        collateralWei: token0CollateralWei,
+        debtWei: token0DebtWei,
+        assetWei: "0",
       },
       token1: {
         usdPrice: token1Usd,
@@ -440,6 +450,10 @@ export class MorphoLendingProvider extends BaseProvider {
         asset: "0",
         net: token1Net.toString(),
         usdNet: token1UsdNet.toString(),
+        // Raw wei for contract calls (no precision loss)
+        collateralWei: token1CollateralWei,
+        debtWei: token1DebtWei,
+        assetWei: "0",
       },
       // Morpho oracle data for ratio-based leverage calculations
       morphoOracle: {

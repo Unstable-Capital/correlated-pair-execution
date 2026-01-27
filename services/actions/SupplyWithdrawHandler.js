@@ -89,17 +89,20 @@ export class SupplyWithdrawHandler extends ActionHandler {
 
     // Step 1: Check if there's idle opposite token to swap first (use cached balance)
     let oppositeBalanceNum;
+    let oppositeBalanceWei;
     if (tokenService.hasPosition()) {
       const cachedPos = tokenService.readPosition({ userAddress: signer.address });
       oppositeBalanceNum = cachedPos[oppositeSlot].wallet;
+      oppositeBalanceWei = cachedPos[oppositeSlot].walletWei;
     } else {
       // Fallback for tests that don't populate cache
       const oppBal = await oppositeTokenContract.balanceOf(signer.address);
       oppositeBalanceNum = parseFloat(ethers.formatUnits(oppBal, oppositeToken.decimals));
+      oppositeBalanceWei = oppBal.toString();
     }
 
     if (oppositeBalanceNum > 0) {
-      const oppositeBalance = ethers.parseUnits(oppositeBalanceNum.toFixed(oppositeToken.decimals), oppositeToken.decimals);
+      const oppositeBalance = oppositeBalanceWei; // Use raw wei directly
       const oppositeValueUsd = oppositeBalanceNum * oppositePriceUsd;
 
       if (oppositeValueUsd >= SWAP_DUST_THRESHOLD_USD) {

@@ -235,10 +235,11 @@ function extractRpcContext(method, params) {
  */
 export function logRpc(method, ms, { timestamp, params } = {}) {
   try {
+    const ts = timestamp || Date.now();
     recordRpcTiming(method, ms, false);
+    recordCycleRpc(method, ms, ts);
     const ctx = als.getStore();
     if (ctx?.rpcStream && typeof ctx.rpcStream.write === 'function') {
-      const ts = timestamp || Date.now();
       const { target, selector, txHash } = extractRpcContext(method, params);
       // CSV: timestamp,method,target,selector,txHash,ms
       ctx.rpcStream.write(`${ts},${method},${target},${selector},${txHash},${ms}\n`);
@@ -272,4 +273,172 @@ export function logRpcErr(method, ms, err, { timestamp, params } = {}) {
   } catch (_) {
     // best-effort, never throw
   }
+}
+
+// ============ Cycle Profiling ============
+// Track milestones and RPC calls within a trade cycle for timing analysis
+let currentCycle = null;
+let cycleEvents = [];
+
+/**
+ * Start a new cycle for profiling.
+ * @param {string} [label='CYCLE'] - Label for the cycle
+ * @returns {string} Cycle ID
+ */
+export function startCycle(label = 'CYCLE') {
+  const cycleId = `${label}_${Date.now()}`;
+  currentCycle = { id: cycleId, label, startTime: Date.now() };
+  cycleEvents = [];
+  logMilestone('CYCLE_START');
+  return cycleId;
+}
+
+/**
+ * End the current cycle and return results.
+ * @returns {{ id: string, label: string, events: Array, durationMs: number } | null}
+ */
+export function endCycle() {
+  if (!currentCycle) return null;
+  logMilestone('CYCLE_END');
+  const result = {
+    id: currentCycle.id,
+    label: currentCycle.label,
+    events: [...cycleEvents],
+    durationMs: Date.now() - currentCycle.startTime,
+  };
+  currentCycle = null;
+  cycleEvents = [];
+  return result;
+}
+
+/**
+ * Log a milestone event within the current cycle.
+ * @param {string} name - Milestone name (e.g., 'SIGNAL_DETERMINED', 'ACTION_DETERMINED', 'ETHERS_TX_SENT')
+ * @param {Object} [metadata={}] - Additional metadata to include
+ */
+export function logMilestone(name, metadata = {}) {
+  if (!currentCycle) return;
+  cycleEvents.push({
+    type: 'MILESTONE',
+    name,
+    timestamp: Date.now(),
+    elapsed: Date.now() - currentCycle.startTime,
+    ...metadata,
+  });
+}
+
+/**
+ * Record an RPC call in the current cycle (called from logRpc).
+ * @param {string} method - RPC method name
+ * @param {number} ms - Duration in milliseconds
+ * @param {number} timestamp - Request start timestamp
+ */
+function recordCycleRpc(method, ms, timestamp) {
+  if (!currentCycle) return;
+  cycleEvents.push({
+    type: 'RPC',
+    name: method,
+    timestamp,
+    elapsed: timestamp - currentCycle.startTime,
+    durationMs: ms,
+  });
+}
+
+/**
+ * Get the current cycle state (for testing/debugging).
+ * @returns {{ id: string, label: string, startTime: number, eventCount: number } | null}
+ */
+export function getCurrentCycle() {
+  if (!currentCycle) return null;
+  return {
+    id: currentCycle.id,
+    label: currentCycle.label,
+    startTime: currentCycle.startTime,
+    eventCount: cycleEvents.length,
+  };
+}
+
+/**
+ * Print cycle analysis with timeline and critical path metrics.
+ * Uses consoleWrite to bypass quiet mode so output is always visible.
+ * @param {Object} [cycleResult] - Result from endCycle(), or uses last ended cycle events
+ * @param {Function} [printFn] - Optional print function (for testing)
+ */
+export function printCycleAnalysis(cycleResult, printFn = null) {
+  const events = cycleResult?.events || cycleEvents;
+  const durationMs = cycleResult?.durationMs;
+  const label = cycleResult?.label || 'CYCLE';
+
+  // Use consoleWrite to bypass quiet mode, or custom print function for testing
+  const print = printFn || ((...args) => consoleWrite('log', ...args));
+
+  if (events.length === 0) {
+    print('[Cycle Analysis] No events recorded');
+    return;
+  }
+
+  print(`\n[Cycle Analysis] ${label}`);
+  print('='.repeat(100));
+
+  // Timeline header
+  print(`${'Elapsed'.padStart(10)} ${'Duration'.padStart(10)} ${'Type'.padEnd(12)} ${'Name'}`);
+  print('-'.repeat(100));
+
+  // Print events in order
+  for (const event of events) {
+    const elapsed = `${event.elapsed}ms`.padStart(10);
+    const duration = event.type === 'RPC' ? `${event.durationMs}ms`.padStart(10) : ''.padStart(10);
+    const type = event.type.padEnd(12);
+    print(`${elapsed} ${duration} ${type} ${event.name}`);
+  }
+
+  print('-'.repeat(100));
+
+  // Calculate critical path metrics
+  const milestones = events.filter(e => e.type === 'MILESTONE');
+  const rpcs = events.filter(e => e.type === 'RPC');
+
+  const actionDetermined = milestones.find(m => m.name === 'ACTION_DETERMINED');
+  const firstTxSent = milestones.find(m => m.name === 'ETHERS_TX_SENT');
+
+  print('\n[Critical Path Metrics]');
+
+  if (actionDetermined && firstTxSent) {
+    const criticalPathMs = firstTxSent.elapsed - actionDetermined.elapsed;
+    const criticalRpcs = rpcs.filter(r => r.elapsed >= actionDetermined.elapsed && r.elapsed <= firstTxSent.elapsed);
+    print(`  ACTION_DETERMINED → ETHERS_TX_SENT: ${criticalPathMs}ms`);
+    print(`  RPC calls in critical path: ${criticalRpcs.length}`);
+    if (criticalRpcs.length > 0) {
+      const rpcTime = criticalRpcs.reduce((sum, r) => sum + r.durationMs, 0);
+      print(`  Total RPC time in critical path: ${rpcTime}ms`);
+    }
+  } else {
+    print('  (ACTION_DETERMINED or ETHERS_TX_SENT milestone not found)');
+  }
+
+  // RPC summary
+  print('\n[RPC Summary]');
+  print(`  Total RPC calls: ${rpcs.length}`);
+  if (rpcs.length > 0) {
+    const totalRpcTime = rpcs.reduce((sum, r) => sum + r.durationMs, 0);
+    print(`  Total RPC time: ${totalRpcTime}ms`);
+
+    // Group by method
+    const byMethod = {};
+    for (const rpc of rpcs) {
+      if (!byMethod[rpc.name]) byMethod[rpc.name] = { count: 0, totalMs: 0 };
+      byMethod[rpc.name].count++;
+      byMethod[rpc.name].totalMs += rpc.durationMs;
+    }
+    print('  By method:');
+    for (const [method, data] of Object.entries(byMethod).sort((a, b) => b[1].count - a[1].count)) {
+      print(`    ${method}: ${data.count} calls, ${data.totalMs}ms total`);
+    }
+  }
+
+  if (durationMs) {
+    print(`\n  Total cycle duration: ${durationMs}ms`);
+  }
+
+  print('');
 }

@@ -694,8 +694,10 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         address approvalTarget,
         bytes memory swapCalldata
     ) internal returns (uint256) {
-        // Approve the approvalTarget (may differ from swapTarget for aggregators like ParaSwap)
-        IERC20(fromToken).forceApprove(approvalTarget, amount);
+        // Approve max to avoid rounding mismatches between withdrawn amounts and pre-computed swap calldata.
+        // For example, Morpho withdrawals may return 1 wei less than expected due to interest accrual timing.
+        // The approval is cleared to 0 after the swap, so max approval is safe.
+        IERC20(fromToken).forceApprove(approvalTarget, type(uint256).max);
 
         uint256 balanceBefore = IERC20(toToken).balanceOf(address(this));
 
@@ -831,13 +833,11 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         } else {
             IMorphoBlue.MarketParams memory marketParams = abi.decode(extraData, (IMorphoBlue.MarketParams));
 
-            // Handle max withdrawal - query actual collateral balance
+            // Handle max withdrawal - query actual collateral balance from Morpho position
             uint256 withdrawAmount = amount;
             if (amount == type(uint256).max) {
-                // Compute market ID from params
                 bytes32 marketId = keccak256(abi.encode(marketParams));
-                // Query position to get actual collateral
-                (, , uint128 collateral) = morphoBlue.position(marketId, owner);
+                (,, uint128 collateral) = morphoBlue.position(marketId, owner);
                 withdrawAmount = uint256(collateral);
             }
 

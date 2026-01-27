@@ -360,12 +360,14 @@ export class TokenService {
         decimals: this.token0.decimals,
         address: this.token0.address,
         wallet: Number(ethers.formatUnits(balance0Entry.value, this.token0.decimals)),
+        walletWei: balance0Entry.value.toString(), // Raw wei for contract calls
       },
       token1: {
         symbol: this.token1.symbol,
         decimals: this.token1.decimals,
         address: this.token1.address,
         wallet: Number(ethers.formatUnits(balance1Entry.value, this.token1.decimals)),
+        walletWei: balance1Entry.value.toString(), // Raw wei for contract calls
       },
     };
   }

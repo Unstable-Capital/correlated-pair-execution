@@ -167,7 +167,7 @@ if (await testAsync('fetchCurrent returns correct structure when initialized', a
   assert.ok(Math.abs(record.lidoPrice - 0.9) < 0.001, `Expected lidoPrice ~0.9, got ${record.lidoPrice}`);
 })) passed++; else failed++;
 
-if (await testAsync('fetchCurrent handles zero pooledEther', async () => {
+if (await testAsync('fetchCurrent throws on zero pooledEther', async () => {
   const fetcher = new LidoFetcher();
   fetcher.initialized = true;
 
@@ -177,9 +177,12 @@ if (await testAsync('fetchCurrent handles zero pooledEther', async () => {
     runner: { provider: { getBlockNumber: async () => 12345 } },
   };
 
-  const record = await fetcher.fetchCurrent();
-
-  assert.strictEqual(record.lidoPrice, 0, 'lidoPrice should be 0 when pooledEther is 0');
+  // Zero totalPooledEther is invalid on-chain state (would cause division by zero)
+  // Per CodeStandard: "Fail Fast, Fail Loud" - throw instead of returning lidoPrice: 0
+  await assert.rejects(
+    () => fetcher.fetchCurrent(),
+    { message: '[LidoFetcher] totalPooledEther is zero - invalid on-chain state' }
+  );
 })) passed++; else failed++;
 
 if (await testAsync('startPolling calls callback with fetched data', async () => {

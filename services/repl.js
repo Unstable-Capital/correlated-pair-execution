@@ -30,7 +30,7 @@
 
 import readline from 'readline';
 import { Signal } from './constants.js';
-import { enableQuietMode, disableQuietMode, isQuietMode, consoleWrite, writeToStream, printRpcStats, resetRpcStats } from './logger.js';
+import { enableQuietMode, disableQuietMode, isQuietMode, consoleWrite, writeToStream, printRpcStats, resetRpcStats, startCycle, endCycle, printCycleAnalysis } from './logger.js';
 import { CONFIG_FIELDS, getModifiableConfigs, validateConfigUpdate } from '../config/configValidation.js';
 import { ActionContext } from './actions/ActionContext.js';
 import { fetchPosition } from './utils.js';
@@ -292,6 +292,7 @@ Available commands:
                        dryRun, flashLoan, approveToken
   rpc              - Show RPC call timing stats (aggregated)
   rpc reset        - Reset RPC timing stats
+  (Cycle timing analysis is printed automatically after 'signal run')
   stop             - Stop the system gracefully
                      Aliases: exit, quit, q
   help             - Show this help message
@@ -397,25 +398,35 @@ Examples:
       return;
     }
 
-    // Run the cycle and capture result
+    // Run the cycle and capture result with profiling
     let result = null;
-    if (forcedSignal) {
-      print(`\n[REPL] Running cycle with FORCED signal: ${forcedSignal}`);
-      this.logToActivePair(`[REPL] Running cycle with forced signal: ${forcedSignal}`);
-      if (pair.executor?.runPipelineWithSignal) {
-        result = await pair.executor.runPipelineWithSignal(forcedSignal);
+    startCycle('SIGNAL_RUN');
+
+    try {
+      if (forcedSignal) {
+        print(`\n[REPL] Running cycle with FORCED signal: ${forcedSignal}`);
+        this.logToActivePair(`[REPL] Running cycle with forced signal: ${forcedSignal}`);
+        if (pair.executor?.runPipelineWithSignal) {
+          result = await pair.executor.runPipelineWithSignal(forcedSignal);
+        }
+      } else {
+        const computedSignal = thresholdInfo?.computedSignal || 'UNKNOWN';
+        print(`\n[REPL] Running cycle with COMPUTED signal: ${computedSignal}`);
+        this.logToActivePair(`[REPL] Running cycle with computed signal: ${computedSignal}`);
+        if (pair.executor?.runPipeline) {
+          result = await pair.executor.runPipeline();
+        }
       }
-    } else {
-      const computedSignal = thresholdInfo?.computedSignal || 'UNKNOWN';
-      print(`\n[REPL] Running cycle with COMPUTED signal: ${computedSignal}`);
-      this.logToActivePair(`[REPL] Running cycle with computed signal: ${computedSignal}`);
-      if (pair.executor?.runPipeline) {
-        result = await pair.executor.runPipeline();
+    } finally {
+      const cycleResult = endCycle();
+      print('[REPL] Cycle complete');
+      this.logToActivePair('[REPL] Cycle complete');
+
+      // Print cycle analysis for RPC timing benchmarking
+      if (cycleResult) {
+        printCycleAnalysis(cycleResult);
       }
     }
-
-    print('[REPL] Cycle complete');
-    this.logToActivePair('[REPL] Cycle complete');
 
     // Show position from pipeline result - uses same data handler already fetched
     // No separate fetch here to match production caching behavior exactly

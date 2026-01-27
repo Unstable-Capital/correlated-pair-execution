@@ -16,6 +16,7 @@ import {
 } from "./morphoEarningProvider.js";
 import { ILendingProviderManager } from "./ILendingProviderManager.js";
 import { FLASH_LOAN_ADDRESSES } from "../flashLoan/index.js";
+import { PositionCache } from "../../services/PositionCache.js";
 
 async function buildProvidersList({
   chain,
@@ -87,8 +88,8 @@ export class LendingProviderManager extends ILendingProviderManager {
     this.chain = chain;
     this.signingWallet = signingWallet;
     this._lastUserAddress = null;
-    // Flash loan liquidity cache: { token0: { morpho: BigInt, balancer: BigInt }, token1: { ... } }
-    this._flashLoanLiquidityCache = { token0: {}, token1: {} };
+    // Flash loan liquidity cache using PositionCache (same pattern as providers)
+    this._flashLoanCache = new PositionCache();
   }
 
   get nonZeroMarketIds() {
@@ -924,49 +925,9 @@ export class LendingProviderManager extends ILendingProviderManager {
       allSpecs.push(...specs);
     }
 
-    // Add flash loan liquidity specs (check both tokens at both providers)
-    const flashLoanAddrs = FLASH_LOAN_ADDRESSES[this.chain];
-    if (flashLoanAddrs && this.tokenService) {
-      const erc20BalanceOfAbi = ['function balanceOf(address) view returns (uint256)'];
-      const token0Addr = this.tokenService.getAddress('token0');
-      const token1Addr = this.tokenService.getAddress('token1');
-
-      // Morpho liquidity for both tokens
-      if (flashLoanAddrs.morphoBlue) {
-        allSpecs.push({
-          name: 'flashLoan:token0:morpho',
-          target: token0Addr,
-          abi: erc20BalanceOfAbi,
-          method: 'balanceOf',
-          args: [flashLoanAddrs.morphoBlue],
-        });
-        allSpecs.push({
-          name: 'flashLoan:token1:morpho',
-          target: token1Addr,
-          abi: erc20BalanceOfAbi,
-          method: 'balanceOf',
-          args: [flashLoanAddrs.morphoBlue],
-        });
-      }
-
-      // Balancer liquidity for both tokens
-      if (flashLoanAddrs.balancerVault) {
-        allSpecs.push({
-          name: 'flashLoan:token0:balancer',
-          target: token0Addr,
-          abi: erc20BalanceOfAbi,
-          method: 'balanceOf',
-          args: [flashLoanAddrs.balancerVault],
-        });
-        allSpecs.push({
-          name: 'flashLoan:token1:balancer',
-          target: token1Addr,
-          abi: erc20BalanceOfAbi,
-          method: 'balanceOf',
-          args: [flashLoanAddrs.balancerVault],
-        });
-      }
-    }
+    // Add flash loan liquidity specs (only if not cached)
+    const flashLoanSpecs = this.getFlashLoanMulticallSpecs();
+    allSpecs.push(...flashLoanSpecs);
 
     return allSpecs;
   }
@@ -987,18 +948,7 @@ export class LendingProviderManager extends ILendingProviderManager {
     }
 
     // Cache flash loan liquidity results
-    if (values['flashLoan:token0:morpho'] !== undefined) {
-      this._flashLoanLiquidityCache.token0.morpho = values['flashLoan:token0:morpho'];
-    }
-    if (values['flashLoan:token1:morpho'] !== undefined) {
-      this._flashLoanLiquidityCache.token1.morpho = values['flashLoan:token1:morpho'];
-    }
-    if (values['flashLoan:token0:balancer'] !== undefined) {
-      this._flashLoanLiquidityCache.token0.balancer = values['flashLoan:token0:balancer'];
-    }
-    if (values['flashLoan:token1:balancer'] !== undefined) {
-      this._flashLoanLiquidityCache.token1.balancer = values['flashLoan:token1:balancer'];
-    }
+    this.parseFlashLoanResults(values);
   }
 
   /**
@@ -1007,12 +957,20 @@ export class LendingProviderManager extends ILendingProviderManager {
    * @returns {{ morpho: BigInt|undefined, balancer: BigInt|undefined }}
    */
   getFlashLoanLiquidity(tokenSlot) {
-    return this._flashLoanLiquidityCache[tokenSlot] || {};
+    const morphoKey = `flashLoan:${tokenSlot}:morpho`;
+    const balancerKey = `flashLoan:${tokenSlot}:balancer`;
+    const morphoEntry = this._flashLoanCache.get(morphoKey);
+    const balancerEntry = this._flashLoanCache.get(balancerKey);
+    return {
+      morpho: morphoEntry.valid ? morphoEntry.value : undefined,
+      balancer: balancerEntry.valid ? balancerEntry.value : undefined,
+    };
   }
 
   /**
    * Get multicall specs for flash loan liquidity only.
    * Called by fetchPosition to batch flash loan liquidity checks with other specs.
+   * Only returns specs if cache is empty (follows position caching pattern).
    * @returns {Array<Object>} Multicall specs for flash loan liquidity
    */
   getFlashLoanMulticallSpecs() {
@@ -1027,40 +985,47 @@ export class LendingProviderManager extends ILendingProviderManager {
     const token0Addr = this.tokenService.getAddress('token0');
     const token1Addr = this.tokenService.getAddress('token1');
 
-    // Morpho liquidity for both tokens
+    // Only add specs for uncached keys (same pattern as providers)
     if (flashLoanAddrs.morphoBlue) {
-      specs.push({
-        name: 'flashLoan:token0:morpho',
-        target: token0Addr,
-        abi: erc20BalanceOfAbi,
-        method: 'balanceOf',
-        args: [flashLoanAddrs.morphoBlue],
-      });
-      specs.push({
-        name: 'flashLoan:token1:morpho',
-        target: token1Addr,
-        abi: erc20BalanceOfAbi,
-        method: 'balanceOf',
-        args: [flashLoanAddrs.morphoBlue],
-      });
+      if (!this._flashLoanCache.isValid('flashLoan:token0:morpho')) {
+        specs.push({
+          name: 'flashLoan:token0:morpho',
+          target: token0Addr,
+          abi: erc20BalanceOfAbi,
+          method: 'balanceOf',
+          args: [flashLoanAddrs.morphoBlue],
+        });
+      }
+      if (!this._flashLoanCache.isValid('flashLoan:token1:morpho')) {
+        specs.push({
+          name: 'flashLoan:token1:morpho',
+          target: token1Addr,
+          abi: erc20BalanceOfAbi,
+          method: 'balanceOf',
+          args: [flashLoanAddrs.morphoBlue],
+        });
+      }
     }
 
-    // Balancer liquidity for both tokens
     if (flashLoanAddrs.balancerVault) {
-      specs.push({
-        name: 'flashLoan:token0:balancer',
-        target: token0Addr,
-        abi: erc20BalanceOfAbi,
-        method: 'balanceOf',
-        args: [flashLoanAddrs.balancerVault],
-      });
-      specs.push({
-        name: 'flashLoan:token1:balancer',
-        target: token1Addr,
-        abi: erc20BalanceOfAbi,
-        method: 'balanceOf',
-        args: [flashLoanAddrs.balancerVault],
-      });
+      if (!this._flashLoanCache.isValid('flashLoan:token0:balancer')) {
+        specs.push({
+          name: 'flashLoan:token0:balancer',
+          target: token0Addr,
+          abi: erc20BalanceOfAbi,
+          method: 'balanceOf',
+          args: [flashLoanAddrs.balancerVault],
+        });
+      }
+      if (!this._flashLoanCache.isValid('flashLoan:token1:balancer')) {
+        specs.push({
+          name: 'flashLoan:token1:balancer',
+          target: token1Addr,
+          abi: erc20BalanceOfAbi,
+          method: 'balanceOf',
+          args: [flashLoanAddrs.balancerVault],
+        });
+      }
     }
 
     return specs;
@@ -1072,17 +1037,16 @@ export class LendingProviderManager extends ILendingProviderManager {
    * @param {Object} values - Map of spec name -> decoded value from multicall
    */
   parseFlashLoanResults(values) {
-    if (values['flashLoan:token0:morpho'] !== undefined) {
-      this._flashLoanLiquidityCache.token0.morpho = values['flashLoan:token0:morpho'];
-    }
-    if (values['flashLoan:token1:morpho'] !== undefined) {
-      this._flashLoanLiquidityCache.token1.morpho = values['flashLoan:token1:morpho'];
-    }
-    if (values['flashLoan:token0:balancer'] !== undefined) {
-      this._flashLoanLiquidityCache.token0.balancer = values['flashLoan:token0:balancer'];
-    }
-    if (values['flashLoan:token1:balancer'] !== undefined) {
-      this._flashLoanLiquidityCache.token1.balancer = values['flashLoan:token1:balancer'];
+    const keys = [
+      'flashLoan:token0:morpho',
+      'flashLoan:token1:morpho',
+      'flashLoan:token0:balancer',
+      'flashLoan:token1:balancer',
+    ];
+    for (const key of keys) {
+      if (values[key] !== undefined) {
+        this._flashLoanCache.set(key, values[key]);
+      }
     }
   }
 
@@ -1120,6 +1084,9 @@ export class LendingProviderManager extends ILendingProviderManager {
     for (const provider of Object.values(this.providerMap)) {
       provider.invalidateCache();
     }
+
+    // Invalidate flash loan liquidity cache (vault balances change after tx)
+    this._flashLoanCache.invalidateAll();
   }
 
   /**

@@ -124,8 +124,10 @@ export async function flashLoanLeverage({
 
   // Read wallet balances from TokenService cache (populated by fetchPosition multicall)
   const walletPosition = tokenService.readPosition({ userAddress: signingWallet.address });
-  const collateralWalletNum = walletPosition[targetSlot].wallet;
-  const debtWalletNum = walletPosition[debtSlot].wallet;
+  const collateralWallet = walletPosition[targetSlot];
+  const debtWallet = walletPosition[debtSlot];
+  const collateralWalletNum = collateralWallet.wallet;
+  const debtWalletNum = debtWallet.wallet;
 
   // Get provider-specific position data for Morpho oracle price
   // readLendingPosition uses bestBorrow[slot], so pass debtSlot to get the right market
@@ -212,17 +214,15 @@ export async function flashLoanLeverage({
   // Detect contributions from wallet - both tokens can be contributed
   // Debt token is added before swap (increases swap input)
   // Collateral token is added after swap (increases deposit amount)
-  // Convert cached Number values back to BigInt wei for contract calls
-  const debtWalletBalanceWei = ethers.parseUnits(debtWalletNum.toFixed(debtDecimals), debtDecimals);
-  const collateralWalletBalanceWei = ethers.parseUnits(collateralWalletNum.toFixed(collateralDecimals), collateralDecimals);
-  const debtContribution = debtWalletBalanceWei.toString();
-  const collateralContribution = collateralWalletBalanceWei.toString();
+  // Use raw wei from cache to avoid Number precision loss
+  const debtContribution = debtWallet.walletWei || "0";
+  const collateralContribution = collateralWallet.walletWei || "0";
 
-  if (debtWalletBalanceWei > 0n) {
-    console.log(`[FlashLoan Leverage] Contributing ${ethers.formatUnits(debtWalletBalanceWei, debtDecimals)} debt token from wallet (will be swapped to collateral)`);
+  if (BigInt(debtContribution) > 0n) {
+    console.log(`[FlashLoan Leverage] Contributing ${ethers.formatUnits(debtContribution, debtDecimals)} debt token from wallet (will be swapped to collateral)`);
   }
-  if (collateralWalletBalanceWei > 0n) {
-    console.log(`[FlashLoan Leverage] Contributing ${ethers.formatUnits(collateralWalletBalanceWei, collateralDecimals)} collateral from wallet (will be added to deposit)`);
+  if (BigInt(collateralContribution) > 0n) {
+    console.log(`[FlashLoan Leverage] Contributing ${ethers.formatUnits(collateralContribution, collateralDecimals)} collateral from wallet (will be added to deposit)`);
   }
 
   // Select flash loan provider
@@ -449,7 +449,11 @@ export async function flashLoanDeleverage({
   // Use MaxUint256 for collateral withdrawal to avoid dust from precision loss
   const collateralAmountWei = ethers.MaxUint256;
   // Pass expected amount for accurate swap quote (critical for proper deleverage)
-  const expectedCollateralWei = ethers.parseUnits(collateralAmount.toFixed(collateralDecimals), collateralDecimals);
+  // Use raw wei from position to avoid Number precision loss (Rule 5)
+  if (!collateralPos.collateralWei) {
+    throw new Error(`[FlashLoan Deleverage] Missing collateralWei for ${collateralSlot}. Provider must store raw wei values.`);
+  }
+  const expectedCollateralWei = BigInt(collateralPos.collateralWei);
 
   console.log(`[FlashLoan Deleverage] Flash loan amount: ${flashLoanAmount.toFixed(6)}`);
 
@@ -600,15 +604,11 @@ function getMorphoBorrowShares(lendingProviderManager, slot) {
     return null;
   }
 
-  // Read position data from provider (position is not a property, must call readPosition())
+  // Read position data from provider
   try {
     const position = provider.readPosition();
-    if (!position?.borrowShares) {
-      console.warn(`[getMorphoBorrowShares] No borrowShares found for slot ${slot}, marketId: ${marketInfo.id}`);
-    }
     return position?.borrowShares || null;
   } catch (error) {
-    console.error(`[getMorphoBorrowShares] Failed to read position for slot ${slot}:`, error.message);
     return null;
   }
 }

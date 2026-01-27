@@ -97,11 +97,15 @@ export async function leverage({
     let currentDebtValueUsd;
 
     // Read wallet balances (prefer cached values, fall back to direct read for tests)
+    // Store both Number (for calculations) and Wei string (for contract calls per Rule 5)
     let targetWalletNum, borrowWalletNum;
+    let targetWalletWei, borrowWalletWei;
     if (tokenService.hasPosition()) {
       const cachedWalletPosition = tokenService.readPosition({ userAddress });
       targetWalletNum = cachedWalletPosition[targetSlot].wallet;
       borrowWalletNum = cachedWalletPosition[borrowSlot].wallet;
+      targetWalletWei = cachedWalletPosition[targetSlot].walletWei;
+      borrowWalletWei = cachedWalletPosition[borrowSlot].walletWei;
     } else {
       // Fallback for tests that don't populate cache
       const [targetBal, borrowBal] = await Promise.all([
@@ -110,6 +114,8 @@ export async function leverage({
       ]);
       targetWalletNum = parseFloat(ethers.formatUnits(targetBal, targetToken.decimals));
       borrowWalletNum = parseFloat(ethers.formatUnits(borrowBal, borrowToken.decimals));
+      targetWalletWei = targetBal.toString();
+      borrowWalletWei = borrowBal.toString();
     }
 
     if (isMorphoRatioBased) {
@@ -152,15 +158,14 @@ export async function leverage({
     if (additionalBorrowValueUsd <= 0.01) {
       console.log(`[Leverage] Already at or above trading LTV (${((currentDebtValueUsd / collateralValueUsd) * 100).toFixed(1)}%). No additional borrowing needed.`);
 
-      // Swap any borrow tokens in wallet to target (collateral) token (use cached balance)
+      // Swap any borrow tokens in wallet to target (collateral) token (use raw wei per Rule 5)
       if (borrowWalletNum > 0) {
-        const borrowWalletBalance = ethers.parseUnits(borrowWalletNum.toFixed(borrowToken.decimals), borrowToken.decimals);
         console.log(`[Leverage] Found ${borrowWalletNum} ${borrowToken.symbol} in wallet. Swapping to ${targetToken.symbol}...`);
         await executeSwap(
           chain,
           borrowToken.address,
           targetToken.address,
-          borrowWalletBalance.toString(),
+          borrowWalletWei,
           signingWallet,
           aggregator,
           slippage,
@@ -380,14 +385,18 @@ export async function deleverage({
     const debtPriceUsd = parseFloat(providerPosition[debtSlot].usdPrice);
 
     // Read wallet balance (prefer cached values, fall back to direct read for tests)
+    // Store both Number (for calculations) and Wei string (for contract calls per Rule 5)
     let collateralWalletNum;
+    let collateralWalletWei;
     if (tokenService.hasPosition()) {
       const cachedWalletPosition = tokenService.readPosition({ userAddress });
       collateralWalletNum = cachedWalletPosition[collateralSlot].wallet;
+      collateralWalletWei = cachedWalletPosition[collateralSlot].walletWei;
     } else {
       // Fallback for tests that don't populate cache
       const collateralBal = await collateralTokenContract.balanceOf(userAddress);
       collateralWalletNum = parseFloat(ethers.formatUnits(collateralBal, collateralToken.decimals));
+      collateralWalletWei = collateralBal.toString();
     }
 
     console.log(`[Deleverage] Current ${collateralToken.symbol} collateral: ${currentCollateral} (~$${(currentCollateral * collateralPriceUsd).toFixed(2)})`);
@@ -469,15 +478,14 @@ export async function deleverage({
       console.log(`[Deleverage] Already at or below trading LTV. No collateral can be withdrawn.`);
       console.log(`[Deleverage] Checking wallet for debt tokens to repay...`);
 
-      // Swap any collateral tokens in wallet to debt token (use cached balance)
+      // Swap any collateral tokens in wallet to debt token (use raw wei per Rule 5)
       if (collateralWalletNum > 0) {
-        const collateralWalletBalance = ethers.parseUnits(collateralWalletNum.toFixed(collateralToken.decimals), collateralToken.decimals);
         console.log(`[Deleverage] Found ${collateralWalletNum} ${collateralToken.symbol} in wallet. Swapping to ${debtToken.symbol}...`);
         await executeSwap(
           chain,
           collateralToken.address,
           debtToken.address,
-          collateralWalletBalance.toString(),
+          collateralWalletWei,
           signingWallet,
           aggregator,
           slippage,
@@ -1615,7 +1623,8 @@ export async function fixSingleCollateralBothDebt({
 
     console.log(`[FixSingleCollateralBothDebt] TIER 2: Swapping ${swapAmount.toFixed(6)} ${collateralToken.symbol} (~$${swapAmountUsd.toFixed(2)}) to ${orphanDebtToken.symbol}...`);
 
-    const swapAmountWei = ethers.parseUnits(swapAmount.toFixed(18), collateralToken.decimals);
+    // Use token's actual decimals for precision (computed value with buffer, Rule 4 applies)
+    const swapAmountWei = ethers.parseUnits(swapAmount.toFixed(collateralToken.decimals), collateralToken.decimals);
 
     await executeSwap(
       chain,

@@ -632,7 +632,7 @@ Examples:
     }
   }
 
-  // Provider array for all pairs (shared rate limiting RPC queue via wrap)
+  // Provider array for all pairs (shared rate limiting queue)
   config.provider = config.chain.map(chain => new JsonRpcProvider(rpcUrl[chain]));
   config.provider.forEach(provider => wrapProviderSend(provider, { queueName: "default" }));
 

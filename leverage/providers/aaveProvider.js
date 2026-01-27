@@ -236,14 +236,29 @@ export class AaveProvider extends BaseProvider {
     let token1Asset = "0";
     let token1Collateral = token1CollateralOrAsset;
 
+    // Raw wei values for contract calls (avoid Number precision loss)
+    const token0CollateralOrAssetWei = BigInt(token0ReserveData.currentATokenBalance ?? token0ReserveData[0] ?? 0);
+    const token0DebtWei = BigInt(token0ReserveData.currentVariableDebt ?? token0ReserveData[2] ?? 0);
+    const token1CollateralOrAssetWei = BigInt(token1ReserveData.currentATokenBalance ?? token1ReserveData[0] ?? 0);
+    const token1DebtWei = BigInt(token1ReserveData.currentVariableDebt ?? token1ReserveData[2] ?? 0);
+
+    let token0AssetWei = "0";
+    let token0CollateralWei = token0CollateralOrAssetWei.toString();
+    let token1AssetWei = "0";
+    let token1CollateralWei = token1CollateralOrAssetWei.toString();
+
     if (onlyOneBalance && !hasAnyDebt) {
       if (hasToken0Balance && this.hasRole(MarketRole.TOKEN0_EARNING)) {
         token0Asset = token0CollateralOrAsset;
         token0Collateral = "0";
+        token0AssetWei = token0CollateralOrAssetWei.toString();
+        token0CollateralWei = "0";
       }
       if (hasToken1Balance && this.hasRole(MarketRole.TOKEN1_EARNING)) {
         token1Asset = token1CollateralOrAsset;
         token1Collateral = "0";
+        token1AssetWei = token1CollateralOrAssetWei.toString();
+        token1CollateralWei = "0";
       }
     }
 
@@ -272,6 +287,10 @@ export class AaveProvider extends BaseProvider {
         asset: token0Asset,
         net: token0Net,
         usdNet: token0UsdNet,
+        // Raw wei for contract calls (no precision loss)
+        collateralWei: token0CollateralWei,
+        debtWei: token0DebtWei.toString(),
+        assetWei: token0AssetWei,
       },
       token1: {
         usdPrice: token1Usd,
@@ -280,6 +299,10 @@ export class AaveProvider extends BaseProvider {
         asset: token1Asset,
         net: token1Net,
         usdNet: token1UsdNet,
+        // Raw wei for contract calls (no precision loss)
+        collateralWei: token1CollateralWei,
+        debtWei: token1DebtWei.toString(),
+        assetWei: token1AssetWei,
       },
     };
   }

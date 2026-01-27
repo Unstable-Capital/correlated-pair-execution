@@ -426,9 +426,17 @@ if (await test('invalidateCaches() calls lower-level invalidation methods', asyn
     invalidateCache: () => { tokenServiceInvalidated = true; },
   };
 
+  // Mock invalidateAllCaches to call tokenService.invalidateCache() (like real impl)
   const mockLendingProviderManager = {
     ...createMockLendingProviderManager(),
-    invalidateAllCaches: () => { providerManagerInvalidated = true; },
+    tokenService: mockTokenService,
+    invalidateAllCaches: function() {
+      providerManagerInvalidated = true;
+      // Real impl calls tokenService.invalidateCache() internally
+      if (this.tokenService) {
+        this.tokenService.invalidateCache();
+      }
+    },
   };
 
   const config = {
@@ -447,7 +455,9 @@ if (await test('invalidateCaches() calls lower-level invalidation methods', asyn
   executor.invalidateCaches(config);
 
   // Verify invalidation methods were called
-  assert.strictEqual(tokenServiceInvalidated, true);
+  // Note: Nonce cache is NOT invalidated here - managed at provider level
+  // (refreshed after successful tx, invalidated on tx failure)
+  assert.strictEqual(tokenServiceInvalidated, true);  // via manager.invalidateAllCaches
   assert.strictEqual(providerManagerInvalidated, true);
 })) passed++; else failed++;
 

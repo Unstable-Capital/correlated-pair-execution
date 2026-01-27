@@ -73,8 +73,11 @@ export function wrapProviderSend(provider, { queueName } = {}) {
   }
   const q = getQueue(inferred);
 
-  // Provider-local state (persists via `provider.send` closure on this wrapped provider)
-  let chainIdHex; // memoized eth_chainId response for this provider only
+  // Provider-local state (per-provider closure, NOT shared across providers)
+  // Each pair gets its own provider, so these caches are effectively per-pair.
+  // The rate limit queue IS shared across all providers (same API key).
+  let chainIdHex = null; // memoized eth_chainId for this provider (per-pair)
+  let cachedNonce = null; // memoized nonce, refreshed at end of trade cycle (per-pair)
 
   function pruneOld(now) {
     const cutoff = now - config.periodMs;
@@ -118,6 +121,18 @@ export function wrapProviderSend(provider, { queueName } = {}) {
             if (task.method === 'eth_chainId' && typeof result === 'string') {
               chainIdHex = result;
             }
+            // Cache nonce when fetched from chain
+            if (task.method === 'eth_getTransactionCount' && typeof result === 'string') {
+              const parsed = parseInt(result, 16);
+              // Only cache valid nonce values (parseInt returns NaN for malformed hex)
+              if (Number.isFinite(parsed)) {
+                cachedNonce = parsed;
+              }
+            }
+            // After successful tx: optimistic increment (end-of-cycle refresh corrects any drift)
+            if (task.method === 'eth_sendRawTransaction' && cachedNonce !== null) {
+              cachedNonce++;
+            }
             // Write RPC success CSV if available in context
             try {
               const ms = Date.now() - started;
@@ -126,6 +141,10 @@ export function wrapProviderSend(provider, { queueName } = {}) {
             task.resolve(result);
           })
           .catch(err => {
+            // On tx failure, invalidate nonce cache (nonce wasn't consumed)
+            if (task.method === 'eth_sendRawTransaction') {
+              cachedNonce = null;
+            }
             const ms = Date.now() - started;
             console.log('[RPC-ERR]', { method: task.method, ms, err: err?.code || err?.message });
             try {
@@ -166,10 +185,19 @@ export function wrapProviderSend(provider, { queueName } = {}) {
       resolve(chainIdHex);
       return;
     }
+    // Short-circuit cached nonce (per-pair, since each pair has own provider)
+    if (method === 'eth_getTransactionCount' && cachedNonce !== null) {
+      resolve('0x' + cachedNonce.toString(16));
+      return;
+    }
     // Push the task to the shared queue, not necessarily running immediately
     q.pending.push({ method, params, resolve, reject, send: originalSend });
     scheduleDrain();
   });
+
+  // Expose invalidation method for end-of-cycle nonce refresh
+  // Called by SignalExecutor after successful txs, followed by a fresh fetch to prime cache
+  provider.invalidateCachedNonce = () => { cachedNonce = null; };
 
   return provider;
 }

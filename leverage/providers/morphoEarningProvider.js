@@ -345,6 +345,10 @@ export class MorphoEarningProvider extends BaseProvider {
         asset,
         net: asset,
         usdNet,
+        // Raw wei for contract calls (no precision loss)
+        collateralWei: "0",
+        debtWei: "0",
+        assetWei: assetsWei.toString(),
       },
     };
   }
