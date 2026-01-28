@@ -103,6 +103,14 @@ interface IMorphoBlue {
     function idToMarketParams(bytes32 id) external view returns (MarketParams memory);
 }
 
+// ERC4626 vault interface (for Morpho Earn vaults)
+interface IERC4626 {
+    function deposit(uint256 assets, address receiver) external returns (uint256 shares);
+    function redeem(uint256 shares, address receiver, address owner) external returns (uint256 assets);
+    function balanceOf(address owner) external view returns (uint256);
+    function asset() external view returns (address);
+}
+
 // Callback interfaces
 interface IMorphoFlashLoanCallback {
     function onMorphoFlashLoan(uint256 assets, bytes calldata data) external;
@@ -144,7 +152,8 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
     // Enums
     enum FlashLoanProvider { BALANCER, MORPHO }
     enum LendingProtocol { AAVE, MORPHO }
-    enum Operation { LEVERAGE, DELEVERAGE }
+    enum SupplyProtocol { MORPHO_VAULT, AAVE }  // For combined operations: vault (ERC4626) or direct Aave supply
+    enum Operation { LEVERAGE, DELEVERAGE, WITHDRAW_AND_LEVERAGE, DELEVERAGE_AND_SUPPLY }
 
     // Immutable addresses
     address public immutable owner;
@@ -184,6 +193,9 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         bytes swapCalldata;
         uint256 borrowAmount;
         bytes lendingExtraData;
+        // For combined operations (WITHDRAW_AND_LEVERAGE, DELEVERAGE_AND_SUPPLY)
+        SupplyProtocol supplyProtocol;  // MORPHO_VAULT or AAVE
+        address supplyAddress;          // Vault address (Morpho) or underlying asset address (Aave)
     }
 
     // Events
@@ -301,7 +313,9 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             approvalTarget: approvalTarget,
             swapCalldata: swapCalldata,
             borrowAmount: 0, // Not used for leverage (borrow = flashLoanAmount)
-            lendingExtraData: lendingExtraData
+            lendingExtraData: lendingExtraData,
+            supplyProtocol: SupplyProtocol.MORPHO_VAULT, // Unused for regular leverage
+            supplyAddress: address(0)
         });
 
         // Request flash loan from Balancer
@@ -350,7 +364,9 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             approvalTarget: approvalTarget,
             swapCalldata: swapCalldata,
             borrowAmount: 0, // Not used for leverage (borrow = flashLoanAmount)
-            lendingExtraData: lendingExtraData
+            lendingExtraData: lendingExtraData,
+            supplyProtocol: SupplyProtocol.MORPHO_VAULT, // Unused for regular leverage
+            supplyAddress: address(0)
         });
 
         morphoBlue.flashLoan(flashLoanToken, flashLoanAmount, abi.encode(params));
@@ -426,7 +442,9 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             approvalTarget: approvalTarget,
             swapCalldata: swapCalldata,
             borrowAmount: collateralAmount, // Reuse for collateral withdrawal amount
-            lendingExtraData: abi.encode(repayMaxDebt, lendingExtraData)
+            lendingExtraData: abi.encode(repayMaxDebt, lendingExtraData),
+            supplyProtocol: SupplyProtocol.MORPHO_VAULT, // Unused for regular deleverage
+            supplyAddress: address(0)
         });
 
         address[] memory tokens = new address[](1);
@@ -482,7 +500,265 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             approvalTarget: approvalTarget,
             swapCalldata: swapCalldata,
             borrowAmount: collateralAmount,
-            lendingExtraData: abi.encode(repayMaxDebt, lendingExtraData)
+            lendingExtraData: abi.encode(repayMaxDebt, lendingExtraData),
+            supplyProtocol: SupplyProtocol.MORPHO_VAULT, // Unused for regular deleverage
+            supplyAddress: address(0)
+        });
+
+        morphoBlue.flashLoan(flashLoanToken, flashLoanAmount, abi.encode(params));
+    }
+
+    // ============================================================
+    // COMBINED OPERATION ENTRY POINTS (withdraw+leverage, deleverage+supply)
+    // ============================================================
+
+    /**
+     * @notice Atomically withdraw from supply position and execute leverage using Balancer flash loan
+     * @param supplyProtocol MORPHO_VAULT or AAVE
+     * @param supplyAddress Vault address (Morpho) or underlying asset (Aave)
+     * @param walletDebtContribution Additional debt token contribution from wallet (0 if none)
+     * @param walletCollateralContribution Additional collateral token contribution from wallet (0 if none)
+     * @param flashLoanToken Token to flash loan (debt token)
+     * @param flashLoanAmount Amount to flash loan
+     * @param collateralToken Token to use as collateral
+     * @param minSwapOutput Minimum swap output (slippage protection)
+     * @param swapTarget DEX aggregator router
+     * @param approvalTarget Token approval target
+     * @param swapCalldata Pre-computed swap calldata
+     * @param lendingProtocol AAVE or MORPHO for leverage position
+     * @param lendingExtraData Extra data for lending protocol
+     */
+    function withdrawAndLeverageWithBalancer(
+        SupplyProtocol supplyProtocol,
+        address supplyAddress,
+        uint256 walletDebtContribution,
+        uint256 walletCollateralContribution,
+        address flashLoanToken,
+        uint256 flashLoanAmount,
+        address collateralToken,
+        uint256 minSwapOutput,
+        address swapTarget,
+        address approvalTarget,
+        bytes calldata swapCalldata,
+        LendingProtocol lendingProtocol,
+        bytes calldata lendingExtraData
+    ) external onlyOwner nonReentrant {
+        // Step 1: Pull wallet contributions if any
+        if (walletDebtContribution > 0) {
+            IERC20(flashLoanToken).safeTransferFrom(msg.sender, address(this), walletDebtContribution);
+        }
+        if (walletCollateralContribution > 0) {
+            IERC20(collateralToken).safeTransferFrom(msg.sender, address(this), walletCollateralContribution);
+        }
+
+        // Step 2: Withdraw from supply (handles both Morpho and Aave)
+        (address withdrawnAsset, uint256 withdrawnAmount) = _withdrawFromSupply(supplyProtocol, supplyAddress);
+
+        // Step 3: Combine wallet contributions with supply withdrawal
+        uint256 totalDebtContrib = walletDebtContribution;
+        uint256 totalCollateralContrib = walletCollateralContribution;
+
+        if (withdrawnAsset == flashLoanToken) {
+            totalDebtContrib += withdrawnAmount;      // Withdrawn token = debt token
+        } else if (withdrawnAsset == collateralToken) {
+            totalCollateralContrib += withdrawnAmount; // Withdrawn token = collateral token
+        } else {
+            revert("Supply asset mismatch");
+        }
+
+        // Step 4: Build params and request flash loan
+        LeverageParams memory params = LeverageParams({
+            operation: Operation.LEVERAGE,
+            lendingProtocol: lendingProtocol,
+            flashLoanToken: flashLoanToken,
+            flashLoanAmount: flashLoanAmount,
+            collateralToken: collateralToken,
+            debtContributionAmount: totalDebtContrib,
+            collateralContributionAmount: totalCollateralContrib,
+            minSwapOutput: minSwapOutput,
+            swapTarget: swapTarget,
+            approvalTarget: approvalTarget,
+            swapCalldata: swapCalldata,
+            borrowAmount: 0,
+            lendingExtraData: lendingExtraData,
+            supplyProtocol: supplyProtocol,
+            supplyAddress: supplyAddress
+        });
+
+        address[] memory tokens = new address[](1);
+        tokens[0] = flashLoanToken;
+        uint256[] memory amounts = new uint256[](1);
+        amounts[0] = flashLoanAmount;
+
+        balancerVault.flashLoan(address(this), tokens, amounts, abi.encode(params));
+    }
+
+    /**
+     * @notice Atomically withdraw from supply position and execute leverage using Morpho flash loan
+     */
+    function withdrawAndLeverageWithMorpho(
+        SupplyProtocol supplyProtocol,
+        address supplyAddress,
+        uint256 walletDebtContribution,
+        uint256 walletCollateralContribution,
+        address flashLoanToken,
+        uint256 flashLoanAmount,
+        address collateralToken,
+        uint256 minSwapOutput,
+        address swapTarget,
+        address approvalTarget,
+        bytes calldata swapCalldata,
+        LendingProtocol lendingProtocol,
+        bytes calldata lendingExtraData
+    ) external onlyOwner nonReentrant {
+        // Step 1: Pull wallet contributions if any
+        if (walletDebtContribution > 0) {
+            IERC20(flashLoanToken).safeTransferFrom(msg.sender, address(this), walletDebtContribution);
+        }
+        if (walletCollateralContribution > 0) {
+            IERC20(collateralToken).safeTransferFrom(msg.sender, address(this), walletCollateralContribution);
+        }
+
+        // Step 2: Withdraw from supply
+        (address withdrawnAsset, uint256 withdrawnAmount) = _withdrawFromSupply(supplyProtocol, supplyAddress);
+
+        // Step 3: Combine wallet contributions with supply withdrawal
+        uint256 totalDebtContrib = walletDebtContribution;
+        uint256 totalCollateralContrib = walletCollateralContribution;
+
+        if (withdrawnAsset == flashLoanToken) {
+            totalDebtContrib += withdrawnAmount;
+        } else if (withdrawnAsset == collateralToken) {
+            totalCollateralContrib += withdrawnAmount;
+        } else {
+            revert("Supply asset mismatch");
+        }
+
+        // Step 4: Build params and request flash loan
+        LeverageParams memory params = LeverageParams({
+            operation: Operation.LEVERAGE,
+            lendingProtocol: lendingProtocol,
+            flashLoanToken: flashLoanToken,
+            flashLoanAmount: flashLoanAmount,
+            collateralToken: collateralToken,
+            debtContributionAmount: totalDebtContrib,
+            collateralContributionAmount: totalCollateralContrib,
+            minSwapOutput: minSwapOutput,
+            swapTarget: swapTarget,
+            approvalTarget: approvalTarget,
+            swapCalldata: swapCalldata,
+            borrowAmount: 0,
+            lendingExtraData: lendingExtraData,
+            supplyProtocol: supplyProtocol,
+            supplyAddress: supplyAddress
+        });
+
+        morphoBlue.flashLoan(flashLoanToken, flashLoanAmount, abi.encode(params));
+    }
+
+    /**
+     * @notice Atomically deleverage and deposit to supply position using Balancer flash loan
+     * @param supplyProtocol MORPHO_VAULT or AAVE
+     * @param supplyAddress Vault address (Morpho) or underlying asset (Aave) - must match debt token
+     * @param flashLoanToken Token to flash loan (debt token to repay)
+     * @param flashLoanAmount Amount to flash loan
+     * @param collateralToken Token to withdraw
+     * @param collateralAmount Amount of collateral to withdraw (type(uint256).max for all)
+     * @param minSwapOutput Minimum swap output
+     * @param swapTarget DEX aggregator router
+     * @param approvalTarget Token approval target
+     * @param swapCalldata Pre-computed swap calldata
+     * @param lendingProtocol AAVE or MORPHO for the leveraged position
+     * @param repayMaxDebt True to repay all debt
+     * @param lendingExtraData Extra data for lending protocol
+     */
+    function deleverageAndSupplyWithBalancer(
+        SupplyProtocol supplyProtocol,
+        address supplyAddress,
+        address flashLoanToken,
+        uint256 flashLoanAmount,
+        address collateralToken,
+        uint256 collateralAmount,
+        uint256 minSwapOutput,
+        address swapTarget,
+        address approvalTarget,
+        bytes calldata swapCalldata,
+        LendingProtocol lendingProtocol,
+        bool repayMaxDebt,
+        bytes calldata lendingExtraData
+    ) external onlyOwner nonReentrant {
+        // Verify supply asset matches debt token (what we'll deposit)
+        address expectedAsset = supplyProtocol == SupplyProtocol.MORPHO_VAULT
+            ? IERC4626(supplyAddress).asset()
+            : supplyAddress;
+        require(expectedAsset == flashLoanToken, "Supply asset must match debt token");
+
+        LeverageParams memory params = LeverageParams({
+            operation: Operation.DELEVERAGE_AND_SUPPLY,
+            lendingProtocol: lendingProtocol,
+            flashLoanToken: flashLoanToken,
+            flashLoanAmount: flashLoanAmount,
+            collateralToken: collateralToken,
+            debtContributionAmount: 0,
+            collateralContributionAmount: 0,
+            minSwapOutput: minSwapOutput,
+            swapTarget: swapTarget,
+            approvalTarget: approvalTarget,
+            swapCalldata: swapCalldata,
+            borrowAmount: collateralAmount,
+            lendingExtraData: abi.encode(repayMaxDebt, lendingExtraData),
+            supplyProtocol: supplyProtocol,
+            supplyAddress: supplyAddress
+        });
+
+        address[] memory tokens = new address[](1);
+        tokens[0] = flashLoanToken;
+        uint256[] memory amounts = new uint256[](1);
+        amounts[0] = flashLoanAmount;
+
+        balancerVault.flashLoan(address(this), tokens, amounts, abi.encode(params));
+    }
+
+    /**
+     * @notice Atomically deleverage and deposit to supply position using Morpho flash loan
+     */
+    function deleverageAndSupplyWithMorpho(
+        SupplyProtocol supplyProtocol,
+        address supplyAddress,
+        address flashLoanToken,
+        uint256 flashLoanAmount,
+        address collateralToken,
+        uint256 collateralAmount,
+        uint256 minSwapOutput,
+        address swapTarget,
+        address approvalTarget,
+        bytes calldata swapCalldata,
+        LendingProtocol lendingProtocol,
+        bool repayMaxDebt,
+        bytes calldata lendingExtraData
+    ) external onlyOwner nonReentrant {
+        // Verify supply asset matches debt token
+        address expectedAsset = supplyProtocol == SupplyProtocol.MORPHO_VAULT
+            ? IERC4626(supplyAddress).asset()
+            : supplyAddress;
+        require(expectedAsset == flashLoanToken, "Supply asset must match debt token");
+
+        LeverageParams memory params = LeverageParams({
+            operation: Operation.DELEVERAGE_AND_SUPPLY,
+            lendingProtocol: lendingProtocol,
+            flashLoanToken: flashLoanToken,
+            flashLoanAmount: flashLoanAmount,
+            collateralToken: collateralToken,
+            debtContributionAmount: 0,
+            collateralContributionAmount: 0,
+            minSwapOutput: minSwapOutput,
+            swapTarget: swapTarget,
+            approvalTarget: approvalTarget,
+            swapCalldata: swapCalldata,
+            borrowAmount: collateralAmount,
+            lendingExtraData: abi.encode(repayMaxDebt, lendingExtraData),
+            supplyProtocol: supplyProtocol,
+            supplyAddress: supplyAddress
         });
 
         morphoBlue.flashLoan(flashLoanToken, flashLoanAmount, abi.encode(params));
@@ -506,6 +782,8 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             _executeLeverage(params);
         } else if (params.operation == Operation.DELEVERAGE) {
             _executeDeleverage(params);
+        } else if (params.operation == Operation.DELEVERAGE_AND_SUPPLY) {
+            _executeDeleverageAndSupply(params);
         } else {
             revert InvalidOperation();
         }
@@ -524,6 +802,8 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             _executeLeverage(params);
         } else if (params.operation == Operation.DELEVERAGE) {
             _executeDeleverage(params);
+        } else if (params.operation == Operation.DELEVERAGE_AND_SUPPLY) {
+            _executeDeleverageAndSupply(params);
         } else {
             revert InvalidOperation();
         }
@@ -547,14 +827,11 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
      *   6. (Caller repays flash loan from borrowed funds)
      */
     function _executeLeverage(LeverageParams memory params) internal {
-        // Step 1: Calculate swap input (flash loan + debt token contribution)
-        uint256 swapInputAmount = params.flashLoanAmount + params.debtContributionAmount;
-
-        // Step 2: Execute swap
+        // Step 1: Execute swap (flash loan + debt contribution already in balance)
+        // Note: swapCalldata encodes the exact input amount, we just execute it
         uint256 swapOutput = _executeSwap(
             params.flashLoanToken,
             params.collateralToken,
-            swapInputAmount,
             params.minSwapOutput,
             params.swapTarget,
             params.approvalTarget,
@@ -580,8 +857,11 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             params.lendingExtraData
         );
 
-        // No excess expected since borrowAmount = flashLoanAmount (0% flash loan fee)
         // Flash loan callback will transfer flashLoanAmount back to provider
+
+        // Step 6: Sweep any remaining tokens back to owner
+        // This catches dust from interest accrual (aTokens) or swap rounding
+        _sweepRemainingTokens(params.flashLoanToken, params.collateralToken, params.flashLoanAmount);
 
         emit LeverageExecuted(
             owner,
@@ -596,26 +876,16 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
     }
 
     /**
-     * @notice Execute deleverage operation
-     * Flow:
-     *   1. Repay debt with flash loaned tokens (use max semantics if repayMaxDebt)
-     *   2. Withdraw collateral
-     *   3. Add collateral contribution to swap input if any (scenario E)
-     *   4. Swap collateral to debt token
-     *   5. Debt contribution is already included in balance (scenario D)
-     *   6. (Caller repays flash loan)
-     *   7. Send excess to owner
-     *
-     * Contribution Scenarios (mapped from single contribution at entry point):
-     *   D: debtContributionAmount > 0 → user has debt token → already in balance, used for repayment
-     *   E: collateralContributionAmount > 0 → user has collateral → add to swap input
-     *   F: both = 0 → no contribution
-     *
-     * Field usage for deleverage:
-     *   - borrowAmount: collateral withdrawal amount
-     *   - lendingExtraData: abi.encode(repayMaxDebt, originalLendingExtraData)
+     * @notice Core deleverage logic shared by _executeDeleverage and _executeDeleverageAndSupply
+     * @return excess The excess debt tokens after repaying flash loan (to be sent to owner or deposited to supply)
+     * @return actualRepaid The actual amount of debt repaid
+     * @return collateralWithdrawn The amount of collateral withdrawn
      */
-    function _executeDeleverage(LeverageParams memory params) internal {
+    function _executeDeleverageCore(LeverageParams memory params) internal returns (
+        uint256 excess,
+        uint256 actualRepaid,
+        uint256 collateralWithdrawn
+    ) {
         // Unpack deleverage-specific data
         (bool repayMaxDebt, bytes memory originalLendingExtraData) =
             abi.decode(params.lendingExtraData, (bool, bytes));
@@ -632,25 +902,22 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
 
         // Calculate actual amount used for repayment
         uint256 balanceAfterRepay = IERC20(params.flashLoanToken).balanceOf(address(this));
-        uint256 actualRepaid = balanceBeforeRepay - balanceAfterRepay;
+        actualRepaid = balanceBeforeRepay - balanceAfterRepay;
 
         // Step 2: Withdraw collateral
         uint256 withdrawAmount = params.borrowAmount; // Reused field for collateral amount
-        uint256 collateralWithdrawn = _withdrawCollateral(
+        collateralWithdrawn = _withdrawCollateral(
             params.lendingProtocol,
             params.collateralToken,
             withdrawAmount,
             originalLendingExtraData
         );
 
-        // Step 3: Calculate swap input (add collateral contribution if scenario E)
-        uint256 swapInput = collateralWithdrawn + params.collateralContributionAmount;
-
-        // Step 4: Swap collateral to debt token
+        // Step 3: Swap collateral to debt token
+        // Note: swapCalldata encodes the exact input amount (collateral + any contribution)
         uint256 debtTokenReceived = _executeSwap(
             params.collateralToken,
             params.flashLoanToken,
-            swapInput,
             params.minSwapOutput,
             params.swapTarget,
             params.approvalTarget,
@@ -668,10 +935,68 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             revert InsufficientBorrowForRepayment(totalDebtTokens, params.flashLoanAmount);
         }
 
-        // Step 6: Send excess to owner (excess = total - flash loan repayment)
-        uint256 excess = totalDebtTokens - params.flashLoanAmount;
+        // Calculate excess (to be handled by caller)
+        excess = totalDebtTokens - params.flashLoanAmount;
+    }
+
+    /**
+     * @notice Execute deleverage operation - sends excess to owner
+     * Flow:
+     *   1. Execute core deleverage logic
+     *   2. Send excess to owner
+     *
+     * Contribution Scenarios (mapped from single contribution at entry point):
+     *   D: debtContributionAmount > 0 → user has debt token → already in balance, used for repayment
+     *   E: collateralContributionAmount > 0 → user has collateral → add to swap input
+     *   F: both = 0 → no contribution
+     *
+     * Field usage for deleverage:
+     *   - borrowAmount: collateral withdrawal amount
+     *   - lendingExtraData: abi.encode(repayMaxDebt, originalLendingExtraData)
+     */
+    function _executeDeleverage(LeverageParams memory params) internal {
+        (uint256 excess, uint256 actualRepaid, uint256 collateralWithdrawn) = _executeDeleverageCore(params);
+
+        // Send excess to owner
         if (excess > 0) {
             IERC20(params.flashLoanToken).safeTransfer(owner, excess);
+        }
+
+        // Sweep any remaining collateral dust (from interest accrual between quote and execution)
+        uint256 collateralBalance = IERC20(params.collateralToken).balanceOf(address(this));
+        if (collateralBalance > 0) {
+            IERC20(params.collateralToken).safeTransfer(owner, collateralBalance);
+        }
+
+        emit DeleverageExecuted(
+            owner,
+            params.flashLoanToken,
+            params.collateralToken,
+            params.flashLoanAmount,
+            actualRepaid,
+            collateralWithdrawn,
+            excess
+        );
+    }
+
+    /**
+     * @notice Execute deleverage and supply operation - deposits excess to supply vault
+     * Flow:
+     *   1. Execute core deleverage logic
+     *   2. Deposit excess to supply position (Morpho vault or Aave)
+     */
+    function _executeDeleverageAndSupply(LeverageParams memory params) internal {
+        (uint256 excess, uint256 actualRepaid, uint256 collateralWithdrawn) = _executeDeleverageCore(params);
+
+        // Deposit excess to supply position instead of returning to owner
+        if (excess > 0 && params.supplyAddress != address(0)) {
+            _depositToSupply(params.supplyProtocol, params.supplyAddress, excess);
+        }
+
+        // Sweep any remaining collateral dust (from interest accrual between quote and execution)
+        uint256 collateralBalance = IERC20(params.collateralToken).balanceOf(address(this));
+        if (collateralBalance > 0) {
+            IERC20(params.collateralToken).safeTransfer(owner, collateralBalance);
         }
 
         emit DeleverageExecuted(
@@ -688,7 +1013,6 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
     function _executeSwap(
         address fromToken,
         address toToken,
-        uint256 amount,
         uint256 minOutput,
         address swapTarget,
         address approvalTarget,
@@ -713,6 +1037,94 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         IERC20(fromToken).forceApprove(approvalTarget, 0);
 
         return received;
+    }
+
+    /**
+     * @notice Sweep remaining tokens back to owner after leverage operation
+     * @dev Called at end of _executeLeverage to return dust from interest accrual or swap rounding
+     * @param debtToken The debt token (flash loan token)
+     * @param collateralToken The collateral token
+     * @param reserveForFlashLoan Amount of debt token to reserve for flash loan repayment
+     */
+    function _sweepRemainingTokens(
+        address debtToken,
+        address collateralToken,
+        uint256 reserveForFlashLoan
+    ) internal {
+        // Sweep debt token (excluding amount needed for flash loan repayment)
+        uint256 debtBalance = IERC20(debtToken).balanceOf(address(this));
+        if (debtBalance > reserveForFlashLoan) {
+            uint256 excessDebt = debtBalance - reserveForFlashLoan;
+            IERC20(debtToken).safeTransfer(owner, excessDebt);
+        }
+
+        // Sweep collateral token (should be 0 normally, but catches any dust)
+        uint256 collateralBalance = IERC20(collateralToken).balanceOf(address(this));
+        if (collateralBalance > 0) {
+            IERC20(collateralToken).safeTransfer(owner, collateralBalance);
+        }
+    }
+
+    // ============================================================
+    // SUPPLY PROTOCOL INTERACTIONS (for combined operations)
+    // ============================================================
+
+    /**
+     * @notice Withdraw from supply position (Morpho Vault or Aave)
+     * @param protocol MORPHO_VAULT or AAVE
+     * @param supplyAddress Vault address (Morpho) or underlying asset (Aave)
+     * @return asset The underlying asset address
+     * @return amount The amount withdrawn
+     */
+    function _withdrawFromSupply(
+        SupplyProtocol protocol,
+        address supplyAddress
+    ) internal returns (address asset, uint256 amount) {
+        if (protocol == SupplyProtocol.MORPHO_VAULT) {
+            // Morpho: ERC4626 vault redeem
+            IERC4626 vault = IERC4626(supplyAddress);
+            uint256 shares = vault.balanceOf(owner);
+            require(shares > 0, "No vault shares");
+            asset = vault.asset();
+            amount = vault.redeem(shares, address(this), owner);
+        } else {
+            // Aave: transfer aTokens, then withdraw
+            // supplyAddress = underlying asset address
+            asset = supplyAddress;
+            (,,,,,,,, address aTokenAddress,,,,,, ) = aavePool.getReserveData(asset);
+            uint256 aTokenBalance = IERC20(aTokenAddress).balanceOf(owner);
+            require(aTokenBalance > 0, "No aToken balance");
+
+            // Pull aTokens from owner (pre-approved at startup)
+            IERC20(aTokenAddress).safeTransferFrom(owner, address(this), aTokenBalance);
+
+            // Withdraw underlying (burns aTokens)
+            amount = aavePool.withdraw(asset, aTokenBalance, address(this));
+        }
+    }
+
+    /**
+     * @notice Deposit to supply position (Morpho Vault or Aave)
+     * @param protocol MORPHO_VAULT or AAVE
+     * @param supplyAddress Vault address (Morpho) or underlying asset (Aave)
+     * @param amount Amount to deposit
+     */
+    function _depositToSupply(
+        SupplyProtocol protocol,
+        address supplyAddress,
+        uint256 amount
+    ) internal {
+        if (protocol == SupplyProtocol.MORPHO_VAULT) {
+            // Morpho: ERC4626 vault deposit
+            address asset = IERC4626(supplyAddress).asset();
+            IERC20(asset).forceApprove(supplyAddress, amount);
+            IERC4626(supplyAddress).deposit(amount, owner);
+        } else {
+            // Aave: direct supply
+            // supplyAddress = underlying asset address
+            IERC20(supplyAddress).forceApprove(address(aavePool), amount);
+            aavePool.supply(supplyAddress, amount, owner, 0);
+        }
     }
 
     // ============================================================
@@ -826,7 +1238,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             }
 
             // Pull aTokens from owner
-            IERC20(aTokenAddress).transferFrom(owner, address(this), withdrawAmount);
+            IERC20(aTokenAddress).safeTransferFrom(owner, address(this), withdrawAmount);
 
             // Now withdraw (burns contract's aTokens, sends underlying to contract)
             return aavePool.withdraw(token, withdrawAmount, address(this));

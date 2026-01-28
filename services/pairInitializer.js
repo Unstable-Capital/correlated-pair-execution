@@ -639,6 +639,7 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
               token0: cfg.tokenService.getContract('token0'),
               token1: cfg.tokenService.getContract('token1'),
             },
+            lendingProviderManager: cfg.lendingProviderManager,
           });
         }
       } catch (err) {

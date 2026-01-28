@@ -62,6 +62,13 @@ export const Action = {
   TOKEN1_WITHDRAW: 'TOKEN1_WITHDRAW',
   NO_ACTION: 'NO_ACTION',
 
+  // Combined flashloan actions (atomic supply→leverage and leverage→supply transitions)
+  // These eliminate NEUTRAL as a resting state in flashloan mode
+  WITHDRAW_AND_LONG_TOKEN0: 'WITHDRAW_AND_LONG_TOKEN0', // TOKEN0/1_SUPPLY → TOKEN0_LONG (withdraw + leverage in one tx)
+  WITHDRAW_AND_LONG_TOKEN1: 'WITHDRAW_AND_LONG_TOKEN1', // TOKEN0/1_SUPPLY → TOKEN1_LONG (withdraw + leverage in one tx)
+  CLOSE_LONG_TOKEN0_AND_SUPPLY: 'CLOSE_LONG_TOKEN0_AND_SUPPLY', // TOKEN0_LONG → TOKEN1_SUPPLY (deleverage + supply in one tx)
+  CLOSE_LONG_TOKEN1_AND_SUPPLY: 'CLOSE_LONG_TOKEN1_AND_SUPPLY', // TOKEN1_LONG → TOKEN0_SUPPLY (deleverage + supply in one tx)
+
   // Error-correcting actions (signal-independent)
   FIX_TOKEN0_COLLATERAL_AND_DEBT: 'FIX_TOKEN0_COLLATERAL_AND_DEBT',
   FIX_TOKEN1_COLLATERAL_AND_DEBT: 'FIX_TOKEN1_COLLATERAL_AND_DEBT',
@@ -173,4 +180,19 @@ export function isToken1Signal(signal) {
  */
 export function isMeanRevertSignal(signal) {
   return signal === Signal.TOKEN0_MEAN_REVERT || signal === Signal.TOKEN1_MEAN_REVERT;
+}
+
+/**
+ * Check if an action is a combined flashloan action.
+ * Combined actions perform atomic supply→leverage or leverage→supply transitions.
+ * @param {string} action - Action enum value
+ * @returns {boolean}
+ */
+export function isCombinedFlashLoanAction(action) {
+  return [
+    Action.WITHDRAW_AND_LONG_TOKEN0,
+    Action.WITHDRAW_AND_LONG_TOKEN1,
+    Action.CLOSE_LONG_TOKEN0_AND_SUPPLY,
+    Action.CLOSE_LONG_TOKEN1_AND_SUPPLY,
+  ].includes(action);
 }

@@ -28,6 +28,7 @@ async function test(name, fn) {
 function createMockStateMachine() {
   return {
     setTargetLTVs: () => {},
+    setFlashLoanMode: () => {},
     determinePosition: () => Position.NEUTRAL,
     determineSignal: () => Signal.TOKEN0_BUY,
     determineAction: () => Action.LONG_TOKEN0,
@@ -85,7 +86,12 @@ function createMockConfig() {
         token1: { wallet: 0, symbol: 'TKN1', decimals: 6, address: '0x456' },
       }),
     },
-    signer: { address: '0xabc' },
+    signer: {
+      address: '0xabc',
+      provider: {
+        getFeeData: async () => ({ gasPrice: 1000000n, maxFeePerGas: 2000000n, maxPriorityFeePerGas: 100000n }),
+      },
+    },
     lendingProviderManager: createMockLendingProviderManager(),
     chain: 'base',
     timeWindowDays: 7,
@@ -289,6 +295,7 @@ if (await test('execute calls all steps in order', async () => {
 
   const mockStateMachine = {
     setTargetLTVs: () => callOrder.push('setTargetLTVs'),
+    setFlashLoanMode: () => callOrder.push('setFlashLoanMode'),
     determinePosition: () => { callOrder.push('determinePosition'); return Position.NEUTRAL; },
     determineSignal: () => { callOrder.push('determineSignal'); return Signal.TOKEN0_BUY; },
     determineAction: () => { callOrder.push('determineAction'); return Action.LONG_TOKEN0; },
@@ -370,6 +377,7 @@ if (await test('execute returns signal and action in result', async () => {
   const executor = new SignalExecutor({
     stateMachine: {
       setTargetLTVs: () => {},
+      setFlashLoanMode: () => {},
       determinePosition: () => Position.NEUTRAL,
       determineSignal: () => Signal.TOKEN1_BUY,
       determineAction: () => Action.LONG_TOKEN1,
@@ -478,6 +486,7 @@ if (await test('signal is determined before position check', async () => {
   const executor = new SignalExecutor({
     stateMachine: {
       setTargetLTVs: () => {},
+      setFlashLoanMode: () => {},
       determinePosition: () => { callOrder.push('determinePosition'); return Position.NEUTRAL; },
       determineSignal: () => { callOrder.push('determineSignal'); return Signal.TOKEN0_MEAN_REVERT; },
       determineAction: () => { callOrder.push('determineAction'); return Action.NO_ACTION; },

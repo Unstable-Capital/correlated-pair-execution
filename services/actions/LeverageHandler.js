@@ -8,19 +8,33 @@
 import { ActionHandler } from './ActionHandler.js';
 import { Action } from '../constants.js';
 import { leverage, deleverage } from '../../leverage/operations.js';
-import { flashLoanLeverage, flashLoanDeleverage } from '../../leverage/flashLoanLeverage.js';
+import {
+  flashLoanLeverage,
+  flashLoanDeleverage,
+  flashLoanWithdrawAndLeverage,
+  flashLoanDeleverageAndSupply,
+} from '../../leverage/flashLoanLeverage.js';
 import { useFlashLoan } from '../../leverage/flashLoan/index.js';
+
+/**
+ * Action dispatch table: maps action → { type, slot }
+ * type: 'leverage' | 'deleverage' | 'withdrawAndLeverage' | 'deleverageAndSupply'
+ */
+const ACTION_DISPATCH = {
+  [Action.LONG_TOKEN0]: { type: 'leverage', slot: 'token0' },
+  [Action.LONG_TOKEN1]: { type: 'leverage', slot: 'token1' },
+  [Action.CLOSE_LONG_TOKEN0]: { type: 'deleverage', slot: 'token0' },
+  [Action.CLOSE_LONG_TOKEN1]: { type: 'deleverage', slot: 'token1' },
+  [Action.WITHDRAW_AND_LONG_TOKEN0]: { type: 'withdrawAndLeverage', slot: 'token0' },
+  [Action.WITHDRAW_AND_LONG_TOKEN1]: { type: 'withdrawAndLeverage', slot: 'token1' },
+  [Action.CLOSE_LONG_TOKEN0_AND_SUPPLY]: { type: 'deleverageAndSupply', slot: 'token0' },
+  [Action.CLOSE_LONG_TOKEN1_AND_SUPPLY]: { type: 'deleverageAndSupply', slot: 'token1' },
+};
 
 export class LeverageHandler extends ActionHandler {
   constructor(config = {}) {
     super({ name: 'LeverageHandler', ...config });
-
-    this.handledActions = new Set([
-      Action.LONG_TOKEN0,
-      Action.LONG_TOKEN1,
-      Action.CLOSE_LONG_TOKEN0,
-      Action.CLOSE_LONG_TOKEN1,
-    ]);
+    this.handledActions = new Set(Object.keys(ACTION_DISPATCH));
   }
 
   canHandle(action) {
@@ -28,73 +42,113 @@ export class LeverageHandler extends ActionHandler {
   }
 
   async execute(action, context) {
-    const { tokenService, signer, lendingProviderManager, chain, cfg } = context;
-    const { approveToken, signalPrice, requireLido } = context;
+    const dispatch = ACTION_DISPATCH[action];
+    if (!dispatch) {
+      throw new Error(`[LeverageHandler] Unexpected action: ${action}`);
+    }
 
+    const { type, slot } = dispatch;
     let result;
 
-    switch (action) {
-      case Action.LONG_TOKEN0:
-        result = await this._executeLeverage('token0', context);
+    switch (type) {
+      case 'leverage':
+        result = await this._executeLeverage(slot, context);
         break;
-
-      case Action.LONG_TOKEN1:
-        result = await this._executeLeverage('token1', context);
+      case 'deleverage':
+        result = await this._executeDeleverage(slot, context);
         break;
-
-      case Action.CLOSE_LONG_TOKEN0:
-        result = await this._executeDeleverage('token0', context);
+      case 'withdrawAndLeverage':
+        result = await this._executeLeverage(slot, context, { combined: true });
         break;
-
-      case Action.CLOSE_LONG_TOKEN1:
-        result = await this._executeDeleverage('token1', context);
+      case 'deleverageAndSupply':
+        result = await this._executeDeleverage(slot, context, { combined: true });
         break;
-
-      default:
-        throw new Error(`[LeverageHandler] Unexpected action: ${action}`);
     }
 
     return result;
   }
 
-  async _executeLeverage(targetSlot, context) {
-    const { tokenService, signer, lendingProviderManager, chain, cfg, gasFetchPromise } = context;
+  /**
+   * Build common flash loan params shared by all operations
+   * @private
+   */
+  _buildFlashLoanParams(slot, context) {
+    const { tokenService, signer, lendingProviderManager, chain, cfg } = context;
+    const { signalPrice, signal, gasFetchPromise } = context;
+    const debtSlot = slot === 'token0' ? 'token1' : 'token0';
+
+    return {
+      tokenService,
+      lendingProviderManager,
+      signingWallet: signer,
+      chain,
+      flashLoanExecutorAddress: cfg.flashLoanExecutor.contractAddress,
+      signalPrice,
+      signal,
+      slippageMethod: cfg.slippageMethod,
+      meanPrice: cfg.meanPrice,
+      executionSignalBpsDiff: cfg.executionSignalBpsDiff,
+      thresholdMethod: cfg.thresholdMethod,
+      signalBps: cfg.signalBps,
+      estimateGas: cfg.estimateGas,
+      forceFlashLoanProvider: cfg.flashLoanProviders?.[debtSlot],
+      // Pre-fetched gas data (runs in parallel with quote fetching)
+      gasFetchPromise,
+    };
+  }
+
+  /**
+   * Handle result: extract txHash and track for cache invalidation
+   * @private
+   */
+  _handleResult(txResult, context) {
+    const lastHash = txResult?.txHash || txResult;
+    if (lastHash && context.successfulTxHashes) {
+      context.successfulTxHashes.push(lastHash);
+    }
+    return { lastHash };
+  }
+
+  /**
+   * Execute leverage operation (regular or combined with withdraw)
+   * @param {string} targetSlot - 'token0' or 'token1'
+   * @param {Object} context - Execution context
+   * @param {Object} [options] - Options
+   * @param {boolean} [options.combined=false] - If true, includes supply withdrawal
+   */
+  async _executeLeverage(targetSlot, context, { combined = false } = {}) {
+    const { tokenService, signer, lendingProviderManager, chain, cfg } = context;
     const { approveToken, signalPrice, signal, requireLido } = context;
 
     const tokenSymbol = tokenService.getSymbol(targetSlot);
-    const actionDesc = requireLido
-      ? `LONG ${targetSlot === 'token0' ? 'wstETH' : 'ETH'} (leverage ${targetSlot})`
-      : `LONG ${tokenSymbol} (leverage ${targetSlot})`;
+    const actionName = combined ? `WITHDRAW_AND_LONG_${targetSlot.toUpperCase()}` : `${targetSlot.toUpperCase()}_LEVERAGE`;
+    const actionDesc = combined
+      ? `Withdraw supply + LONG ${tokenSymbol}`
+      : requireLido
+        ? `LONG ${targetSlot === 'token0' ? 'wstETH' : 'ETH'} (leverage ${targetSlot})`
+        : `LONG ${tokenSymbol} (leverage ${targetSlot})`;
 
-    this._logStart(`${targetSlot.toUpperCase()}_LEVERAGE`, actionDesc);
+    this._logStart(actionName, actionDesc);
+
+    // Combined actions require flash loan executor
+    if (combined && !cfg?.flashLoanExecutor) {
+      throw new Error('[LeverageHandler] Combined actions require flashLoanExecutor to be configured');
+    }
 
     let txResult;
-    if (cfg && useFlashLoan(cfg.flashLoan, targetSlot) && cfg.flashLoanExecutor) {
-      console.log(`[LeverageHandler] Using flash loan for ${targetSlot} leverage`);
-      // Debt token is opposite of targetSlot (we borrow to buy targetSlot)
-      const debtSlot = targetSlot === 'token0' ? 'token1' : 'token0';
-      txResult = await flashLoanLeverage({
+
+    // Flash loan path (required for combined, optional for regular)
+    if (combined || (cfg && useFlashLoan(cfg.flashLoan, targetSlot) && cfg.flashLoanExecutor)) {
+      const flashLoanFn = combined ? flashLoanWithdrawAndLeverage : flashLoanLeverage;
+      console.log(`[LeverageHandler] Using flash loan for ${targetSlot} ${combined ? 'withdraw+leverage' : 'leverage'}`);
+
+      txResult = await flashLoanFn({
         targetSlot,
-        tokenService,
-        lendingProviderManager,
-        signingWallet: signer,
-        chain,
-        flashLoanExecutorAddress: cfg.flashLoanExecutor.contractAddress,
-        signalPrice,
-        signal,
-        slippageMethod: cfg.slippageMethod,
-        meanPrice: cfg.meanPrice,
-        executionSignalBpsDiff: cfg.executionSignalBpsDiff,
-        thresholdMethod: cfg.thresholdMethod,
-        signalBps: cfg.signalBps,
+        ...this._buildFlashLoanParams(targetSlot, context),
         action: `LONG_TOKEN${targetSlot === 'token0' ? '0' : '1'}`,
-        estimateGas: cfg.estimateGas,
-        // Use cached provider from startup to skip redundant liquidity check
-        forceFlashLoanProvider: cfg.flashLoanProviders?.[debtSlot],
-        // Pre-fetched gas data (runs in parallel with quote fetching)
-        gasFetchPromise,
       });
     } else {
+      // Regular leverage (non-flash loan path)
       txResult = await leverage({
         targetSlot,
         tokenService,
@@ -116,55 +170,49 @@ export class LeverageHandler extends ActionHandler {
       });
     }
 
-    // Extract txHash from result (flash loan returns {txHash}, regular returns hash string)
-    const lastHash = txResult?.txHash || txResult;
-
-    // Track successful tx hash for cache invalidation
-    if (lastHash && context.successfulTxHashes) {
-      context.successfulTxHashes.push(lastHash);
-    }
-
-    return { lastHash };
+    return this._handleResult(txResult, context);
   }
 
-  async _executeDeleverage(collateralSlot, context) {
-    const { tokenService, signer, lendingProviderManager, chain, cfg, gasFetchPromise } = context;
+  /**
+   * Execute deleverage operation (regular or combined with supply)
+   * @param {string} collateralSlot - 'token0' or 'token1'
+   * @param {Object} context - Execution context
+   * @param {Object} [options] - Options
+   * @param {boolean} [options.combined=false] - If true, deposits excess to supply
+   */
+  async _executeDeleverage(collateralSlot, context, { combined = false } = {}) {
+    const { tokenService, signer, lendingProviderManager, chain, cfg } = context;
     const { approveToken, signalPrice, signal, requireLido } = context;
 
     const tokenSymbol = tokenService.getSymbol(collateralSlot);
-    const actionDesc = requireLido
-      ? `Deleverage ${collateralSlot} (close/reduce ${collateralSlot === 'token0' ? 'wstETH' : 'ETH'} position)`
-      : `Deleverage ${collateralSlot} (close/reduce ${tokenSymbol} position)`;
+    const actionName = combined ? `CLOSE_LONG_${collateralSlot.toUpperCase()}_AND_SUPPLY` : `${collateralSlot.toUpperCase()}_DELEVERAGE`;
+    const actionDesc = combined
+      ? `Deleverage ${tokenSymbol} + supply`
+      : requireLido
+        ? `Deleverage ${collateralSlot} (close/reduce ${collateralSlot === 'token0' ? 'wstETH' : 'ETH'} position)`
+        : `Deleverage ${collateralSlot} (close/reduce ${tokenSymbol} position)`;
 
-    this._logStart(`${collateralSlot.toUpperCase()}_DELEVERAGE`, actionDesc);
+    this._logStart(actionName, actionDesc);
+
+    // Combined actions require flash loan executor
+    if (combined && !cfg?.flashLoanExecutor) {
+      throw new Error('[LeverageHandler] Combined actions require flashLoanExecutor to be configured');
+    }
 
     let txResult;
-    if (cfg && useFlashLoan(cfg.flashLoan, collateralSlot) && cfg.flashLoanExecutor) {
-      console.log(`[LeverageHandler] Using flash loan for ${collateralSlot} deleverage`);
-      // Debt token is opposite of collateralSlot (we repay debt to free collateral)
-      const debtSlot = collateralSlot === 'token0' ? 'token1' : 'token0';
-      txResult = await flashLoanDeleverage({
+
+    // Flash loan path (required for combined, optional for regular)
+    if (combined || (cfg && useFlashLoan(cfg.flashLoan, collateralSlot) && cfg.flashLoanExecutor)) {
+      const flashLoanFn = combined ? flashLoanDeleverageAndSupply : flashLoanDeleverage;
+      console.log(`[LeverageHandler] Using flash loan for ${collateralSlot} ${combined ? 'deleverage+supply' : 'deleverage'}`);
+
+      txResult = await flashLoanFn({
         collateralSlot,
-        tokenService,
-        lendingProviderManager,
-        signingWallet: signer,
-        chain,
-        flashLoanExecutorAddress: cfg.flashLoanExecutor.contractAddress,
-        signalPrice,
-        signal,
-        slippageMethod: cfg.slippageMethod,
-        meanPrice: cfg.meanPrice,
-        executionSignalBpsDiff: cfg.executionSignalBpsDiff,
-        thresholdMethod: cfg.thresholdMethod,
-        signalBps: cfg.signalBps,
+        ...this._buildFlashLoanParams(collateralSlot, context),
         action: `CLOSE_LONG_TOKEN${collateralSlot === 'token0' ? '0' : '1'}`,
-        estimateGas: cfg.estimateGas,
-        // Use cached provider from startup to skip redundant liquidity check
-        forceFlashLoanProvider: cfg.flashLoanProviders?.[debtSlot],
-        // Pre-fetched gas data (runs in parallel with quote fetching)
-        gasFetchPromise,
       });
     } else {
+      // Regular deleverage (non-flash loan path)
       txResult = await deleverage({
         collateralSlot,
         tokenService,
@@ -186,14 +234,6 @@ export class LeverageHandler extends ActionHandler {
       });
     }
 
-    // Extract txHash from result (flash loan returns {txHash}, regular returns hash string)
-    const lastHash = txResult?.txHash || txResult;
-
-    // Track successful tx hash for cache invalidation
-    if (lastHash && context.successfulTxHashes) {
-      context.successfulTxHashes.push(lastHash);
-    }
-
-    return { lastHash };
+    return this._handleResult(txResult, context);
   }
 }

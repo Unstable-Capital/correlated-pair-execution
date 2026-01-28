@@ -235,3 +235,25 @@ export function buildProvider(chain) {
   }
   return new JsonRpcProvider(rpc);
 }
+
+/**
+ * Build transaction overrides from pre-fetched gas data.
+ * Handles both EIP-1559 (maxFeePerGas) and legacy (gasPrice) fee structures.
+ *
+ * @param {Promise<Object>|null} gasFetchPromise - Promise resolving to feeData from provider.getFeeData()
+ * @returns {Promise<Object>} Transaction overrides object (empty if no promise provided)
+ */
+export async function buildGasFeeOverrides(gasFetchPromise) {
+  if (!gasFetchPromise) return {};
+  const feeData = await gasFetchPromise;
+  if (feeData.maxFeePerGas) {
+    return {
+      maxFeePerGas: feeData.maxFeePerGas,
+      maxPriorityFeePerGas: feeData.maxPriorityFeePerGas,
+    };
+  }
+  if (feeData.gasPrice) {
+    return { gasPrice: feeData.gasPrice };
+  }
+  return {};
+}

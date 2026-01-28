@@ -11,6 +11,7 @@ import { getChainAddresses } from "@morpho-org/blue-sdk";
 import { chainId } from "../config/chains.js";
 import { getGasLimit } from "../config/gas.js";
 import { BLUE_API_URL } from "../config/urls.js";
+import { buildGasFeeOverrides } from "../services/utils.js";
 import { request, gql } from "graphql-request";
 
 // Lazy initialization of base client - only created when needed
@@ -434,16 +435,7 @@ export async function morphoSupplyVault({
   let lastHash = "";
 
   // Build common tx options (fee data) to use for all transactions
-  const baseTxOptions = {};
-  if (gasFetchPromise) {
-    const feeData = await gasFetchPromise;
-    if (feeData.maxFeePerGas) {
-      baseTxOptions.maxFeePerGas = feeData.maxFeePerGas;
-      baseTxOptions.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
-    } else if (feeData.gasPrice) {
-      baseTxOptions.gasPrice = feeData.gasPrice;
-    }
-  }
+  const baseTxOptions = await buildGasFeeOverrides(gasFetchPromise);
 
   try {
     if (approve) {
@@ -579,21 +571,13 @@ export async function morphoRedeemVault({
 
     // Determine gas limit: use fixed limit or let ethers estimate
     const gasLimit = getGasLimit('morphoRedeemVault', estimateGas);
-    const txOptions = gasLimit ? { gasLimit } : {};
     if (gasLimit) {
       console.log(`[${context}] Using fixed gas limit: ${gasLimit}`);
     }
 
-    // Add pre-fetched gas data to avoid redundant RPC calls
-    if (gasFetchPromise) {
-      const feeData = await gasFetchPromise;
-      if (feeData.maxFeePerGas) {
-        txOptions.maxFeePerGas = feeData.maxFeePerGas;
-        txOptions.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
-      } else if (feeData.gasPrice) {
-        txOptions.gasPrice = feeData.gasPrice;
-      }
-    }
+    // Build transaction options with pre-fetched gas data (avoids redundant RPC calls)
+    const gasFeeOverrides = await buildGasFeeOverrides(gasFetchPromise);
+    const txOptions = { ...gasFeeOverrides, ...(gasLimit ? { gasLimit } : {}) };
 
     const redeemTx = await signingVaultContract.redeem(
       shares,

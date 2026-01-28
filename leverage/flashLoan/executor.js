@@ -14,6 +14,7 @@ import { ethers } from 'ethers';
 import { getOptimizedQuote, getContractSwapParams, encodeMorphoMarketParams } from './quoteHelper.js';
 import { flashLoanExecutorAbi, getGasLimit } from '../../config/index.js';
 import { logMilestone } from '../../services/logger.js';
+import { buildGasFeeOverrides } from '../../services/utils.js';
 
 // Gas buffer percentage (50% extra to account for flash loan complexity and varying swap routes)
 // Only used when gas estimation is enabled
@@ -28,6 +29,11 @@ export const FlashLoanProvider = {
 export const LendingProtocol = {
   AAVE: 0,
   MORPHO: 1
+};
+
+export const SupplyProtocol = {
+  MORPHO_VAULT: 0,
+  AAVE: 1
 };
 
 /**
@@ -208,18 +214,8 @@ export class FlashLoanExecutor {
     // Determine gas limit: use fixed limit or estimate
     let gasLimit = getGasLimit('flashLoanLeverage', estimateGas);
 
-    // Build transaction overrides with pre-fetched gas data (if available)
-    // This avoids redundant eth_gasPrice/eth_maxPriorityFeePerGas RPC calls
-    const txOverrides = {};
-    if (gasFetchPromise) {
-      const feeData = await gasFetchPromise;
-      if (feeData.maxFeePerGas) {
-        txOverrides.maxFeePerGas = feeData.maxFeePerGas;
-        txOverrides.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
-      } else if (feeData.gasPrice) {
-        txOverrides.gasPrice = feeData.gasPrice;
-      }
-    }
+    // Build transaction overrides with pre-fetched gas data (avoids redundant RPC calls)
+    const txOverrides = await buildGasFeeOverrides(gasFetchPromise);
 
     if (flashLoanProvider === FlashLoanProvider.BALANCER) {
       if (!gasLimit) {
@@ -450,18 +446,8 @@ export class FlashLoanExecutor {
     // Determine gas limit: use fixed limit or estimate
     let gasLimit = getGasLimit('flashLoanDeleverage', estimateGas);
 
-    // Build transaction overrides with pre-fetched gas data (if available)
-    // This avoids redundant eth_gasPrice/eth_maxPriorityFeePerGas RPC calls
-    const txOverrides = {};
-    if (gasFetchPromise) {
-      const feeData = await gasFetchPromise;
-      if (feeData.maxFeePerGas) {
-        txOverrides.maxFeePerGas = feeData.maxFeePerGas;
-        txOverrides.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
-      } else if (feeData.gasPrice) {
-        txOverrides.gasPrice = feeData.gasPrice;
-      }
-    }
+    // Build transaction overrides with pre-fetched gas data (avoids redundant RPC calls)
+    const txOverrides = await buildGasFeeOverrides(gasFetchPromise);
 
     if (flashLoanProvider === FlashLoanProvider.BALANCER) {
       if (!gasLimit) {
@@ -487,6 +473,403 @@ export class FlashLoanExecutor {
 
       logMilestone('ETHERS_TX_SENT', { operation: 'deleverage', provider: 'morpho' });
       tx = await this.contract.deleverageWithMorpho(...deleverageArgs, { ...txOverrides, gasLimit });
+    }
+
+    console.log(`[FlashLoan Executor] Transaction sent: ${tx.hash}`);
+    const receipt = await tx.wait();
+    console.log(`[FlashLoan Executor] Transaction confirmed in block ${receipt.blockNumber}`);
+
+    return { txHash: tx.hash, receipt };
+  }
+
+  /**
+   * Execute combined withdraw from supply + leverage operation (atomic)
+   *
+   * Withdraws from supply position (Morpho vault or Aave) and uses the proceeds
+   * as contribution for the leverage operation, all in a single transaction.
+   *
+   * @param {Object} params
+   * @param {string} params.chain - Chain name
+   * @param {number} params.flashLoanProvider - FlashLoanProvider enum value
+   * @param {number} params.lendingProtocol - LendingProtocol enum value for leverage position
+   * @param {number} params.supplyProtocol - SupplyProtocol enum value (MORPHO_VAULT or AAVE)
+   * @param {string} params.supplyAddress - Vault address (Morpho) or underlying asset address (Aave)
+   * @param {string} params.debtToken - Token to flash loan and borrow (debt token)
+   * @param {string} params.collateralToken - Token to use as collateral
+   * @param {string} params.flashLoanAmount - Amount to flash loan (wei string)
+   * @param {string} [params.expectedWithdrawAmount='0'] - Expected amount to withdraw from supply (wei string)
+   * @param {boolean} [params.supplyIsDebtContribution=true] - True if withdrawn supply is debt token (adds to swap input)
+   * @param {string} [params.walletDebtContribution='0'] - Additional debt token contribution from wallet (wei string)
+   * @param {string} [params.walletCollateralContribution='0'] - Additional collateral token contribution from wallet (wei string)
+   * @param {Object} [params.morphoMarketParams] - Morpho market params (if using Morpho for leverage)
+   * @param {Object} [params.swapMeta] - Token metadata for quote optimization
+   * @param {string[]} [params.protocols] - Specific aggregator protocols
+   * @param {number} [params.slippage] - Override slippage
+   * @param {string} [params.slippageMethod='adaptive'] - Slippage method
+   * @param {number} [params.meanPrice=null] - Mean price for targetBps mode
+   * @param {number} [params.executionSignalBpsDiff=null] - BPS adjustment from signal
+   * @param {string} [params.thresholdMethod='bps'] - Signal threshold method
+   * @param {number} [params.signalBps=0] - Signal BPS for BPS threshold mode
+   * @param {number} [params.signalThresholdPrice=null] - Signal threshold price
+   * @param {string} [params.action=null] - Trading action
+   * @param {boolean} [params.estimateGas=false] - Whether to estimate gas
+   * @returns {Promise<{txHash: string, receipt: Object}>}
+   */
+  async withdrawAndLeverage({
+    chain,
+    flashLoanProvider,
+    lendingProtocol,
+    supplyProtocol,
+    supplyAddress,
+    debtToken,
+    collateralToken,
+    flashLoanAmount,
+    expectedWithdrawAmount = '0',
+    supplyIsDebtContribution = true,
+    walletDebtContribution = '0',
+    walletCollateralContribution = '0',
+    morphoMarketParams = null,
+    swapMeta = {},
+    protocols = null,
+    slippage = null,
+    slippageMethod = 'adaptive',
+    meanPrice = null,
+    executionSignalBpsDiff = null,
+    thresholdMethod = 'bps',
+    signalBps = 0,
+    signalThresholdPrice = null,
+    signal = null,
+    action = null,
+    estimateGas = false,
+    gasFetchPromise = null,
+  }) {
+    // Validate Morpho requires market params
+    if (lendingProtocol === LendingProtocol.MORPHO && !morphoMarketParams) {
+      throw new Error('morphoMarketParams is required when using Morpho as lending protocol');
+    }
+
+    console.log(`[FlashLoan Executor] Preparing withdrawAndLeverage operation...`);
+    console.log(`  Supply protocol: ${supplyProtocol === SupplyProtocol.MORPHO_VAULT ? 'Morpho Vault' : 'Aave'}`);
+    console.log(`  Supply address: ${supplyAddress}`);
+    console.log(`  Expected withdraw: ${ethers.formatEther(expectedWithdrawAmount)} (${supplyIsDebtContribution ? 'debt contribution' : 'collateral contribution'})`);
+    console.log(`  Flash loan: ${ethers.formatEther(flashLoanAmount)} of ${debtToken}`);
+    console.log(`  Collateral: ${collateralToken}`);
+    if (walletDebtContribution !== '0') {
+      console.log(`  Wallet debt contribution: ${ethers.formatEther(walletDebtContribution)}`);
+    }
+    if (walletCollateralContribution !== '0') {
+      console.log(`  Wallet collateral contribution: ${ethers.formatEther(walletCollateralContribution)}`);
+    }
+    console.log(`  Flash provider: ${flashLoanProvider === FlashLoanProvider.BALANCER ? 'Balancer' : 'Morpho'}`);
+    console.log(`  Lending protocol: ${lendingProtocol === LendingProtocol.AAVE ? 'Aave' : 'Morpho'}`);
+
+    // Get optimized swap quote
+    // The actual swap amount includes:
+    // - Flash loan amount (always)
+    // - Withdrawn supply (if it's the debt token)
+    // - Wallet debt contribution (always added to swap input)
+    let swapAmount = BigInt(flashLoanAmount);
+    if (supplyIsDebtContribution && expectedWithdrawAmount !== '0') {
+      swapAmount += BigInt(expectedWithdrawAmount);
+    }
+    if (walletDebtContribution !== '0') {
+      swapAmount += BigInt(walletDebtContribution);
+    }
+    swapAmount = swapAmount.toString();
+    if (swapAmount !== flashLoanAmount) {
+      console.log(`[FlashLoan Executor] Total swap amount: ${ethers.formatEther(swapAmount)}`);
+    }
+
+    logMilestone('QUOTE_FETCH_START', { operation: 'withdrawAndLeverage' });
+    const quoteResult = await getOptimizedQuote({
+      chain,
+      fromToken: debtToken,
+      toToken: collateralToken,
+      amount: swapAmount,
+      recipient: this.contractAddress,
+      protocols,
+      slippage,
+      provider: this.signingWallet.provider,
+      meta: swapMeta,
+      slippageMethod,
+      meanPrice,
+      executionSignalBpsDiff,
+      thresholdMethod,
+      signalBps,
+      signalThresholdPrice,
+      signal,
+      action,
+    });
+    logMilestone('QUOTE_FETCH_COMPLETE', { protocol: quoteResult.best.protocol });
+
+    const swapParams = getContractSwapParams(quoteResult.best);
+    console.log(`[FlashLoan Executor] Using ${quoteResult.best.protocol} for swap`);
+    console.log(`  Expected output: ${quoteResult.best.amountReturned}`);
+    console.log(`  Min output: ${swapParams.minOutputAmount}`);
+
+    // Validate slippage configuration
+    if (BigInt(swapParams.minOutputAmount) > BigInt(quoteResult.best.amountReturned)) {
+      throw new Error(
+        `[FlashLoan Executor] Invalid slippage config: minOutputAmount (${swapParams.minOutputAmount}) > expected (${quoteResult.best.amountReturned})`
+      );
+    }
+
+    // Encode lending extra data
+    const lendingExtraData = lendingProtocol === LendingProtocol.MORPHO && morphoMarketParams
+      ? encodeMorphoMarketParams(morphoMarketParams)
+      : '0x';
+
+    // Execute transaction
+    let tx;
+    const args = [
+      supplyProtocol,
+      supplyAddress,
+      walletDebtContribution,
+      walletCollateralContribution,
+      debtToken,
+      flashLoanAmount,
+      collateralToken,
+      swapParams.minOutputAmount,
+      swapParams.swapTarget,
+      swapParams.approvalTarget,
+      swapParams.swapCalldata,
+      lendingProtocol,
+      lendingExtraData,
+    ];
+
+    // Determine gas limit
+    let gasLimit = getGasLimit('flashLoanWithdrawAndLeverage', estimateGas);
+
+    // Build transaction overrides with pre-fetched gas data (avoids redundant RPC calls)
+    const txOverrides = await buildGasFeeOverrides(gasFetchPromise);
+
+    if (flashLoanProvider === FlashLoanProvider.BALANCER) {
+      if (!gasLimit) {
+        const estimated = await this.contract.withdrawAndLeverageWithBalancer.estimateGas(...args);
+        gasLimit = estimated * BigInt(100 + GAS_BUFFER_PERCENT) / 100n;
+        console.log(`[FlashLoan Executor] Gas estimate: ${estimated}, with ${GAS_BUFFER_PERCENT}% buffer: ${gasLimit}`);
+      } else {
+        console.log(`[FlashLoan Executor] Using fixed gas limit: ${gasLimit}`);
+      }
+
+      logMilestone('ETHERS_TX_SENT', { operation: 'withdrawAndLeverage', provider: 'balancer' });
+      tx = await this.contract.withdrawAndLeverageWithBalancer(...args, { ...txOverrides, gasLimit });
+    } else {
+      if (!gasLimit) {
+        const estimated = await this.contract.withdrawAndLeverageWithMorpho.estimateGas(...args);
+        gasLimit = estimated * BigInt(100 + GAS_BUFFER_PERCENT) / 100n;
+        console.log(`[FlashLoan Executor] Gas estimate: ${estimated}, with ${GAS_BUFFER_PERCENT}% buffer: ${gasLimit}`);
+      } else {
+        console.log(`[FlashLoan Executor] Using fixed gas limit: ${gasLimit}`);
+      }
+
+      logMilestone('ETHERS_TX_SENT', { operation: 'withdrawAndLeverage', provider: 'morpho' });
+      tx = await this.contract.withdrawAndLeverageWithMorpho(...args, { ...txOverrides, gasLimit });
+    }
+
+    console.log(`[FlashLoan Executor] Transaction sent: ${tx.hash}`);
+    const receipt = await tx.wait();
+    console.log(`[FlashLoan Executor] Transaction confirmed in block ${receipt.blockNumber}`);
+
+    return { txHash: tx.hash, receipt };
+  }
+
+  /**
+   * Execute combined deleverage + supply operation (atomic)
+   *
+   * Deleverages position and deposits the excess to supply position (Morpho vault or Aave),
+   * all in a single transaction.
+   *
+   * @param {Object} params
+   * @param {string} params.chain - Chain name
+   * @param {number} params.flashLoanProvider - FlashLoanProvider enum value
+   * @param {number} params.lendingProtocol - LendingProtocol enum value for leveraged position
+   * @param {number} params.supplyProtocol - SupplyProtocol enum value (MORPHO_VAULT or AAVE)
+   * @param {string} params.supplyAddress - Vault address (Morpho) or underlying asset address (Aave)
+   * @param {string} params.debtToken - Token to flash loan (debt token to repay)
+   * @param {string} params.collateralToken - Token to withdraw
+   * @param {string} params.flashLoanAmount - Amount to flash loan (wei string)
+   * @param {string} [params.collateralAmount] - Amount of collateral to withdraw (default: max)
+   * @param {string} [params.expectedCollateralAmount] - Expected collateral for quote
+   * @param {boolean} [params.repayMaxDebt=true] - True to repay all debt
+   * @param {Object} [params.morphoMarketParams] - Morpho market params (if using Morpho for leverage)
+   * @param {string} [params.morphoBorrowShares] - Morpho borrow shares for max repay
+   * @param {Object} [params.swapMeta] - Token metadata for quote optimization
+   * @param {string[]} [params.protocols] - Specific aggregator protocols
+   * @param {number} [params.slippage] - Override slippage
+   * @param {string} [params.slippageMethod='adaptive'] - Slippage method
+   * @param {number} [params.meanPrice=null] - Mean price for targetBps mode
+   * @param {number} [params.executionSignalBpsDiff=null] - BPS adjustment from signal
+   * @param {string} [params.thresholdMethod='bps'] - Signal threshold method
+   * @param {number} [params.signalBps=0] - Signal BPS for BPS threshold mode
+   * @param {number} [params.signalThresholdPrice=null] - Signal threshold price
+   * @param {string} [params.action=null] - Trading action
+   * @param {boolean} [params.estimateGas=false] - Whether to estimate gas
+   * @returns {Promise<{txHash: string, receipt: Object}>}
+   */
+  async deleverageAndSupply({
+    chain,
+    flashLoanProvider,
+    lendingProtocol,
+    supplyProtocol,
+    supplyAddress,
+    debtToken,
+    collateralToken,
+    flashLoanAmount,
+    collateralAmount = ethers.MaxUint256.toString(),
+    expectedCollateralAmount = null,
+    repayMaxDebt = true,
+    morphoMarketParams = null,
+    morphoBorrowShares = null,
+    swapMeta = {},
+    protocols = null,
+    slippage = null,
+    slippageMethod = 'adaptive',
+    meanPrice = null,
+    executionSignalBpsDiff = null,
+    thresholdMethod = 'bps',
+    signalBps = 0,
+    signalThresholdPrice = null,
+    signal = null,
+    action = null,
+    estimateGas = false,
+    gasFetchPromise = null,
+  }) {
+    // Validate Morpho requires market params
+    if (lendingProtocol === LendingProtocol.MORPHO && !morphoMarketParams) {
+      throw new Error('morphoMarketParams is required when using Morpho as lending protocol');
+    }
+
+    // Validate Morpho repayMaxDebt requires borrowShares
+    if (lendingProtocol === LendingProtocol.MORPHO && repayMaxDebt && !morphoBorrowShares) {
+      throw new Error('morphoBorrowShares is required when using repayMaxDebt with Morpho lending protocol');
+    }
+
+    console.log(`[FlashLoan Executor] Preparing deleverageAndSupply operation...`);
+    console.log(`  Supply protocol: ${supplyProtocol === SupplyProtocol.MORPHO_VAULT ? 'Morpho Vault' : 'Aave'}`);
+    console.log(`  Supply address: ${supplyAddress}`);
+    console.log(`  Flash loan: ${ethers.formatEther(flashLoanAmount)} of ${debtToken}`);
+    console.log(`  Collateral to withdraw: ${collateralAmount === ethers.MaxUint256.toString() ? 'MAX' : ethers.formatEther(collateralAmount)} ${collateralToken}`);
+    console.log(`  Repay max debt: ${repayMaxDebt}`);
+    console.log(`  Flash provider: ${flashLoanProvider === FlashLoanProvider.BALANCER ? 'Balancer' : 'Morpho'}`);
+    console.log(`  Lending protocol: ${lendingProtocol === LendingProtocol.AAVE ? 'Aave' : 'Morpho'}`);
+
+    // Calculate swap input estimate
+    let swapInputEstimate;
+    if (collateralAmount === ethers.MaxUint256.toString()) {
+      if (expectedCollateralAmount) {
+        swapInputEstimate = expectedCollateralAmount;
+      } else {
+        console.warn(`[FlashLoan Executor] WARNING: Using flashLoanAmount as swap estimate - provide expectedCollateralAmount for accurate quotes`);
+        swapInputEstimate = flashLoanAmount;
+      }
+    } else {
+      swapInputEstimate = collateralAmount;
+    }
+
+    // Get optimized swap quote (collateral → debt token)
+    logMilestone('QUOTE_FETCH_START', { operation: 'deleverageAndSupply' });
+    const quoteResult = await getOptimizedQuote({
+      chain,
+      fromToken: collateralToken,
+      toToken: debtToken,
+      amount: swapInputEstimate,
+      recipient: this.contractAddress,
+      protocols,
+      slippage,
+      provider: this.signingWallet.provider,
+      meta: swapMeta,
+      slippageMethod,
+      meanPrice,
+      executionSignalBpsDiff,
+      thresholdMethod,
+      signalBps,
+      signalThresholdPrice,
+      signal,
+      action,
+    });
+    logMilestone('QUOTE_FETCH_COMPLETE', { protocol: quoteResult.best.protocol });
+
+    const swapParams = getContractSwapParams(quoteResult.best);
+    console.log(`[FlashLoan Executor] Using ${quoteResult.best.protocol} for swap`);
+    console.log(`  Expected output: ${quoteResult.best.amountReturned}`);
+    console.log(`  Min output: ${swapParams.minOutputAmount}`);
+
+    // Validate slippage configuration
+    if (BigInt(swapParams.minOutputAmount) > BigInt(quoteResult.best.amountReturned)) {
+      throw new Error(
+        `[FlashLoan Executor] Invalid slippage config: minOutputAmount (${swapParams.minOutputAmount}) > expected (${quoteResult.best.amountReturned})`
+      );
+    }
+
+    // Encode lending extra data
+    let lendingExtraData;
+    if (lendingProtocol === LendingProtocol.MORPHO && morphoMarketParams) {
+      if (repayMaxDebt && morphoBorrowShares) {
+        const abiCoder = ethers.AbiCoder.defaultAbiCoder();
+        lendingExtraData = abiCoder.encode(
+          ['tuple(address,address,address,address,uint256)', 'uint256'],
+          [[
+            morphoMarketParams.loanToken,
+            morphoMarketParams.collateralToken,
+            morphoMarketParams.oracle,
+            morphoMarketParams.irm,
+            morphoMarketParams.lltv
+          ], morphoBorrowShares]
+        );
+      } else {
+        lendingExtraData = encodeMorphoMarketParams(morphoMarketParams);
+      }
+    } else {
+      lendingExtraData = '0x';
+    }
+
+    // Execute transaction
+    let tx;
+    const args = [
+      supplyProtocol,
+      supplyAddress,
+      debtToken,
+      flashLoanAmount,
+      collateralToken,
+      collateralAmount,
+      swapParams.minOutputAmount,
+      swapParams.swapTarget,
+      swapParams.approvalTarget,
+      swapParams.swapCalldata,
+      lendingProtocol,
+      repayMaxDebt,
+      lendingExtraData,
+    ];
+
+    // Determine gas limit
+    let gasLimit = getGasLimit('flashLoanDeleverageAndSupply', estimateGas);
+
+    // Build transaction overrides with pre-fetched gas data (avoids redundant RPC calls)
+    const txOverrides = await buildGasFeeOverrides(gasFetchPromise);
+
+    if (flashLoanProvider === FlashLoanProvider.BALANCER) {
+      if (!gasLimit) {
+        const estimated = await this.contract.deleverageAndSupplyWithBalancer.estimateGas(...args);
+        gasLimit = estimated * BigInt(100 + GAS_BUFFER_PERCENT) / 100n;
+        console.log(`[FlashLoan Executor] Gas estimate: ${estimated}, with ${GAS_BUFFER_PERCENT}% buffer: ${gasLimit}`);
+      } else {
+        console.log(`[FlashLoan Executor] Using fixed gas limit: ${gasLimit}`);
+      }
+
+      logMilestone('ETHERS_TX_SENT', { operation: 'deleverageAndSupply', provider: 'balancer' });
+      tx = await this.contract.deleverageAndSupplyWithBalancer(...args, { ...txOverrides, gasLimit });
+    } else {
+      if (!gasLimit) {
+        const estimated = await this.contract.deleverageAndSupplyWithMorpho.estimateGas(...args);
+        gasLimit = estimated * BigInt(100 + GAS_BUFFER_PERCENT) / 100n;
+        console.log(`[FlashLoan Executor] Gas estimate: ${estimated}, with ${GAS_BUFFER_PERCENT}% buffer: ${gasLimit}`);
+      } else {
+        console.log(`[FlashLoan Executor] Using fixed gas limit: ${gasLimit}`);
+      }
+
+      logMilestone('ETHERS_TX_SENT', { operation: 'deleverageAndSupply', provider: 'morpho' });
+      tx = await this.contract.deleverageAndSupplyWithMorpho(...args, { ...txOverrides, gasLimit });
     }
 
     console.log(`[FlashLoan Executor] Transaction sent: ${tx.hash}`);

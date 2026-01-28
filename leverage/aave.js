@@ -6,6 +6,7 @@ import { executeSwap } from "../aggregator/swapUtils.js";
 import { TradeDirection } from "../services/swap/swapConstants.js";
 import { retry } from "../services/retry.js";
 import { logTrade } from "../services/logger.js";
+import { buildGasFeeOverrides } from "../services/utils.js";
 
 const RAY = 1e27;
 
@@ -180,16 +181,7 @@ export async function aaveSupply({
   let lastHash = '';
 
   // Build common tx options (fee data) to use for all transactions
-  const baseTxOptions = {};
-  if (gasFetchPromise) {
-    const feeData = await gasFetchPromise;
-    if (feeData.maxFeePerGas) {
-      baseTxOptions.maxFeePerGas = feeData.maxFeePerGas;
-      baseTxOptions.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
-    } else if (feeData.gasPrice) {
-      baseTxOptions.gasPrice = feeData.gasPrice;
-    }
-  }
+  const baseTxOptions = await buildGasFeeOverrides(gasFetchPromise);
 
   try {
     // Step 1: Approve token spending (if needed)
@@ -329,17 +321,9 @@ export async function aaveWithdraw({
       console.log(`[Aave Withdraw] Using fixed gas limit: ${gasLimit}`);
     }
 
-    // Build transaction overrides with pre-fetched gas data (if available)
-    const txOverrides = { gasLimit };
-    if (gasFetchPromise) {
-      const feeData = await gasFetchPromise;
-      if (feeData.maxFeePerGas) {
-        txOverrides.maxFeePerGas = feeData.maxFeePerGas;
-        txOverrides.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
-      } else if (feeData.gasPrice) {
-        txOverrides.gasPrice = feeData.gasPrice;
-      }
-    }
+    // Build transaction overrides with pre-fetched gas data (avoids redundant RPC calls)
+    const gasFeeOverrides = await buildGasFeeOverrides(gasFetchPromise);
+    const txOverrides = { ...gasFeeOverrides, gasLimit };
 
     const withdrawTx = await signingAavePool.withdraw(tokenAddress, amountInWei, withdrawTo, txOverrides);
     console.log('[Aave Withdraw] Withdraw transaction sent:', withdrawTx.hash);

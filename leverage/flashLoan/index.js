@@ -17,6 +17,7 @@ export {
   FlashLoanExecutor,
   FlashLoanProvider,
   LendingProtocol,
+  SupplyProtocol,
   ContributionScenario,
   simulateLeverage
 } from './executor.js';
@@ -60,6 +61,14 @@ const ERC20_ABI = [
 const MORPHO_ABI = [
   'function isAuthorized(address owner, address authorized) view returns (bool)',
   'function setAuthorization(address authorized, bool isAuthorized) external',
+];
+
+// ERC4626 vault interface (for Morpho Earn vaults)
+const ERC4626_ABI = [
+  'function balanceOf(address owner) view returns (uint256)',
+  'function approve(address spender, uint256 amount) returns (bool)',
+  'function allowance(address owner, address spender) view returns (uint256)',
+  'function asset() view returns (address)',
 ];
 
 // ============ Aave Auto-Approval ============
@@ -188,6 +197,7 @@ export async function ensureMorphoAuthorization(executorAddress, morphoAddress, 
  * @param {string} params.token1Address - Token1 address
  * @param {string} params.aavePoolAddress - Aave pool proxy address
  * @param {Object} [params.tokenContracts] - Token contracts { token0, token1 } (optional, will create if not provided)
+ * @param {Object} [params.lendingProviderManager] - Provider manager for vault share approvals (optional)
  * @returns {Promise<void>}
  */
 export async function preApproveFlashLoan({
@@ -198,6 +208,7 @@ export async function preApproveFlashLoan({
   token1Address,
   aavePoolAddress,
   tokenContracts = null,
+  lendingProviderManager = null,
 }) {
   const HALF_MAX = ethers.MaxUint256 / 2n;
   const MAX_UINT = ethers.MaxUint256;
@@ -304,6 +315,32 @@ export async function preApproveFlashLoan({
       const tx = await morphoContract.setAuthorization(executorAddress, true);
       await tx.wait();
       console.log(`[FlashLoan Pre-Approval] Morpho authorized`);
+    }
+  }
+
+  // Pre-approve Morpho vault shares to executor (for withdrawAndLeverage combined operations)
+  // Only Morpho vaults need share approval - Aave aTokens are already approved above
+  if (lendingProviderManager) {
+    const earningProviders = lendingProviderManager.bestMarkets?.bestEarning;
+    if (earningProviders) {
+      for (const [slot, providerInfo] of Object.entries(earningProviders)) {
+        const provider = lendingProviderManager.providerMap[providerInfo.id];
+        // Only Morpho vaults with ERC4626 interface need share approval
+        if (provider?.protocol === 'morpho' && provider?.marketType === 'earning' && provider?.vaultAddress) {
+          const vault = new ethers.Contract(provider.vaultAddress, ERC4626_ABI, wallet);
+          const vaultAllowance = await retry(
+            () => vault.allowance(wallet.address, executorAddress),
+            { label: `[FlashLoan Pre-Approval] vault ${slot} allowance` }
+          );
+
+          if (vaultAllowance <= HALF_MAX) {
+            console.log(`[FlashLoan Pre-Approval] Approving ${slot} vault shares to executor...`);
+            const tx = await vault.approve(executorAddress, MAX_UINT);
+            await tx.wait();
+            console.log(`[FlashLoan Pre-Approval] ${slot} vault shares approved`);
+          }
+        }
+      }
     }
   }
 

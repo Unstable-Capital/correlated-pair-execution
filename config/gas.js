@@ -12,6 +12,8 @@ export const gasLimits = {
   // Flash loan operations (complex multi-step transactions)
   flashLoanLeverage: 5_000_000,
   flashLoanDeleverage: 5_000_000,
+  flashLoanWithdrawAndLeverage: 6_000_000,
+  flashLoanDeleverageAndSupply: 6_000_000,
 
   // Aave operations
   aaveSupply: 2_000_000,

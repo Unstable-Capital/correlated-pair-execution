@@ -1,6 +1,7 @@
 import { ethers } from 'ethers';
 import { estimateGas, sendTransaction, sendCalls } from 'viem/actions';
 import { getGasLimit } from '../../config/gas.js';
+import { buildGasFeeOverrides } from '../../services/utils.js';
 
 export async function sendTx(calls, signingWallet, options = {}) {
   const { onReceipt, estimateGas: shouldEstimateGas = false, gasFetchPromise = null } = options;
@@ -8,11 +9,8 @@ export async function sendTx(calls, signingWallet, options = {}) {
     throw new Error('No calls provided');
   }
 
-  // Pre-fetch gas data if promise provided (avoids redundant RPC calls per transaction)
-  let feeData = null;
-  if (gasFetchPromise) {
-    feeData = await gasFetchPromise;
-  }
+  // Pre-fetch gas fee overrides (avoids redundant RPC calls per transaction)
+  const gasFeeOverrides = await buildGasFeeOverrides(gasFetchPromise);
 
   let lastHash = '';
   let totalGasUsed = 0n;
@@ -27,17 +25,8 @@ export async function sendTx(calls, signingWallet, options = {}) {
       to,
       data,
       value: value != null ? (typeof value === 'bigint' ? value : BigInt(value)) : undefined,
+      ...gasFeeOverrides,
     };
-
-    // Add fee data to avoid ethers refetching it
-    if (feeData) {
-      if (feeData.maxFeePerGas) {
-        txRequest.maxFeePerGas = feeData.maxFeePerGas;
-        txRequest.maxPriorityFeePerGas = feeData.maxPriorityFeePerGas;
-      } else if (feeData.gasPrice) {
-        txRequest.gasPrice = feeData.gasPrice;
-      }
-    }
 
     // Determine gas limit if not provided
     if (!call.gas) {

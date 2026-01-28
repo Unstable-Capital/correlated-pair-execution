@@ -15,6 +15,7 @@ import { ethers } from 'ethers';
 import {
   FlashLoanExecutor,
   LendingProtocol,
+  SupplyProtocol,
   selectBestFlashLoanProvider,
 } from './flashLoan/index.js';
 import {
@@ -23,6 +24,144 @@ import {
   calculateDeleverageUsdBased,
   calculateDeleverageRatioBased,
 } from './leverageCalculator.js';
+
+// =============================================================================
+// SHARED HELPER FUNCTIONS
+// =============================================================================
+
+/**
+ * Detect lending protocol from provider manager
+ * @returns {{ protocolType: 'aave' | 'morpho', lendingProtocol: LendingProtocol }}
+ */
+function detectLendingProtocol(lendingProviderManager, debtSlot, operationName) {
+  const bestBorrow = lendingProviderManager.bestMarkets.bestBorrow;
+  const lendingMarketInfo = bestBorrow?.[debtSlot];
+
+  if (!lendingMarketInfo) {
+    throw new Error(`[${operationName}] No lending market configured for borrowing ${debtSlot}`);
+  }
+  if (!lendingMarketInfo.id) {
+    throw new Error(`[${operationName}] Missing market ID for borrowing ${debtSlot}`);
+  }
+
+  let protocolType;
+  if (lendingMarketInfo.id.startsWith('aave:')) {
+    protocolType = 'aave';
+  } else if (lendingMarketInfo.id.startsWith('morpho:')) {
+    protocolType = 'morpho';
+  } else {
+    throw new Error(`[${operationName}] Unknown protocol prefix in market ID: ${lendingMarketInfo.id}`);
+  }
+
+  const lendingProtocol = protocolType === 'aave' ? LendingProtocol.AAVE : LendingProtocol.MORPHO;
+  console.log(`[${operationName}] Using ${protocolType} lending protocol`);
+
+  return { protocolType, lendingProtocol };
+}
+
+/**
+ * Detect supply protocol from earning provider
+ * @returns {{ supplyProtocol: SupplyProtocol, supplyAddress: string }}
+ */
+function detectSupplyProtocol(lendingProviderManager, tokenService, supplySlot, operationName) {
+  const earningProviderInfo = lendingProviderManager.bestMarkets.bestEarning?.[supplySlot];
+  if (!earningProviderInfo) {
+    throw new Error(`[${operationName}] No earning provider configured for ${supplySlot}`);
+  }
+
+  const earningProvider = lendingProviderManager.providerMap[earningProviderInfo.id];
+  let supplyProtocol, supplyAddress;
+
+  if (earningProvider?.protocol === 'morpho' && earningProvider?.marketType === 'earning') {
+    supplyProtocol = SupplyProtocol.MORPHO_VAULT;
+    supplyAddress = earningProvider.vaultAddress;
+    console.log(`[${operationName}] Supply: Morpho Vault at ${supplyAddress}`);
+  } else if (earningProvider?.protocol === 'aave') {
+    supplyProtocol = SupplyProtocol.AAVE;
+    supplyAddress = tokenService.getAddress(supplySlot);
+    console.log(`[${operationName}] Supply: Aave (asset: ${supplyAddress})`);
+  } else {
+    throw new Error(`[${operationName}] Unknown earning provider type: ${earningProvider?.protocol}`);
+  }
+
+  return { supplyProtocol, supplyAddress };
+}
+
+/**
+ * Select flash loan provider (forced or best available)
+ */
+async function getFlashLoanProvider({
+  forceFlashLoanProvider,
+  lendingProviderManager,
+  debtSlot,
+  debtToken,
+  flashLoanAmountWei,
+  chain,
+  provider,
+  debtDecimals,
+  operationName,
+}) {
+  const { FlashLoanProvider } = await import('./flashLoan/executor.js');
+
+  if (forceFlashLoanProvider) {
+    const forcedProvider = forceFlashLoanProvider.toLowerCase() === 'balancer'
+      ? FlashLoanProvider.BALANCER
+      : FlashLoanProvider.MORPHO;
+    const providerName = forceFlashLoanProvider.toLowerCase() === 'balancer' ? 'Balancer' : 'Morpho';
+    console.log(`[${operationName}] Forcing ${providerName} flash loan provider`);
+    return { provider: forcedProvider, providerName, liquidity: 0n };
+  }
+
+  const cachedLiquidity = lendingProviderManager.getFlashLoanLiquidity?.(debtSlot);
+  const result = await selectBestFlashLoanProvider(
+    debtToken,
+    flashLoanAmountWei.toString(),
+    chain,
+    provider,
+    debtDecimals,
+    cachedLiquidity
+  );
+  console.log(`[${operationName}] Using ${result.providerName} flash loan provider`);
+  return result;
+}
+
+/**
+ * Build swap metadata for aggregator
+ */
+function buildSwapMeta({
+  fromDecimals,
+  fromSymbol,
+  fromPriceUsd,
+  toDecimals,
+  toSymbol,
+  toPriceUsd,
+  slippageMethod,
+  meanPrice,
+  executionSignalBpsDiff,
+  thresholdMethod,
+  signalBps,
+  signalThresholdPrice,
+  signal,
+  action,
+}) {
+  return {
+    fromDecimals,
+    fromSymbol,
+    fromPriceUsd,
+    toDecimals,
+    toSymbol,
+    toPriceUsd,
+    slippageMethod,
+    meanPrice,
+    executionSignalBpsDiff,
+    thresholdMethod,
+    signalBps,
+    signalThresholdPrice,
+    signal,
+    action,
+    skipGasCostEstimation: true,
+  };
+}
 
 /**
  * Execute flash loan leverage operation
@@ -84,28 +223,9 @@ export async function flashLoanLeverage({
   const debtDecimals = tokenService.getDecimals(debtSlot);
 
   // Determine lending protocol from provider manager
-  // For leverage, we borrow debtSlot and use targetSlot as collateral
-  // bestBorrow key = what we borrow, so use debtSlot
-  const bestBorrow = lendingProviderManager.bestMarkets.bestBorrow;
-  const lendingMarketInfo = bestBorrow?.[debtSlot];
-  if (!lendingMarketInfo) {
-    throw new Error(`[FlashLoan Leverage] No lending market configured for borrowing ${debtSlot} (collateral: ${targetSlot})`);
-  }
-
-  // Determine protocol type from market ID - require explicit prefix
-  if (!lendingMarketInfo.id) {
-    throw new Error(`[FlashLoan Leverage] Missing market ID for borrowing ${debtSlot}`);
-  }
-  let protocolType;
-  if (lendingMarketInfo.id.startsWith('aave:')) {
-    protocolType = 'aave';
-  } else if (lendingMarketInfo.id.startsWith('morpho:')) {
-    protocolType = 'morpho';
-  } else {
-    throw new Error(`[FlashLoan Leverage] Unknown protocol prefix in market ID: ${lendingMarketInfo.id}`);
-  }
-  const lendingProtocol = protocolType === 'aave' ? LendingProtocol.AAVE : LendingProtocol.MORPHO;
-  console.log(`[FlashLoan Leverage] Using ${protocolType} lending protocol`);
+  const { protocolType, lendingProtocol } = detectLendingProtocol(
+    lendingProviderManager, debtSlot, 'FlashLoan Leverage'
+  );
 
   // Get current position and trading LTV
   const position = lendingProviderManager.readAggregatedPosition({ userAddress: signingWallet.address });
@@ -228,44 +348,28 @@ export async function flashLoanLeverage({
   }
 
   // Select flash loan provider
-  const { FlashLoanProvider } = await import('./flashLoan/executor.js');
-  let providerResult;
-  if (forceFlashLoanProvider) {
-    // Force specific provider
-    const forcedProvider = forceFlashLoanProvider.toLowerCase() === 'balancer'
-      ? FlashLoanProvider.BALANCER
-      : FlashLoanProvider.MORPHO;
-    providerResult = {
-      provider: forcedProvider,
-      providerName: forceFlashLoanProvider.toLowerCase() === 'balancer' ? 'Balancer' : 'Morpho',
-      liquidity: 0n
-    };
-    console.log(`[FlashLoan Leverage] Forcing ${providerResult.providerName} flash loan provider`);
-  } else {
-    // Use cached flash loan liquidity if available (from multicall at start of cycle)
-    const cachedLiquidity = lendingProviderManager.getFlashLoanLiquidity?.(debtSlot);
-    providerResult = await selectBestFlashLoanProvider(
-      debtToken,
-      flashLoanAmountWei.toString(),
-      chain,
-      signingWallet.provider,
-      debtDecimals,
-      cachedLiquidity
-    );
-    console.log(`[FlashLoan Leverage] Using ${providerResult.providerName} flash loan provider`);
-  }
+  const providerResult = await getFlashLoanProvider({
+    forceFlashLoanProvider,
+    lendingProviderManager,
+    debtSlot,
+    debtToken,
+    flashLoanAmountWei,
+    chain,
+    provider: signingWallet.provider,
+    debtDecimals,
+    operationName: 'FlashLoan Leverage',
+  });
 
   // Build swap metadata
   const collateralInfo = tokenService.get(targetSlot);
   const debtInfo = tokenService.get(debtSlot);
-  const swapMeta = {
+  const swapMeta = buildSwapMeta({
     fromDecimals: debtDecimals,
     fromSymbol: debtInfo.symbol,
     fromPriceUsd: debtPriceUsd,
     toDecimals: collateralDecimals,
     toSymbol: collateralInfo.symbol,
     toPriceUsd: collateralPriceUsd,
-    // Slippage configuration for targetBps mode
     slippageMethod,
     meanPrice,
     executionSignalBpsDiff,
@@ -274,10 +378,7 @@ export async function flashLoanLeverage({
     signalThresholdPrice,
     signal,
     action: leverageAction,
-    // Skip gas cost estimation RPC calls (saves 2-4s)
-    // TODO: Enable when nativeTokenPriceUsd is available via multicall
-    skipGasCostEstimation: true,
-  };
+  });
 
   // Create executor and execute
   const executor = new FlashLoanExecutor(flashLoanExecutorAddress, signingWallet);
@@ -371,28 +472,9 @@ export async function flashLoanDeleverage({
   const debtDecimals = tokenService.getDecimals(debtSlot);
 
   // Determine lending protocol from provider manager
-  // For deleverage, we repay debtSlot and withdraw collateralSlot
-  // bestBorrow key = what we borrowed, so use debtSlot
-  const bestBorrow = lendingProviderManager.bestMarkets.bestBorrow;
-  const lendingMarketInfo = bestBorrow?.[debtSlot];
-  if (!lendingMarketInfo) {
-    throw new Error(`[FlashLoan Deleverage] No lending market configured for borrowing ${debtSlot} (collateral: ${collateralSlot})`);
-  }
-
-  // Determine protocol type from market ID - require explicit prefix
-  if (!lendingMarketInfo.id) {
-    throw new Error(`[FlashLoan Deleverage] Missing market ID for borrowing ${debtSlot}`);
-  }
-  let protocolType;
-  if (lendingMarketInfo.id.startsWith('aave:')) {
-    protocolType = 'aave';
-  } else if (lendingMarketInfo.id.startsWith('morpho:')) {
-    protocolType = 'morpho';
-  } else {
-    throw new Error(`[FlashLoan Deleverage] Unknown protocol prefix in market ID: ${lendingMarketInfo.id}`);
-  }
-  const lendingProtocol = protocolType === 'aave' ? LendingProtocol.AAVE : LendingProtocol.MORPHO;
-  console.log(`[FlashLoan Deleverage] Using ${protocolType} lending protocol`);
+  const { protocolType, lendingProtocol } = detectLendingProtocol(
+    lendingProviderManager, debtSlot, 'FlashLoan Deleverage'
+  );
 
   // Get current position
   const position = lendingProviderManager.readAggregatedPosition({ userAddress: signingWallet.address });
@@ -442,8 +524,8 @@ export async function flashLoanDeleverage({
     return { txHash, receipt: null };
   }
 
-  // Flash loan needs to cover the full debt plus a small buffer for interest accrual
-  const DEBT_BUFFER = 1.001; // 0.1% buffer for interest
+  // Flash loan needs to cover the full debt plus buffer for interest accrual
+  const DEBT_BUFFER = 1.01; // 1% buffer for interest
   const flashLoanAmount = debtAmount * DEBT_BUFFER;
 
   if (!Number.isFinite(flashLoanAmount)) {
@@ -466,34 +548,19 @@ export async function flashLoanDeleverage({
   // at startup by preApproveFlashLoan() - no runtime approval checks needed
 
   // Select flash loan provider
-  const { FlashLoanProvider } = await import('./flashLoan/executor.js');
-  let providerResult;
-  if (forceFlashLoanProvider) {
-    // Force specific provider (skip liquidity check)
-    const forcedProvider = forceFlashLoanProvider.toLowerCase() === 'balancer'
-      ? FlashLoanProvider.BALANCER
-      : FlashLoanProvider.MORPHO;
-    providerResult = {
-      provider: forcedProvider,
-      providerName: forceFlashLoanProvider.toLowerCase() === 'balancer' ? 'Balancer' : 'Morpho',
-      liquidity: 0n
-    };
-    console.log(`[FlashLoan Deleverage] Forcing ${providerResult.providerName} flash loan provider`);
-  } else {
-    // Use cached flash loan liquidity if available (from multicall at start of cycle)
-    const cachedLiquidity = lendingProviderManager.getFlashLoanLiquidity?.(debtSlot);
-    providerResult = await selectBestFlashLoanProvider(
-      debtToken,
-      flashLoanAmountWei.toString(),
-      chain,
-      signingWallet.provider,
-      debtDecimals,
-      cachedLiquidity
-    );
-    console.log(`[FlashLoan Deleverage] Using ${providerResult.providerName} flash loan provider`);
-  }
+  const providerResult = await getFlashLoanProvider({
+    forceFlashLoanProvider,
+    lendingProviderManager,
+    debtSlot,
+    debtToken,
+    flashLoanAmountWei,
+    chain,
+    provider: signingWallet.provider,
+    debtDecimals,
+    operationName: 'FlashLoan Deleverage',
+  });
 
-  // Build swap metadata - validate prices
+  // Validate prices for swap metadata
   const collateralInfo = tokenService.get(collateralSlot);
   const debtInfo = tokenService.get(debtSlot);
 
@@ -506,14 +573,14 @@ export async function flashLoanDeleverage({
   const collateralPriceUsd = Number(collateralPos.usdPrice);
   const debtPriceUsd = Number(debtPos.usdPrice);
 
-  const swapMeta = {
+  // Build swap metadata (deleverage: collateral → debt)
+  const swapMeta = buildSwapMeta({
     fromDecimals: collateralDecimals,
     fromSymbol: collateralInfo.symbol,
     fromPriceUsd: collateralPriceUsd,
     toDecimals: debtDecimals,
     toSymbol: debtInfo.symbol,
     toPriceUsd: debtPriceUsd,
-    // Slippage configuration for targetBps mode
     slippageMethod,
     meanPrice,
     executionSignalBpsDiff,
@@ -522,10 +589,7 @@ export async function flashLoanDeleverage({
     signalThresholdPrice,
     signal,
     action: deleverageAction,
-    // Skip gas cost estimation RPC calls (saves 2-4s)
-    // TODO: Enable when nativeTokenPriceUsd is available via multicall
-    skipGasCostEstimation: true,
-  };
+  });
 
   // Create executor and execute
   const executor = new FlashLoanExecutor(flashLoanExecutorAddress, signingWallet);
@@ -571,6 +635,441 @@ export async function flashLoanDeleverage({
   });
 
   console.log(`[FlashLoan Deleverage] Completed: ${result.txHash}`);
+  return result;
+}
+
+/**
+ * Execute combined withdraw from supply + flash loan leverage operation (atomic)
+ *
+ * Withdraws from the active supply position (Morpho vault or Aave) and uses
+ * the proceeds as contribution for the leverage operation, all in a single transaction.
+ *
+ * @param {Object} params
+ * @param {string} params.targetSlot - 'token0' or 'token1' (target leverage position)
+ * @param {import('../services/TokenService.js').TokenService} params.tokenService - Token service
+ * @param {Object} params.lendingProviderManager - LendingProviderManager instance
+ * @param {ethers.Wallet} params.signingWallet - Wallet for signing
+ * @param {string} params.chain - Chain name
+ * @param {string} params.flashLoanExecutorAddress - FlashLoanExecutor contract address
+ * @param {string} [params.slippageMethod='adaptive'] - Slippage method
+ * @param {number} [params.meanPrice=null] - Mean price for targetBps mode
+ * @param {number} [params.executionSignalBpsDiff=null] - BPS adjustment from signal
+ * @param {string} [params.thresholdMethod='bps'] - Signal threshold method
+ * @param {number} [params.signalBps=0] - Signal BPS for BPS threshold mode
+ * @param {number} [params.signalThresholdPrice=null] - Signal threshold price
+ * @param {string} [params.signal=null] - Signal type
+ * @param {string} [params.action=null] - Trading action
+ * @param {string} [params.forceFlashLoanProvider=null] - Force specific provider
+ * @param {string[]} [params.protocols=null] - Specific aggregator protocols
+ * @param {boolean} [params.estimateGas=false] - Whether to estimate gas
+ * @returns {Promise<{txHash: string, receipt: Object}>}
+ */
+export async function flashLoanWithdrawAndLeverage({
+  targetSlot,
+  tokenService,
+  lendingProviderManager,
+  signingWallet,
+  chain,
+  flashLoanExecutorAddress,
+  slippageMethod = 'adaptive',
+  meanPrice = null,
+  executionSignalBpsDiff = null,
+  thresholdMethod = 'bps',
+  signalBps = 0,
+  signalThresholdPrice = null,
+  signal = null,
+  action = null,
+  forceFlashLoanProvider = null,
+  protocols = null,
+  estimateGas = false,
+  gasFetchPromise = null,
+}) {
+  console.log(`[FlashLoan WithdrawAndLeverage] Starting combined operation for ${targetSlot}...`);
+
+  const leverageAction = action || (targetSlot === 'token0' ? 'LONG_TOKEN0' : 'LONG_TOKEN1');
+
+  // Get token info
+  const debtSlot = targetSlot === 'token0' ? 'token1' : 'token0';
+  const collateralToken = tokenService.getAddress(targetSlot);
+  const debtToken = tokenService.getAddress(debtSlot);
+  const collateralDecimals = tokenService.getDecimals(targetSlot);
+  const debtDecimals = tokenService.getDecimals(debtSlot);
+
+  // Determine active supply position from cached position data
+  const position = lendingProviderManager.readAggregatedPosition({ userAddress: signingWallet.address });
+  const token0Asset = Number(position.token0?.asset ?? 0);
+  const token1Asset = Number(position.token1?.asset ?? 0);
+
+  let supplySlot;
+  if (token0Asset > 0) {
+    supplySlot = 'token0';
+  } else if (token1Asset > 0) {
+    supplySlot = 'token1';
+  } else {
+    throw new Error('[FlashLoan WithdrawAndLeverage] No active supply position found');
+  }
+  console.log(`[FlashLoan WithdrawAndLeverage] Active supply position: ${supplySlot}`);
+
+  // Determine supply protocol and address
+  const { supplyProtocol, supplyAddress } = detectSupplyProtocol(
+    lendingProviderManager, tokenService, supplySlot, 'FlashLoan WithdrawAndLeverage'
+  );
+
+  // Determine lending protocol for the leveraged position
+  const { protocolType, lendingProtocol } = detectLendingProtocol(
+    lendingProviderManager, debtSlot, 'FlashLoan WithdrawAndLeverage'
+  );
+
+  // Get trading LTV and calculate flash loan amount
+  const tradingLtvs = lendingProviderManager.getActiveMarketTradingLtv();
+  const tradingLtv = tradingLtvs[debtSlot];
+  if (!tradingLtv) {
+    throw new Error(`[FlashLoan WithdrawAndLeverage] No trading LTV for borrowing ${debtSlot}`);
+  }
+
+  // Get wallet position (already cached)
+  const walletPosition = tokenService.readPosition({ userAddress: signingWallet.address });
+  const collateralWallet = walletPosition[targetSlot]?.wallet ?? 0;
+  const debtWallet = walletPosition[debtSlot]?.wallet ?? 0;
+
+  // Include supply position value in NAV calculation
+  const supplyAssetValue = position[supplySlot]?.asset ?? 0;
+
+  // Get price info
+  const collateralPos = position[targetSlot];
+  const debtPos = position[debtSlot];
+  if (collateralPos?.usdPrice == null || debtPos?.usdPrice == null) {
+    throw new Error('[FlashLoan WithdrawAndLeverage] Missing USD prices');
+  }
+  const collateralPriceUsd = Number(collateralPos.usdPrice);
+  const debtPriceUsd = Number(debtPos.usdPrice);
+
+  // Calculate flash loan amount (supply value contributes to NAV)
+  // The supply will be withdrawn and contribute to either debt or collateral side
+  const collateralAmountNum = Number(collateralPos?.collateral ?? 0);
+  const debtAmountNum = Number(debtPos?.debt ?? 0);
+
+  // Supply token converts to contribution - add to wallet value of that token
+  let adjustedWalletCollateral = collateralWallet;
+  let adjustedWalletDebt = debtWallet;
+  if (supplySlot === targetSlot) {
+    adjustedWalletCollateral += supplyAssetValue; // supply token = collateral
+  } else {
+    adjustedWalletDebt += supplyAssetValue; // supply token = debt
+  }
+
+  const providerPositionData = lendingProviderManager.readLendingPosition(debtSlot);
+  const morphoOracle = providerPositionData?.morphoOracle;
+
+  let flashLoanAmount;
+  if (protocolType === 'morpho' && morphoOracle?.price) {
+    const leverageResult = calculateLeverageRatioBased({
+      collateralAmount: collateralAmountNum,
+      debtAmount: debtAmountNum,
+      walletCollateral: adjustedWalletCollateral,
+      walletDebt: adjustedWalletDebt,
+      oraclePrice: morphoOracle.price,
+      tradingLtv,
+    });
+    flashLoanAmount = leverageResult.flashLoanAmount;
+  } else {
+    const leverageResult = calculateLeverageUsdBased({
+      collateralAmount: collateralAmountNum,
+      debtAmount: debtAmountNum,
+      walletCollateral: adjustedWalletCollateral,
+      walletDebt: adjustedWalletDebt,
+      collateralPriceUsd,
+      debtPriceUsd,
+      tradingLtv,
+    });
+    flashLoanAmount = leverageResult.flashLoanAmount;
+  }
+
+  if (!Number.isFinite(flashLoanAmount) || flashLoanAmount <= 0) {
+    throw new Error(`[FlashLoan WithdrawAndLeverage] Invalid flash loan amount: ${flashLoanAmount}`);
+  }
+
+  const flashLoanAmountWei = ethers.parseUnits(flashLoanAmount.toFixed(debtDecimals), debtDecimals);
+  console.log(`[FlashLoan WithdrawAndLeverage] Flash loan amount: ${flashLoanAmount.toFixed(6)}`);
+
+  // Select flash loan provider
+  const providerResult = await getFlashLoanProvider({
+    forceFlashLoanProvider,
+    lendingProviderManager,
+    debtSlot,
+    debtToken,
+    flashLoanAmountWei,
+    chain,
+    provider: signingWallet.provider,
+    debtDecimals,
+    operationName: 'FlashLoan WithdrawAndLeverage',
+  });
+
+  // Build swap metadata (leverage: debt → collateral)
+  const collateralInfo = tokenService.get(targetSlot);
+  const debtInfo = tokenService.get(debtSlot);
+  const swapMeta = buildSwapMeta({
+    fromDecimals: debtDecimals,
+    fromSymbol: debtInfo.symbol,
+    fromPriceUsd: debtPriceUsd,
+    toDecimals: collateralDecimals,
+    toSymbol: collateralInfo.symbol,
+    toPriceUsd: collateralPriceUsd,
+    slippageMethod,
+    meanPrice,
+    executionSignalBpsDiff,
+    thresholdMethod,
+    signalBps,
+    signalThresholdPrice,
+    signal,
+    action: leverageAction,
+  });
+
+  // Create executor and execute
+  const executor = new FlashLoanExecutor(flashLoanExecutorAddress, signingWallet);
+  const morphoMarketParams = protocolType === 'morpho' ? getMorphoMarketParams(lendingProviderManager, debtSlot) : null;
+
+  // Use cached supply balance from position data (no extra RPC calls)
+  // The actual withdrawn amount may be slightly higher due to interest accrual (X' >= X)
+  // Any dust will be swept back to the user at the end of the operation
+  const supplyDecimals = tokenService.getDecimals(supplySlot);
+  const expectedWithdrawAmount = ethers.parseUnits(supplyAssetValue.toFixed(supplyDecimals), supplyDecimals).toString();
+  console.log(`[FlashLoan WithdrawAndLeverage] Expected withdraw (cached): ${supplyAssetValue.toFixed(6)}`);
+
+  // Get wallet contributions (already cached)
+  const walletDebtContribution = walletPosition[debtSlot]?.walletWei || '0';
+  const walletCollateralContribution = walletPosition[targetSlot]?.walletWei || '0';
+  if (BigInt(walletDebtContribution) > 0n) {
+    console.log(`[FlashLoan WithdrawAndLeverage] Wallet debt contribution: ${ethers.formatUnits(walletDebtContribution, debtDecimals)}`);
+  }
+  if (BigInt(walletCollateralContribution) > 0n) {
+    console.log(`[FlashLoan WithdrawAndLeverage] Wallet collateral contribution: ${ethers.formatUnits(walletCollateralContribution, collateralDecimals)}`);
+  }
+
+  // Determine if supply contributes to debt side (before swap) or collateral side (after swap)
+  const supplyIsDebtContribution = supplySlot !== targetSlot;
+
+  const result = await executor.withdrawAndLeverage({
+    chain,
+    flashLoanProvider: providerResult.provider,
+    lendingProtocol,
+    supplyProtocol,
+    supplyAddress,
+    debtToken,
+    collateralToken,
+    flashLoanAmount: flashLoanAmountWei.toString(),
+    expectedWithdrawAmount,
+    supplyIsDebtContribution,
+    walletDebtContribution,
+    walletCollateralContribution,
+    morphoMarketParams,
+    swapMeta,
+    protocols,
+    slippageMethod,
+    meanPrice,
+    executionSignalBpsDiff,
+    thresholdMethod,
+    signalBps,
+    signalThresholdPrice,
+    signal,
+    action: leverageAction,
+    estimateGas,
+    gasFetchPromise,
+  });
+
+  console.log(`[FlashLoan WithdrawAndLeverage] Completed: ${result.txHash}`);
+  return result;
+}
+
+/**
+ * Execute combined deleverage + supply operation (atomic)
+ *
+ * Deleverages the position and deposits the excess to supply position
+ * (Morpho vault or Aave), all in a single transaction.
+ *
+ * @param {Object} params
+ * @param {string} params.collateralSlot - 'token0' or 'token1' (current collateral position)
+ * @param {import('../services/TokenService.js').TokenService} params.tokenService - Token service
+ * @param {Object} params.lendingProviderManager - LendingProviderManager instance
+ * @param {ethers.Wallet} params.signingWallet - Wallet for signing
+ * @param {string} params.chain - Chain name
+ * @param {string} params.flashLoanExecutorAddress - FlashLoanExecutor contract address
+ * @param {string} [params.slippageMethod='adaptive'] - Slippage method
+ * @param {number} [params.meanPrice=null] - Mean price for targetBps mode
+ * @param {number} [params.executionSignalBpsDiff=null] - BPS adjustment from signal
+ * @param {string} [params.thresholdMethod='bps'] - Signal threshold method
+ * @param {number} [params.signalBps=0] - Signal BPS for BPS threshold mode
+ * @param {number} [params.signalThresholdPrice=null] - Signal threshold price
+ * @param {string} [params.signal=null] - Signal type
+ * @param {string} [params.action=null] - Trading action
+ * @param {string} [params.forceFlashLoanProvider=null] - Force specific provider
+ * @param {boolean} [params.estimateGas=false] - Whether to estimate gas
+ * @returns {Promise<{txHash: string, receipt: Object}>}
+ */
+export async function flashLoanDeleverageAndSupply({
+  collateralSlot,
+  tokenService,
+  lendingProviderManager,
+  signingWallet,
+  chain,
+  flashLoanExecutorAddress,
+  slippageMethod = 'adaptive',
+  meanPrice = null,
+  executionSignalBpsDiff = null,
+  thresholdMethod = 'bps',
+  signalBps = 0,
+  signalThresholdPrice = null,
+  signal = null,
+  action = null,
+  forceFlashLoanProvider = null,
+  estimateGas = false,
+  gasFetchPromise = null,
+}) {
+  console.log(`[FlashLoan DeleverageAndSupply] Starting combined operation for ${collateralSlot}...`);
+
+  const deleverageAction = action || (collateralSlot === 'token0' ? 'CLOSE_LONG_TOKEN0' : 'CLOSE_LONG_TOKEN1');
+
+  // Get token info
+  const debtSlot = collateralSlot === 'token0' ? 'token1' : 'token0';
+  const collateralToken = tokenService.getAddress(collateralSlot);
+  const debtToken = tokenService.getAddress(debtSlot);
+  const collateralDecimals = tokenService.getDecimals(collateralSlot);
+  const debtDecimals = tokenService.getDecimals(debtSlot);
+
+  // Deleverage produces debt token as excess, which goes to supply
+  // So supply slot = debtSlot (symmetric pairing)
+  const supplySlot = debtSlot;
+
+  // Determine supply protocol and address
+  const { supplyProtocol, supplyAddress } = detectSupplyProtocol(
+    lendingProviderManager, tokenService, supplySlot, 'FlashLoan DeleverageAndSupply'
+  );
+
+  // Determine lending protocol
+  const { protocolType, lendingProtocol } = detectLendingProtocol(
+    lendingProviderManager, debtSlot, 'FlashLoan DeleverageAndSupply'
+  );
+
+  // Get current position
+  const position = lendingProviderManager.readAggregatedPosition({ userAddress: signingWallet.address });
+  const collateralPos = position[collateralSlot];
+  const debtPos = position[debtSlot];
+
+  if (debtPos?.debt == null) {
+    throw new Error(`[FlashLoan DeleverageAndSupply] Missing debt data for ${debtSlot}`);
+  }
+  if (collateralPos?.collateral == null) {
+    throw new Error(`[FlashLoan DeleverageAndSupply] Missing collateral data for ${collateralSlot}`);
+  }
+
+  const debtAmount = Number(debtPos.debt);
+  const collateralAmount = Number(collateralPos.collateral);
+
+  if (!Number.isFinite(collateralAmount) || collateralAmount <= 0) {
+    throw new Error(`[FlashLoan DeleverageAndSupply] No collateral to withdraw: ${collateralAmount}`);
+  }
+  if (!Number.isFinite(debtAmount) || debtAmount <= 0) {
+    throw new Error(`[FlashLoan DeleverageAndSupply] No debt to repay. Use regular supply operation instead.`);
+  }
+
+  console.log(`[FlashLoan DeleverageAndSupply] Debt to repay: ${debtAmount.toFixed(6)}`);
+  console.log(`[FlashLoan DeleverageAndSupply] Collateral to withdraw: ${collateralAmount.toFixed(6)}`);
+
+  // Flash loan needs to cover full debt plus buffer for interest accrual
+  const DEBT_BUFFER = 1.01; // 1% buffer for interest
+  const flashLoanAmount = debtAmount * DEBT_BUFFER;
+
+  if (!Number.isFinite(flashLoanAmount)) {
+    throw new Error(`[FlashLoan DeleverageAndSupply] Invalid flash loan amount: ${flashLoanAmount}`);
+  }
+
+  const flashLoanAmountWei = ethers.parseUnits(flashLoanAmount.toFixed(debtDecimals), debtDecimals);
+  const collateralAmountWei = ethers.MaxUint256;
+
+  if (!collateralPos.collateralWei) {
+    throw new Error(`[FlashLoan DeleverageAndSupply] Missing collateralWei for ${collateralSlot}`);
+  }
+  const expectedCollateralWei = BigInt(collateralPos.collateralWei);
+
+  console.log(`[FlashLoan DeleverageAndSupply] Flash loan amount: ${flashLoanAmount.toFixed(6)}`);
+
+  // Select flash loan provider
+  const providerResult = await getFlashLoanProvider({
+    forceFlashLoanProvider,
+    lendingProviderManager,
+    debtSlot,
+    debtToken,
+    flashLoanAmountWei,
+    chain,
+    provider: signingWallet.provider,
+    debtDecimals,
+    operationName: 'FlashLoan DeleverageAndSupply',
+  });
+
+  // Build swap metadata (deleverage: collateral → debt)
+  const collateralInfo = tokenService.get(collateralSlot);
+  const debtInfo = tokenService.get(debtSlot);
+  const collateralPriceUsd = Number(collateralPos.usdPrice);
+  const debtPriceUsd = Number(debtPos.usdPrice);
+
+  const swapMeta = buildSwapMeta({
+    fromDecimals: collateralDecimals,
+    fromSymbol: collateralInfo.symbol,
+    fromPriceUsd: collateralPriceUsd,
+    toDecimals: debtDecimals,
+    toSymbol: debtInfo.symbol,
+    toPriceUsd: debtPriceUsd,
+    slippageMethod,
+    meanPrice,
+    executionSignalBpsDiff,
+    thresholdMethod,
+    signalBps,
+    signalThresholdPrice,
+    signal,
+    action: deleverageAction,
+  });
+
+  // Create executor and execute
+  const executor = new FlashLoanExecutor(flashLoanExecutorAddress, signingWallet);
+
+  let morphoMarketParams = null;
+  let morphoBorrowShares = null;
+  if (protocolType === 'morpho') {
+    morphoMarketParams = getMorphoMarketParams(lendingProviderManager, debtSlot);
+    morphoBorrowShares = getMorphoBorrowShares(lendingProviderManager, debtSlot);
+    if (!morphoBorrowShares) {
+      throw new Error(`[FlashLoan DeleverageAndSupply] Failed to get Morpho borrowShares for ${debtSlot}`);
+    }
+  }
+
+  const result = await executor.deleverageAndSupply({
+    chain,
+    flashLoanProvider: providerResult.provider,
+    lendingProtocol,
+    supplyProtocol,
+    supplyAddress,
+    debtToken,
+    collateralToken,
+    flashLoanAmount: flashLoanAmountWei.toString(),
+    collateralAmount: collateralAmountWei.toString(),
+    expectedCollateralAmount: expectedCollateralWei.toString(),
+    repayMaxDebt: true,
+    morphoMarketParams,
+    morphoBorrowShares,
+    swapMeta,
+    slippageMethod,
+    meanPrice,
+    executionSignalBpsDiff,
+    thresholdMethod,
+    signalBps,
+    signalThresholdPrice,
+    signal,
+    action: deleverageAction,
+    estimateGas,
+    gasFetchPromise,
+  });
+
+  console.log(`[FlashLoan DeleverageAndSupply] Completed: ${result.txHash}`);
   return result;
 }
 

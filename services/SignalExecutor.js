@@ -397,6 +397,11 @@ export class SignalExecutor {
     // Configure state machine
     this.stateMachine.setTargetLTVs(token0TargetLTV, token1TargetLTV);
 
+    // Enable flashLoanMode for combined actions when flash loan is configured
+    // (flashLoan: 'token0'|'token1'|'both' enables flashLoanMode, 'none' disables)
+    const flashLoanEnabled = config.flashLoan && config.flashLoan !== 'none';
+    this.stateMachine.setFlashLoanMode(flashLoanEnabled);
+
     // Build wallet position from aggregated data
     const walletPosition = {
       token0: { wallet: positionData.token0?.wallet ?? 0 },

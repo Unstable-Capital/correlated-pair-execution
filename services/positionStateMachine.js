@@ -20,10 +20,12 @@ export class PositionStateMachine {
    * @param {Object} config
    * @param {number} [config.token0TargetLTV] - Target LTV for token0 position
    * @param {number} [config.token1TargetLTV] - Target LTV for token1 position
+   * @param {boolean} [config.flashLoanMode] - Enable combined flashloan actions (eliminates NEUTRAL as resting state)
    */
   constructor(config = {}) {
     this.token0TargetLTV = config.token0TargetLTV ?? 0.8;
     this.token1TargetLTV = config.token1TargetLTV ?? 0.8;
+    this.flashLoanMode = config.flashLoanMode ?? false;
   }
 
   /**
@@ -34,6 +36,17 @@ export class PositionStateMachine {
   setTargetLTVs(token0LTV, token1LTV) {
     this.token0TargetLTV = token0LTV;
     this.token1TargetLTV = token1LTV;
+  }
+
+  /**
+   * Enable or disable flashloan mode.
+   * When enabled, combined actions are used to transition directly between
+   * SUPPLY and LEVERAGED positions, eliminating NEUTRAL as a resting state.
+   * @param {boolean} enabled
+   */
+  setFlashLoanMode(enabled) {
+    this.flashLoanMode = enabled;
+    console.log(`[StateMachine] FlashLoan mode ${enabled ? 'enabled' : 'disabled'}`);
   }
 
   // ===========================================================================
@@ -151,7 +164,7 @@ export class PositionStateMachine {
       return errorAction;
     }
 
-    // VALID POSITIONS
+    // VALID POSITIONS - table-driven lookup handles both regular and flashloan modes
     return this._getValidPositionAction(position, signal);
   }
 
@@ -259,89 +272,69 @@ export class PositionStateMachine {
   }
 
   /**
-   * Get action for valid positions.
+   * Action lookup table for valid positions.
+   * Maps (position, signal) → { regular: Action, flashLoan: Action }
+   *
+   * Design notes:
+   * - Regular mode: SUPPLY positions use WITHDRAW, then leverage on next cycle
+   * - FlashLoan mode: Combined actions transition directly (WITHDRAW_AND_LONG, CLOSE_LONG_AND_SUPPLY)
+   * - FlashLoan mode eliminates NEUTRAL as a resting state
    * @private
-   *
-   * Key design: SUPPLY positions use WITHDRAW (not LEVERAGE/DELEVERAGE) for any
-   * strong signal (BUY). This ensures clean state transitions:
-   *   SUPPLY → WITHDRAW → NEUTRAL → LEVERAGE (if signal persists)
-   *
-   * This avoids mixing earning-only operations with leverage operations.
+   */
+  static ACTION_TABLE = {
+    // TOKEN0_BUY signal - want TOKEN0_LONG
+    [Signal.TOKEN0_BUY]: {
+      [Position.TOKEN0_SUPPLY]: { regular: Action.TOKEN0_WITHDRAW, flashLoan: Action.WITHDRAW_AND_LONG_TOKEN0 },
+      [Position.TOKEN1_SUPPLY]: { regular: Action.TOKEN1_WITHDRAW, flashLoan: Action.WITHDRAW_AND_LONG_TOKEN0 },
+      [Position.TOKEN0]: { regular: Action.LONG_TOKEN0, flashLoan: Action.LONG_TOKEN0 },
+      [Position.NEUTRAL]: { regular: Action.LONG_TOKEN0, flashLoan: Action.LONG_TOKEN0 },
+      [Position.TOKEN1]: { regular: Action.CLOSE_LONG_TOKEN1, flashLoan: Action.CLOSE_LONG_TOKEN1_AND_SUPPLY },
+      [Position.TOKEN1_FULLY_LEVERAGED]: { regular: Action.CLOSE_LONG_TOKEN1, flashLoan: Action.CLOSE_LONG_TOKEN1_AND_SUPPLY },
+    },
+    // TOKEN1_BUY signal - want TOKEN1_LONG
+    [Signal.TOKEN1_BUY]: {
+      [Position.TOKEN0_SUPPLY]: { regular: Action.TOKEN0_WITHDRAW, flashLoan: Action.WITHDRAW_AND_LONG_TOKEN1 },
+      [Position.TOKEN1_SUPPLY]: { regular: Action.TOKEN1_WITHDRAW, flashLoan: Action.WITHDRAW_AND_LONG_TOKEN1 },
+      [Position.TOKEN1]: { regular: Action.LONG_TOKEN1, flashLoan: Action.LONG_TOKEN1 },
+      [Position.NEUTRAL]: { regular: Action.LONG_TOKEN1, flashLoan: Action.LONG_TOKEN1 },
+      [Position.TOKEN0]: { regular: Action.CLOSE_LONG_TOKEN0, flashLoan: Action.CLOSE_LONG_TOKEN0_AND_SUPPLY },
+      [Position.TOKEN0_FULLY_LEVERAGED]: { regular: Action.CLOSE_LONG_TOKEN0, flashLoan: Action.CLOSE_LONG_TOKEN0_AND_SUPPLY },
+    },
+    // TOKEN0_MEAN_REVERT signal - exit TOKEN0_LONG, steady state is TOKEN1_SUPPLY
+    [Signal.TOKEN0_MEAN_REVERT]: {
+      [Position.TOKEN0]: { regular: Action.CLOSE_LONG_TOKEN0, flashLoan: Action.CLOSE_LONG_TOKEN0_AND_SUPPLY },
+      [Position.TOKEN0_FULLY_LEVERAGED]: { regular: Action.CLOSE_LONG_TOKEN0, flashLoan: Action.CLOSE_LONG_TOKEN0_AND_SUPPLY },
+      [Position.NEUTRAL]: { regular: Action.TOKEN0_SUPPLY, flashLoan: Action.TOKEN1_SUPPLY },
+      [Position.TOKEN0_SUPPLY]: { regular: Action.NO_ACTION, flashLoan: Action.NO_ACTION },
+      [Position.TOKEN1_SUPPLY]: { regular: Action.NO_ACTION, flashLoan: Action.NO_ACTION },
+    },
+    // TOKEN1_MEAN_REVERT signal - exit TOKEN1_LONG, steady state is TOKEN0_SUPPLY
+    [Signal.TOKEN1_MEAN_REVERT]: {
+      [Position.TOKEN1]: { regular: Action.CLOSE_LONG_TOKEN1, flashLoan: Action.CLOSE_LONG_TOKEN1_AND_SUPPLY },
+      [Position.TOKEN1_FULLY_LEVERAGED]: { regular: Action.CLOSE_LONG_TOKEN1, flashLoan: Action.CLOSE_LONG_TOKEN1_AND_SUPPLY },
+      [Position.NEUTRAL]: { regular: Action.TOKEN1_SUPPLY, flashLoan: Action.TOKEN0_SUPPLY },
+      [Position.TOKEN0_SUPPLY]: { regular: Action.NO_ACTION, flashLoan: Action.NO_ACTION },
+      [Position.TOKEN1_SUPPLY]: { regular: Action.NO_ACTION, flashLoan: Action.NO_ACTION },
+    },
+  };
+
+  /**
+   * Get action for valid positions (both regular and flashloan modes).
+   * @private
    */
   _getValidPositionAction(position, signal) {
-    // TOKEN0_BUY actions (strong TOKEN0 signal)
-    if (signal === Signal.TOKEN0_BUY) {
-      // SUPPLY positions: withdraw first to go NEUTRAL, then leverage on next cycle
-      if (position === Position.TOKEN0_SUPPLY) {
-        console.log(`[Action] TOKEN0_WITHDRAW: signal=${signal}, position=${position}`);
-        return Action.TOKEN0_WITHDRAW;
-      }
-      if (position === Position.TOKEN1_SUPPLY) {
-        console.log(`[Action] TOKEN1_WITHDRAW: signal=${signal}, position=${position}`);
-        return Action.TOKEN1_WITHDRAW;
-      }
-      // Leveraged or NEUTRAL: can leverage directly
-      if ([Position.TOKEN0, Position.NEUTRAL].includes(position)) {
-        console.log(`[Action] LONG_TOKEN0: signal=${signal}, position=${position}`);
-        return Action.LONG_TOKEN0;
-      }
-      // Opposite leveraged positions: deleverage
-      if ([Position.TOKEN1, Position.TOKEN1_FULLY_LEVERAGED].includes(position)) {
-        console.log(`[Action] CLOSE_LONG_TOKEN1: signal=${signal}, position=${position}`);
-        return Action.CLOSE_LONG_TOKEN1;
-      }
+    const signalActions = PositionStateMachine.ACTION_TABLE[signal];
+    const entry = signalActions?.[position];
+
+    if (!entry) {
+      console.log(`[Action] NO_ACTION: signal=${signal}, position=${position}`);
+      return Action.NO_ACTION;
     }
 
-    // TOKEN0_MEAN_REVERT actions (weak TOKEN1 signal)
-    if (signal === Signal.TOKEN0_MEAN_REVERT) {
-      if ([Position.TOKEN0_FULLY_LEVERAGED, Position.TOKEN0].includes(position)) {
-        console.log(`[Action] CLOSE_LONG_TOKEN0: signal=${signal}, position=${position}`);
-        return Action.CLOSE_LONG_TOKEN0;
-      }
-      if (position === Position.NEUTRAL) {
-        console.log(`[Action] TOKEN0_SUPPLY: signal=${signal}, position=${position}`);
-        return Action.TOKEN0_SUPPLY;
-      }
-    }
-
-    // TOKEN1_BUY actions (strong TOKEN1 signal)
-    if (signal === Signal.TOKEN1_BUY) {
-      // SUPPLY positions: withdraw first to go NEUTRAL, then leverage on next cycle
-      if (position === Position.TOKEN0_SUPPLY) {
-        console.log(`[Action] TOKEN0_WITHDRAW: signal=${signal}, position=${position}`);
-        return Action.TOKEN0_WITHDRAW;
-      }
-      if (position === Position.TOKEN1_SUPPLY) {
-        console.log(`[Action] TOKEN1_WITHDRAW: signal=${signal}, position=${position}`);
-        return Action.TOKEN1_WITHDRAW;
-      }
-      // Leveraged or NEUTRAL: can leverage directly
-      if ([Position.TOKEN1, Position.NEUTRAL].includes(position)) {
-        console.log(`[Action] LONG_TOKEN1: signal=${signal}, position=${position}`);
-        return Action.LONG_TOKEN1;
-      }
-      // Opposite leveraged positions: deleverage
-      if ([Position.TOKEN0, Position.TOKEN0_FULLY_LEVERAGED].includes(position)) {
-        console.log(`[Action] CLOSE_LONG_TOKEN0: signal=${signal}, position=${position}`);
-        return Action.CLOSE_LONG_TOKEN0;
-      }
-    }
-
-    // TOKEN1_MEAN_REVERT actions (weak TOKEN0 signal)
-    if (signal === Signal.TOKEN1_MEAN_REVERT) {
-      if ([Position.TOKEN1_FULLY_LEVERAGED, Position.TOKEN1].includes(position)) {
-        console.log(`[Action] CLOSE_LONG_TOKEN1: signal=${signal}, position=${position}`);
-        return Action.CLOSE_LONG_TOKEN1;
-      }
-      if (position === Position.NEUTRAL) {
-        console.log(`[Action] TOKEN1_SUPPLY: signal=${signal}, position=${position}`);
-        return Action.TOKEN1_SUPPLY;
-      }
-    }
-
-    // All other combinations result in no action
-    console.log(`[Action] NO_ACTION: signal=${signal}, position=${position}`);
-    return Action.NO_ACTION;
+    const action = this.flashLoanMode ? entry.flashLoan : entry.regular;
+    const modeLabel = this.flashLoanMode ? ' (flashloan mode)' : '';
+    console.log(`[Action] ${action}: signal=${signal}, position=${position}${modeLabel}`);
+    return action;
   }
 
   // ===========================================================================
