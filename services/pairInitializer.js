@@ -11,7 +11,6 @@ import readline from "readline";
 import { fetchHistorical, fetchHistoricalByBlock } from "./fetchHistorical.js";
 import { fetchHistoricalLido } from "./fetchHistoricalLido.js";
 import { subscribeSwaps } from "./subscribeSwap.js";
-import { subscribeBlocks } from "./subscribeBlocks.js";
 import { Executor } from "./executor.js";
 import { DataStore } from "./dataStore.js";
 import { CleanDataManager } from "./cleanDataManager.js";
@@ -785,12 +784,22 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       executor.emit("newSwap", swap);
     }, cfg.poolAddress, cfg.chain);
 
-    // For block-based strategies, also subscribe to block headers
+    // For block-based strategies, subscribe directly to WebSocket provider for block events
+    // (WebSocket subscription is set up in configParser.js via subscribeBlocks, indexed by pair)
     if (cfg.strategyType === 'blockLastPrice') {
-      subscribeBlocks((blockNumber) => {
-        executor.emit("newBlock", blockNumber);
-      }, cfg.chain);
-      console.log(`[Main] Subscribed to block headers for BlockLastPriceStrategy`);
+      const wsSubscription = config.wsBlockSubscriptions[i];
+      if (wsSubscription?.provider) {
+        wsSubscription.provider.on("block", (blockNumber) => {
+          executor.emit("newBlock", blockNumber);
+        });
+        console.log(`[Main] Subscribed to WebSocket block events for BlockLastPriceStrategy`);
+      } else {
+        // Fallback to HTTP provider polling if no WebSocket available
+        cfg.provider.on("block", (blockNumber) => {
+          executor.emit("newBlock", blockNumber);
+        });
+        console.warn(`[Main] No WebSocket provider, using HTTP polling for BlockLastPriceStrategy`);
+      }
     }
 
   }); // end single logger context

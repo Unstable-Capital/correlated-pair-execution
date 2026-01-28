@@ -78,6 +78,7 @@ export function wrapProviderSend(provider, { queueName } = {}) {
   // The rate limit queue IS shared across all providers (same API key).
   let chainIdHex = null; // memoized eth_chainId for this provider (per-pair)
   let cachedNonce = null; // memoized nonce, refreshed at end of trade cycle (per-pair)
+  let cachedBlockNumber = null; // memoized block number, updated by WebSocket events (per-pair)
 
   function pruneOld(now) {
     const cutoff = now - config.periodMs;
@@ -190,6 +191,11 @@ export function wrapProviderSend(provider, { queueName } = {}) {
       resolve('0x' + cachedNonce.toString(16));
       return;
     }
+    // Short-circuit cached block number (updated by WebSocket events)
+    if (method === 'eth_blockNumber' && cachedBlockNumber !== null) {
+      resolve('0x' + cachedBlockNumber.toString(16));
+      return;
+    }
     // Push the task to the shared queue, not necessarily running immediately
     q.pending.push({ method, params, resolve, reject, send: originalSend });
     scheduleDrain();
@@ -198,6 +204,16 @@ export function wrapProviderSend(provider, { queueName } = {}) {
   // Expose invalidation method for end-of-cycle nonce refresh
   // Called by SignalExecutor after successful txs, followed by a fresh fetch to prime cache
   provider.invalidateCachedNonce = () => { cachedNonce = null; };
+
+  // Expose methods for block number caching (used by WebSocket block subscription)
+  // setCachedBlockNumber: called when WebSocket receives new block
+  // clearCachedBlockNumber: called on WebSocket disconnect to fall back to RPC
+  provider.setCachedBlockNumber = (blockNum) => {
+    if (typeof blockNum === 'number' && Number.isFinite(blockNum)) {
+      cachedBlockNumber = blockNum;
+    }
+  };
+  provider.clearCachedBlockNumber = () => { cachedBlockNumber = null; };
 
   return provider;
 }

@@ -11,6 +11,7 @@ import { rpcUrl, wsUrl, uniswapSubgraphUrl } from "./urls.js";
 import { address } from "./addresses.js";
 import { wrapProviderSend } from "../services/rateLimiter.js";
 import { parseWalletsFromEnv } from "../services/wallets.js";
+import { subscribeBlocks } from "../services/subscribeBlocks.js";
 
 // ---- Required keys and CSV header mapping ----
 export const REQUIRED_KEYS = [
@@ -633,8 +634,61 @@ Examples:
   }
 
   // Provider array for all pairs (shared rate limiting queue)
+  // Uses HTTP for RPC calls + WebSocket for instant block events (hybrid approach for blockLastPrice mode)
   config.provider = config.chain.map(chain => new JsonRpcProvider(rpcUrl[chain]));
   config.provider.forEach(provider => wrapProviderSend(provider, { queueName: "default" }));
+
+  // Set up WebSocket block subscriptions (blockLastPrice mode only)
+  // Uses subscribeBlocks for reconnection handling
+  // Indexed by pair so pairInitializer can subscribe directly to the provider
+  config.wsBlockSubscriptions = new Array(config.chain.length).fill(null);
+  for (let i = 0; i < config.chain.length; i++) {
+    const chain = config.chain[i];
+    const strategyType = config.strategyType[i];
+    const httpProvider = config.provider[i];
+
+    // Only set up WS block subscription for blockLastPrice mode
+    if (strategyType !== 'blockLastPrice') {
+      continue;
+    }
+
+    if (!wsUrl[chain]) {
+      console.warn(`[Config] No WebSocket URL for chain ${chain}, using HTTP polling for blocks`);
+      continue;
+    }
+
+    try {
+      const subscription = subscribeBlocks(
+        // onBlock: forward to HTTP provider and update cache
+        (blockNumber) => {
+          httpProvider.emit("block", blockNumber);
+          if (httpProvider.setCachedBlockNumber) {
+            httpProvider.setCachedBlockNumber(blockNumber);
+          }
+        },
+        chain,
+        {
+          silent: true, // suppress per-block logs
+          onError: () => {
+            // Clear cache on error to fall back to RPC
+            if (httpProvider.clearCachedBlockNumber) {
+              httpProvider.clearCachedBlockNumber();
+            }
+          },
+          onDisconnect: () => {
+            // Clear cache on disconnect to fall back to RPC
+            if (httpProvider.clearCachedBlockNumber) {
+              httpProvider.clearCachedBlockNumber();
+            }
+          },
+        }
+      );
+      config.wsBlockSubscriptions[i] = subscription;
+      console.log(`[Config] Hybrid provider for ${chain}: HTTP for RPC, WebSocket for block events`);
+    } catch (err) {
+      console.warn(`[Config] Failed to set up WebSocket for ${chain}: ${err.message}, using HTTP polling`);
+    }
+  }
 
   // Validate wallet index
   let wallets;

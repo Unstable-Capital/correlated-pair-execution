@@ -33,9 +33,13 @@ import { ReplTerminal } from "./services/repl.js";
 
 let repl = null;
 let isShuttingDown = false;
+let wsBlockSubscriptions = [];
 
 async function main() {
   const config = parseConfig();
+
+  // Store WebSocket subscriptions for shutdown (call .stop() on each)
+  wsBlockSubscriptions = config.wsBlockSubscriptions || [];
 
   // Validate config structure
   if (!config || !Array.isArray(config.chain) || config.chain.length === 0) {
@@ -198,6 +202,17 @@ async function shutdown() {
         }
       }
       repl.stop();
+    }
+
+    // Stop WebSocket block subscriptions
+    for (const subscription of wsBlockSubscriptions) {
+      if (subscription?.stop) {
+        try {
+          subscription.stop();
+        } catch (err) {
+          console.error('[Main] Error stopping WebSocket subscription:', err);
+        }
+      }
     }
   } finally {
     clearTimeout(forceExitTimeout);
