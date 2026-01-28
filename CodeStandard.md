@@ -310,17 +310,26 @@ if (output < minExpected) {
 }
 ```
 
-**Gas estimation - never hardcode gas limits:**
-```javascript
-// ❌ BAD - hardcoded gas limits fail on complex operations
-const tx = await contract.execute(params, { gasLimit: 500000 });
+**Gas limits:**
+- Default: Use fixed gas limits from `config/gas.js` (faster, skips `eth_estimateGas` RPC)
+- Set `estimateGas=true` for unknown operations where fixed limits may fail
+- New contract write APIs should accept `estimateGas` param and add corresponding fixed limit to `config/gas.js`
 
-// ✅ GOOD - estimate gas and apply percentage buffer
-const GAS_BUFFER_PERCENT = 50;  // 50% extra for safety
-const estimatedGas = await contract.execute.estimateGas(...params);
-const gasLimit = estimatedGas * BigInt(100 + GAS_BUFFER_PERCENT) / 100n;
-console.log(`Gas estimate: ${estimatedGas}, with ${GAS_BUFFER_PERCENT}% buffer: ${gasLimit}`);
-const tx = await contract.execute(...params, { gasLimit });
+```javascript
+// config/gas.js - define fixed limits with safety buffer
+export const gasLimits = {
+  aaveSupply: 2_000_000,
+  morphoSupplyVault: 2_000_000,
+  approve: 500_000,
+};
+
+// Function signature - accept estimateGas param
+async function aaveSupply({ ..., estimateGas = false }) {
+  const gasLimit = getGasLimit('aaveSupply', estimateGas);
+  // gasLimit is null when estimateGas=true (ethers will estimate)
+  const txOptions = gasLimit ? { gasLimit } : {};
+  const tx = await pool.supply(...args, txOptions);
+}
 ```
 
 ---
@@ -386,7 +395,7 @@ for (const testFn of tests) {
 - [ ] External calls wrapped with retry
 - [ ] RPC calls rate-limited
 - [ ] Errors logged with structured context
-- [ ] Gas limits use `estimateGas()` + buffer, never hardcoded
+- [ ] Contract write APIs accept `estimateGas` param with fixed limit in `config/gas.js`
 
 ### Trading Safety
 - [ ] Position state validated before action
