@@ -11,10 +11,84 @@
  * - Adaptive z-threshold starting at 3.5, incrementing by 0.5 up to 10
  * - Limits outlier removal to 1% of data
  * - Threshold calculation: percentile-based (normal distribution) or BPS-based
+ *
+ * Performance optimizations:
+ * - Compute total sums upfront, subtract outlier contributions (avoids O(n) filter pass)
+ * - Sort indices by absDeviation - outlier indices at front for O(outlierCount) access
+ * - Direct threshold calculation from sorted[maxOutliers] - no iteration over z values
+ * - O(n) quickselect for log median
+ * - Early exit when skipOutlierRemoval=true
+ * - Typed arrays (Float64Array, Uint32Array) for better memory locality
  */
 
 import { MeanStrategy } from './MeanStrategy.js';
 import jStat from 'jstat';
+
+/**
+ * Quickselect algorithm for O(n) median finding.
+ * Partitions array in-place and returns the k-th smallest element.
+ * @param {Float64Array} arr - Array to select from (MUTATED)
+ * @param {number} k - Index of element to find (0-based)
+ * @returns {number} - The k-th smallest element
+ */
+function quickselect(arr, k) {
+  let left = 0;
+  let right = arr.length - 1;
+
+  while (left < right) {
+    // Choose pivot (median of three for better performance)
+    const mid = (left + right) >> 1;
+    if (arr[mid] < arr[left]) swap(arr, left, mid);
+    if (arr[right] < arr[left]) swap(arr, left, right);
+    if (arr[right] < arr[mid]) swap(arr, mid, right);
+
+    const pivot = arr[mid];
+    let i = left;
+    let j = right;
+
+    // Partition
+    while (i <= j) {
+      while (arr[i] < pivot) i++;
+      while (arr[j] > pivot) j--;
+      if (i <= j) {
+        swap(arr, i, j);
+        i++;
+        j--;
+      }
+    }
+
+    // Narrow search range
+    if (j < k) left = i;
+    if (k < i) right = j;
+  }
+
+  return arr[k];
+}
+
+function swap(arr, i, j) {
+  const tmp = arr[i];
+  arr[i] = arr[j];
+  arr[j] = tmp;
+}
+
+/**
+ * Compute median using quickselect (O(n) average).
+ * @param {Float64Array} arr - Array (will be partially mutated)
+ * @returns {number} - Median value
+ */
+function median(arr) {
+  const n = arr.length;
+  const mid = n >> 1;
+
+  if (n % 2 === 1) {
+    return quickselect(arr, mid);
+  } else {
+    // For even length, average of two middle elements
+    const lower = quickselect(arr, mid - 1);
+    const upper = quickselect(arr, mid);
+    return (lower + upper) / 2;
+  }
+}
 
 export class ArithmeticMeanStrategy extends MeanStrategy {
   /**
@@ -38,6 +112,8 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
 
   /**
    * Compute mean and thresholds with MAD-based outlier removal.
+   * Optimized for large datasets (200K+ values).
+   *
    * @param {Array<number>} values - Price values (must be positive)
    * @param {Object} params - Computation parameters
    * @param {number} params.highPct - Upper percentile (e.g., 95) - used when thresholdMethod is 'percentile'
@@ -48,68 +124,179 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
    */
   compute(values, params) {
     const { highPct, lowPct, thresholdMethod = 'percentile', signalBps } = params;
+    const n = values.length;
 
-    // Pre-compute log space representations for robust MAD-based filtering
-    const datapoints = values.map(value => ({
-      value,
-      logValue: Math.log(value),
-    }));
-
-    const logValues = datapoints.map(dp => dp.logValue);
-    const median = jStat.median(logValues);
-    const medianAbsDeviations = logValues.map(lv => Math.abs(lv - median));
-    const mad = jStat.median(medianAbsDeviations);
-
+    let filteredN, sum, sumSq;
+    let outlierCount = 0;
     let zThreshold = this.initialZ;
-    let filteredPoints = datapoints;
-    let outliers = [];
 
-    // Skip outlier removal if configured or if mad === 0 (perfectly stable dataset)
     if (this.skipOutlierRemoval) {
-      console.log('[ArithmeticMeanStrategy] Outlier removal skipped (skipOutlierRemoval=true)');
-    } else if (mad !== 0) {
-      const scoredPoints = datapoints.map(dp => ({
-        ...dp,
-        z: (dp.logValue - median) / (this.madScale * mad),
-      }));
+      // Fast path: just compute sums, no log values needed
+      let totalSum = 0, totalSumSq = 0;
+      for (let i = 0; i < n; i++) {
+        totalSum += values[i];
+        totalSumSq += values[i] * values[i];
+      }
+      filteredN = n;
+      sum = totalSum;
+      sumSq = totalSumSq;
+    } else {
+      // ========================================================================
+      // MAD-based Outlier Removal in Log Space
+      // ========================================================================
+      //
+      // Why log space?
+      //   Price deviations are multiplicative (e.g., 2x spike), not additive.
+      //   In log space, multiplicative deviations become additive, making MAD
+      //   appropriate for detecting price anomalies.
+      //
+      // Why MAD (Median Absolute Deviation)?
+      //   MAD = median(|Xi - median(X)|) is robust to outliers unlike std dev.
+      //   The scale factor 1.4826 makes MAD consistent with std dev for normal
+      //   distributions: scaledMAD ≈ σ for Gaussian data.
+      //
+      // Algorithm overview:
+      //   1. Transform to log space: logValues[i] = log(values[i])
+      //   2. Compute logMedian via quickselect
+      //   3. Compute absDeviations[i] = |logValues[i] - logMedian|
+      //   4. Sort indices by absDeviation descending (outliers at front)
+      //   5. MAD = median of absDeviations
+      //   6. Find smallest z-threshold where outlierCount ≤ maxRemovalRatio
+      //   7. Subtract outlier contributions from pre-computed totals
+      //
+      // Why sort indices instead of values?
+      //   After sorting, indices[0..outlierCount-1] are the outlier indices.
+      //   This lets us subtract only outlier contributions O(outlierCount)
+      //   instead of filtering all values O(n).
+      //
+      // ========================================================================
 
-      while (true) {
-        filteredPoints = scoredPoints.filter(dp => Math.abs(dp.z) <= zThreshold);
-        outliers = scoredPoints.filter(dp => Math.abs(dp.z) > zThreshold);
-        const removalRatio = outliers.length / scoredPoints.length;
+      // Step 1: Compute log values AND total sums in one pass
+      const logValues = new Float64Array(n);
+      let totalSum = 0, totalSumSq = 0;
+      for (let i = 0; i < n; i++) {
+        logValues[i] = Math.log(values[i]);
+        totalSum += values[i];
+        totalSumSq += values[i] * values[i];
+      }
 
-        if (removalRatio <= this.maxRemovalRatio) {
-          break;
+      // Step 2: Compute log median using O(n) quickselect
+      const logValuesCopy = new Float64Array(logValues);
+      const logMedian = median(logValuesCopy);
+
+      // Step 3: Compute absolute deviations from log median
+      const absDeviations = new Float64Array(n);
+      for (let i = 0; i < n; i++) {
+        absDeviations[i] = Math.abs(logValues[i] - logMedian);
+      }
+
+      // Step 4: Sort indices by absDeviation descending
+      // After sort: indices[0] has largest deviation (most likely outlier)
+      const indices = new Uint32Array(n);
+      for (let i = 0; i < n; i++) indices[i] = i;
+      indices.sort((a, b) => absDeviations[b] - absDeviations[a]);
+
+      // Step 5: Compute MAD from sorted deviations
+      // MAD = median of absDeviations = absDeviations[indices[n/2]]
+      const mid = n >> 1;
+      const mad = n % 2 === 1
+        ? absDeviations[indices[mid]]
+        : (absDeviations[indices[mid - 1]] + absDeviations[indices[mid]]) / 2;
+
+      if (mad === 0) {
+        // Perfectly stable dataset - all values identical in log space
+        filteredN = n;
+        sum = totalSum;
+        sumSq = totalSumSq;
+      } else {
+        // Step 6: Find optimal z-threshold
+        //
+        // An element is an outlier if: absDeviation > z * scaledMad
+        // We want the smallest z (most aggressive removal) where:
+        //   outlierCount ≤ maxRemovalRatio * n
+        //
+        // Since indices are sorted by absDeviation descending:
+        //   - indices[0..k-1] are the k largest deviations
+        //   - For exactly maxOutliers outliers, cutoff must be ≥ absDeviations[indices[maxOutliers]]
+        //   - This directly gives us minZ = criticalDev / scaledMad
+        //
+        const scaledMad = this.madScale * mad;
+        const maxOutliers = Math.floor(n * this.maxRemovalRatio);
+
+        // The (maxOutliers+1)th largest deviation is the boundary
+        const criticalDev = absDeviations[indices[maxOutliers]];
+        const minZ = criticalDev / scaledMad;
+
+        // Round up to next discrete z value (z = initialZ + k * zIncrement)
+        // Discrete z values ensure consistent, reproducible thresholds
+        const k = Math.max(0, Math.ceil((minZ - this.initialZ) / this.zIncrement));
+        let bestZ = this.initialZ + k * this.zIncrement;
+
+        // Count actual outliers at chosen z (may differ from maxOutliers due to:
+        //   - Discretization: rounding up may exclude fewer outliers
+        //   - Ties: multiple elements with same absDeviation as boundary)
+        const cutoff = Math.min(bestZ, this.maxZ) * scaledMad;
+        let outlierCountAtBestZ = 0;
+        while (outlierCountAtBestZ < n && absDeviations[indices[outlierCountAtBestZ]] > cutoff) {
+          outlierCountAtBestZ++;
         }
 
-        zThreshold += this.zIncrement;
+        if (bestZ > this.maxZ) {
+          if (outlierCountAtBestZ > maxOutliers) {
+            const removalRatio = outlierCountAtBestZ / n;
+            throw new Error(
+              `[ArithmeticMeanStrategy] Outlier removal exceeds ${(this.maxRemovalRatio * 100).toFixed(2)}% ` +
+              `(actual ${(removalRatio * 100).toFixed(2)}%) at z=${this.maxZ}.`
+            );
+          }
+          bestZ = this.maxZ;
+        }
 
-        if (zThreshold > this.maxZ) {
-          throw new Error(
-            `[ArithmeticMeanStrategy] Outlier removal exceeds ${(this.maxRemovalRatio * 100).toFixed(2)}% ` +
-            `(actual ${(removalRatio * 100).toFixed(2)}%) at z=${zThreshold}.`
+        zThreshold = bestZ;
+        outlierCount = outlierCountAtBestZ;
+
+        // Step 7: Subtract outlier contributions from pre-computed totals
+        //
+        // Instead of iterating all n values to filter (O(n)), we:
+        //   sum(filtered) = sum(all) - sum(outliers)
+        //
+        // Since outliers are ≤1% of data, this is O(outlierCount) ≈ O(0.01n)
+        // The indices array tells us exactly which values are outliers.
+        //
+        let outlierSum = 0, outlierSumSq = 0;
+        for (let i = 0; i < outlierCount; i++) {
+          const v = values[indices[i]];
+          outlierSum += v;
+          outlierSumSq += v * v;
+        }
+
+        sum = totalSum - outlierSum;
+        sumSq = totalSumSq - outlierSumSq;
+        filteredN = n - outlierCount;
+
+        // Log outliers if any were removed
+        if (outlierCount > 0) {
+          const outlierDetails = [];
+          for (let i = 0; i < outlierCount && outlierDetails.length < 10; i++) {
+            const idx = indices[i];
+            const z = absDeviations[idx] / scaledMad;
+            outlierDetails.push(`${values[idx].toFixed(10)} z=${z.toFixed(2)}`);
+          }
+          const suffix = outlierCount > 10 ? ` ... and ${outlierCount - 10} more` : '';
+          console.log(
+            `[ArithmeticMeanStrategy] Removed ${outlierCount}/${n} outliers ` +
+            `using log-ratio z>${zThreshold.toFixed(1)}. (${outlierDetails.join(' | ')}${suffix})`
           );
         }
       }
     }
 
-    if (outliers.length > 0) {
-      const outlierMsg = outliers
-        .map(o => `${o.value.toFixed(10)} z=${o.z.toFixed(2)}`)
-        .join(' | ');
-      console.log(
-        `[ArithmeticMeanStrategy] Removed ${outliers.length}/${datapoints.length} outliers ` +
-        `using log-ratio z>${zThreshold.toFixed(1)}. (${outlierMsg})`
-      );
-    }
+    const mu = sum / filteredN;
+    // Population variance formula: E[X^2] - E[X]^2
+    const variance = sumSq / filteredN - mu * mu;
+    const sigma = Math.sqrt(variance);
 
-    const filteredValues = filteredPoints.map(dp => dp.value);
-
-    // Compute arithmetic mean and standard deviation
-    const mu = jStat.mean(filteredValues);
-    const sigma = jStat.stdev(filteredValues, true);
-
-    // Calculate thresholds
+    // Step 6: Calculate thresholds
     let thresholdHigh, thresholdLow;
 
     if (thresholdMethod === 'bps') {
@@ -121,15 +308,15 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
       thresholdLow = mu * (1 - bpsFactor);
       console.log(
         `[ArithmeticMeanStrategy] BPS thresholds (signalBps=${signalBps}): ` +
-        `µ=${mu.toFixed(6)}, low=${thresholdLow.toFixed(6)}, high=${thresholdHigh.toFixed(6)}, n=${filteredValues.length}`
+        `µ=${mu.toFixed(6)}, low=${thresholdLow.toFixed(6)}, high=${thresholdHigh.toFixed(6)}, n=${filteredN}`
       );
     } else {
-      // Default: percentile-based thresholds
+      // Default: percentile-based thresholds using normal distribution
       thresholdHigh = jStat.normal.inv(highPct / 100, mu, sigma);
       thresholdLow = jStat.normal.inv(lowPct / 100, mu, sigma);
       console.log(
         `[ArithmeticMeanStrategy] µ=${mu.toFixed(6)}, ` +
-        `low(${lowPct}%)=${thresholdLow.toFixed(6)}, high(${highPct}%)=${thresholdHigh.toFixed(6)}, n=${filteredValues.length}`
+        `low(${lowPct}%)=${thresholdLow.toFixed(6)}, high(${highPct}%)=${thresholdHigh.toFixed(6)}, n=${filteredN}`
       );
     }
 
@@ -138,8 +325,8 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
       thresholdHigh,
       thresholdLow,
       sigma,
-      filteredCount: filteredValues.length,
-      outlierCount: outliers.length,
+      filteredCount: filteredN,
+      outlierCount,
       zThreshold,
     };
   }
@@ -150,38 +337,57 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
    * @returns {{filtered: Array<number>, outliers: Array<{value: number, z: number}>}}
    */
   getFilteredValues(values) {
-    const datapoints = values.map(value => ({
-      value,
-      logValue: Math.log(value),
-    }));
+    const n = values.length;
 
-    const logValues = datapoints.map(dp => dp.logValue);
-    const median = jStat.median(logValues);
-    const medianAbsDeviations = logValues.map(lv => Math.abs(lv - median));
-    const mad = jStat.median(medianAbsDeviations);
+    // Compute log values
+    const logValues = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      logValues[i] = Math.log(values[i]);
+    }
+
+    // Compute median
+    const logValuesCopy = new Float64Array(logValues);
+    const logMedian = median(logValuesCopy);
+
+    // Compute absolute deviations
+    const absDeviations = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      absDeviations[i] = Math.abs(logValues[i] - logMedian);
+    }
+
+    // Sort descending for threshold walk
+    const sortedAbsDev = new Float64Array(absDeviations);
+    sortedAbsDev.sort((a, b) => b - a);
+
+    // MAD = median of sorted array
+    const mid = n >> 1;
+    const mad = n % 2 === 1 ? sortedAbsDev[mid] : (sortedAbsDev[mid - 1] + sortedAbsDev[mid]) / 2;
 
     if (mad === 0) {
       return { filtered: values, outliers: [] };
     }
 
-    const scoredPoints = datapoints.map(dp => ({
-      ...dp,
-      z: (dp.logValue - median) / (this.madScale * mad),
-    }));
+    // Find optimal z-threshold directly from sorted array
+    const scaledMad = this.madScale * mad;
+    const maxOutliers = Math.floor(n * this.maxRemovalRatio);
 
-    let zThreshold = this.initialZ;
-    while (true) {
-      const outliers = scoredPoints.filter(dp => Math.abs(dp.z) > zThreshold);
-      const removalRatio = outliers.length / scoredPoints.length;
+    // sortedAbsDev[maxOutliers] determines minimum z for <= maxOutliers outliers
+    const criticalDev = sortedAbsDev[maxOutliers];
+    const minZ = criticalDev / scaledMad;
+    const k = Math.max(0, Math.ceil((minZ - this.initialZ) / this.zIncrement));
+    const bestZ = Math.min(this.initialZ + k * this.zIncrement, this.maxZ);
 
-      if (removalRatio <= this.maxRemovalRatio || zThreshold > this.maxZ) {
-        const filtered = scoredPoints
-          .filter(dp => Math.abs(dp.z) <= zThreshold)
-          .map(dp => dp.value);
-        const outlierList = outliers.map(dp => ({ value: dp.value, z: dp.z }));
-        return { filtered, outliers: outlierList };
+    // Filter using chosen threshold
+    const finalCutoff = bestZ * scaledMad;
+    const filtered = [];
+    const outliers = [];
+    for (let i = 0; i < n; i++) {
+      if (absDeviations[i] <= finalCutoff) {
+        filtered.push(values[i]);
+      } else {
+        outliers.push({ value: values[i], z: absDeviations[i] / scaledMad });
       }
-      zThreshold += this.zIncrement;
     }
+    return { filtered, outliers };
   }
 }
