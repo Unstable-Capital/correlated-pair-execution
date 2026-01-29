@@ -44,6 +44,14 @@ const FALLBACK_ABI = [
   'function deleverageWithBalancer(address flashLoanToken, uint256 flashLoanAmount, address collateralToken, uint256 collateralAmount, uint256 minSwapOutput, address swapTarget, address approvalTarget, bytes calldata swapCalldata, uint8 lendingProtocol, bool repayMaxDebt, address contributionToken, uint256 contributionAmount, bool addContributionAfterSwap, bytes calldata lendingExtraData) external',
   'function deleverageWithMorpho(address flashLoanToken, uint256 flashLoanAmount, address collateralToken, uint256 collateralAmount, uint256 minSwapOutput, address swapTarget, address approvalTarget, bytes calldata swapCalldata, uint8 lendingProtocol, bool repayMaxDebt, address contributionToken, uint256 contributionAmount, bool addContributionAfterSwap, bytes calldata lendingExtraData) external',
 
+  // Combined withdraw + leverage functions
+  'function withdrawAndLeverageWithBalancer(uint8 supplyProtocol, address supplyAddress, uint256 walletDebtContribution, uint256 walletCollateralContribution, address flashLoanToken, uint256 flashLoanAmount, address collateralToken, uint256 minSwapOutput, address swapTarget, address approvalTarget, bytes calldata swapCalldata, uint8 lendingProtocol, bytes calldata lendingExtraData) external',
+  'function withdrawAndLeverageWithMorpho(uint8 supplyProtocol, address supplyAddress, uint256 walletDebtContribution, uint256 walletCollateralContribution, address flashLoanToken, uint256 flashLoanAmount, address collateralToken, uint256 minSwapOutput, address swapTarget, address approvalTarget, bytes calldata swapCalldata, uint8 lendingProtocol, bytes calldata lendingExtraData) external',
+
+  // Combined deleverage + supply functions
+  'function deleverageAndSupplyWithBalancer(uint8 supplyProtocol, address supplyAddress, address flashLoanToken, uint256 flashLoanAmount, address collateralToken, uint256 collateralAmount, uint256 minSwapOutput, address swapTarget, address approvalTarget, bytes calldata swapCalldata, uint8 lendingProtocol, bool repayMaxDebt, bytes calldata lendingExtraData) external',
+  'function deleverageAndSupplyWithMorpho(uint8 supplyProtocol, address supplyAddress, address flashLoanToken, uint256 flashLoanAmount, address collateralToken, uint256 collateralAmount, uint256 minSwapOutput, address swapTarget, address approvalTarget, bytes calldata swapCalldata, uint8 lendingProtocol, bool repayMaxDebt, bytes calldata lendingExtraData) external',
+
   // Admin functions
   'function setAavePool(address _aavePool) external',
   'function setMorphoBlue(address _morphoBlue) external',

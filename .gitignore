@@ -5,9 +5,10 @@
 *.ndjson
 *.txt
 
-# …but explicitly keep these two
+# …but explicitly keep these
 !package.json
 !package-lock.json
+!out/FlashLoanExecutor.sol/FlashLoanExecutor.json
 
 node_modules/
 20*/
