@@ -77,7 +77,9 @@ export class SignalExecutor {
 
     try {
       // Step 1: Compute thresholds from price data (no position needed)
+      logMilestone('COMPUTE_THRESHOLDS_START');
       const thresholds = this._computeThresholds(cleanData, config, requireLido);
+      logMilestone('COMPUTE_THRESHOLDS_END');
       if (!thresholds) {
         throw new Error('[SignalExecutor] Unable to compute thresholds');
       }

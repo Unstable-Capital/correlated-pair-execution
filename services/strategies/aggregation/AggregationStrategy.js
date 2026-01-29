@@ -39,6 +39,16 @@ export class AggregationStrategy {
   }
 
   /**
+   * Get the unit key from an aggregated record.
+   * This is the inverse of getUnitKey - extracts the key from the output record.
+   * @param {Object} record - Aggregated clean data record
+   * @returns {number|string} - Unit identifier (blockNumber or timestamp depending on strategy)
+   */
+  getRecordKey(record) {
+    throw new Error('getRecordKey must be implemented by subclass');
+  }
+
+  /**
    * Aggregate swaps within a unit into a single record.
    * @param {number|string} unitKey - The unit identifier
    * @param {Array<Object>} swaps - Swaps in this unit (may be empty)

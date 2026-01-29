@@ -18,7 +18,7 @@
 
 import EventEmitter from 'events';
 import { initSerialQueue, scheduleSerialDebounced } from './serialQueue.js';
-import { runWithLoggerContext } from './logger.js';
+import { runWithLoggerContext, logMilestone } from './logger.js';
 
 // Default debounce if strategy doesn't specify
 const DEFAULT_DEBOUNCE_SECS = 1;
@@ -185,7 +185,9 @@ export class Executor extends EventEmitter {
     const pipelineWork = async () => {
       try {
         this.cycleCount++;
+        logMilestone('UPDATE_CLEAN_START');
         this.cleanDataManager.updateClean();
+        logMilestone('UPDATE_CLEAN_END');
         const cleanData = this.cleanDataManager.getCleanData();
         const execOptions = {
           dryRun: this.config.dryRun ?? false,

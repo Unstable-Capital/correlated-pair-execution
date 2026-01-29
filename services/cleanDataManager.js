@@ -40,6 +40,8 @@ export class CleanDataManager {
     this.requireLido = config.requireLido ?? false;
 
     this.cleanData = [];
+    // Map from unitKey to array index for O(1) lookups
+    this.blockIndex = new Map();
   }
 
   /**
@@ -51,6 +53,13 @@ export class CleanDataManager {
     const lido = this.requireLido ? this.dataStore.getLido() : [];
 
     this.cleanData = this.strategy.buildCleanData(swaps, lido);
+
+    // Build the blockIndex Map for O(1) lookups
+    this.blockIndex.clear();
+    for (let i = 0; i < this.cleanData.length; i++) {
+      const key = this.strategy.getRecordKey(this.cleanData[i]);
+      this.blockIndex.set(key, i);
+    }
 
     console.log(
       `[CleanDataManager] Built clean data: ${this.cleanData.length} records from ` +
@@ -88,7 +97,7 @@ export class CleanDataManager {
     // Determine the range to update
     // Use strategy-agnostic unit key extraction
     const lastCleanRecord = this.cleanData[this.cleanData.length - 1];
-    const lastCleanKey = lastCleanRecord.blockNumber ?? lastCleanRecord.timestamp;
+    const lastCleanKey = strategy.getRecordKey(lastCleanRecord);
     const lastSwap = swaps[swaps.length - 1];
     const lastSwapKey = strategy.getUnitKey(lastSwap);
     const lastLidoKey = this.requireLido ? strategy.getUnitKey({ timestamp: lido[lido.length - 1].timestamp, blockNumber: lido[lido.length - 1].blockNumber }) : null;
@@ -102,12 +111,13 @@ export class CleanDataManager {
     const nowKey = strategy.getCurrentUnitKey();
 
     // Seed prior records for carry-forward
-    // Try to find the exact previous record, or fall back to the closest earlier record
+    // Try to find the exact previous record using O(1) Map lookup, or fall back to linear search
     const prevKey = strategy.getPreviousUnitKey(startKey);
-    let prevClean = this.cleanData.find(c => (c.blockNumber ?? c.timestamp) === prevKey);
+    const prevKeyIdx = this.blockIndex.get(prevKey);
+    let prevClean = prevKeyIdx !== undefined ? this.cleanData[prevKeyIdx] : null;
     if (!prevClean) {
       // Fall back to the closest clean record before startKey
-      prevClean = this.cleanData.filter(c => (c.blockNumber ?? c.timestamp) < startKey).pop();
+      prevClean = this.cleanData.filter(c => strategy.getRecordKey(c) < startKey).pop();
     }
     if (!prevClean) {
       // No clean data available before startKey - use the first clean record
@@ -115,7 +125,7 @@ export class CleanDataManager {
       if (!prevClean) {
         throw new Error(`[CleanDataManager] updateClean requires at least one clean record for carry-forward`);
       }
-      console.log(`[CleanDataManager] No previous clean record before ${startKey}, using first record from ${prevClean.blockNumber ?? prevClean.timestamp}`);
+      console.log(`[CleanDataManager] No previous clean record before ${startKey}, using first record from ${strategy.getRecordKey(prevClean)}`);
     }
     let lastSwapRec = prevClean;
     let lastLidoRec = prevClean;
@@ -161,12 +171,14 @@ export class CleanDataManager {
 
       const rec = { ...swapRec, ...lidoRec };
 
-      // Update in-memory clean data (match by blockNumber or timestamp)
-      const idx = this.cleanData.findIndex(c => (c.blockNumber ?? c.timestamp) === unitKey);
-      if (idx >= 0) {
-        this.cleanData[idx] = rec;
+      // Update in-memory clean data using O(1) Map lookup
+      const existingIdx = this.blockIndex.get(unitKey);
+      if (existingIdx !== undefined) {
+        this.cleanData[existingIdx] = rec;
       } else {
+        const newIdx = this.cleanData.length;
         this.cleanData.push(rec);
+        this.blockIndex.set(unitKey, newIdx);
       }
 
       linesToAppend.push(JSON.stringify(rec) + os.EOL);
@@ -194,6 +206,8 @@ export class CleanDataManager {
     const windowBlocks = this.dataStore.windowBlocks;
     const windowDays = this.dataStore.timeWindowDays;
 
+    let trimCount = 0;
+
     if (windowBlocks) {
       // Block-based trimming only — no fallback to time-based
       const latestBlock = this.strategy.getCurrentUnitKey?.();
@@ -204,18 +218,26 @@ export class CleanDataManager {
       const cutoffBlock = latestBlock - windowBlocks;
       const firstInRange = this.cleanData.findIndex(r => r.blockNumber >= cutoffBlock);
       if (firstInRange > 0) {
+        trimCount = firstInRange;
         this.cleanData.splice(0, firstInRange);
       }
-      return;
-    }
-
-    // Time-based trimming (only if windowBlocks not configured)
-    if (windowDays) {
+    } else if (windowDays) {
+      // Time-based trimming (only if windowBlocks not configured)
       const windowSecs = windowDays * 24 * 3600;
       const cutoff = Math.floor(Date.now() / 1000) - windowSecs;
       const firstInRange = this.cleanData.findIndex(r => r.timestamp >= cutoff);
       if (firstInRange > 0) {
+        trimCount = firstInRange;
         this.cleanData.splice(0, firstInRange);
+      }
+    }
+
+    // Rebuild blockIndex after trimming (splice invalidates indices)
+    if (trimCount > 0) {
+      this.blockIndex.clear();
+      for (let i = 0; i < this.cleanData.length; i++) {
+        const key = this.strategy.getRecordKey(this.cleanData[i]);
+        this.blockIndex.set(key, i);
       }
     }
   }

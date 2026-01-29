@@ -100,6 +100,18 @@ export class MinuteBinStrategy extends AggregationStrategy {
   }
 
   /**
+   * Get the timestamp from an aggregated record.
+   * @param {Object} record - Aggregated clean data record
+   * @returns {number} - Bin timestamp
+   */
+  getRecordKey(record) {
+    if (record.timestamp === undefined) {
+      throw new Error('[MinuteBinStrategy] Record missing timestamp');
+    }
+    return record.timestamp;
+  }
+
+  /**
    * Aggregate swaps within a bin.
    * @param {number} binTs - Bin timestamp
    * @param {Array<Object>} swaps - Swaps in this bin

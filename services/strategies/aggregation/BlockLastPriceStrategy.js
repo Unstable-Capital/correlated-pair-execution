@@ -80,6 +80,18 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
   }
 
   /**
+   * Get the block number from an aggregated record.
+   * @param {Object} record - Aggregated clean data record
+   * @returns {number} - Block number
+   */
+  getRecordKey(record) {
+    if (record.blockNumber === undefined) {
+      throw new Error('[BlockLastPriceStrategy] Record missing blockNumber');
+    }
+    return record.blockNumber;
+  }
+
+  /**
    * Handle new swap arrival.
    * Buffers the swap and starts soft finalization timer if first in block.
    * @param {Object} swap - The new swap with blockNumber and logIndex
