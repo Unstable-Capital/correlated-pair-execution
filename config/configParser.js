@@ -6,7 +6,7 @@
 import path from "path";
 import fs from "fs";
 import os from "os";
-import { JsonRpcProvider, Wallet } from "ethers";
+import { JsonRpcProvider, Wallet, UnmanagedSubscriber } from "ethers";
 import { rpcUrl, wsUrl, uniswapSubgraphUrl } from "./urls.js";
 import { address } from "./addresses.js";
 import { wrapProviderSend } from "../services/rateLimiter.js";
@@ -693,7 +693,20 @@ Examples:
     // (the providers that RPC calls go through). The onBlock callback emits "block" on them
     // so blockLastPrice pairs get instant block notifications without HTTP polling.
     if (config.strategyType[i] === 'blockLastPrice') {
-      entry.blockProviders.push(config.provider[i]);
+      const provider = config.provider[i];
+      entry.blockProviders.push(provider);
+
+      // Prevent ethers from starting its internal PollingBlockSubscriber when
+      // provider.on("block", ...) is called later (in pairInitializer). Blocks are
+      // already forwarded from WebSocket via hp.emit("block"), so polling would
+      // cause duplicate block events reaching the executor.
+      const origGetSubscriber = provider._getSubscriber.bind(provider);
+      provider._getSubscriber = (sub) => {
+        if (sub.type === 'block') {
+          return new UnmanagedSubscriber('block');
+        }
+        return origGetSubscriber(sub);
+      };
     }
 
     // All pairs on the same chain share one subscription instance (same reference).

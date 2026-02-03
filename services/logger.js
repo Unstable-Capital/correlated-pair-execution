@@ -328,6 +328,22 @@ export function logMilestone(name, metadata = {}) {
 }
 
 /**
+ * Log a block arrival within the current cycle.
+ * Called from executor's newBlock handler; uses module-level cycle state
+ * so it works from any async context (not ALS-dependent).
+ * @param {number} blockNumber
+ */
+export function logBlockArrival(blockNumber) {
+  if (!currentCycle) return;
+  cycleEvents.push({
+    type: 'BLOCK',
+    name: String(blockNumber),
+    timestamp: Date.now(),
+    elapsed: Date.now() - currentCycle.startTime,
+  });
+}
+
+/**
  * Record an RPC call in the current cycle (called from logRpc).
  * @param {string} method - RPC method name
  * @param {number} ms - Duration in milliseconds

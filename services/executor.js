@@ -18,7 +18,7 @@
 
 import EventEmitter from 'events';
 import { initSerialQueue, scheduleSerialDebounced } from './serialQueue.js';
-import { runWithLoggerContext, logMilestone, startCycle, endCycle, printCycleAnalysis } from './logger.js';
+import { runWithLoggerContext, logMilestone, logBlockArrival, startCycle, endCycle, printCycleAnalysis } from './logger.js';
 
 // Default debounce if strategy doesn't specify
 const DEFAULT_DEBOUNCE_SECS = 1;
@@ -160,6 +160,9 @@ export class Executor extends EventEmitter {
     // Handle newBlock events - forward to strategy (for block-based strategies)
     this.on('newBlock', async (blockNumber) => {
       try {
+        // Log block arrival in active cycle analysis (module-level, not ALS-dependent)
+        logBlockArrival(blockNumber);
+
         if (this.strategy.onNewBlock) {
           this.strategy.onNewBlock(blockNumber);
         }
