@@ -31,6 +31,9 @@ export async function subscribeSwaps(onSwap, poolAddress, chain) {
     );
   }
 
+  // Return handle for controlling subscription (manual signal mode)
+  const handle = { pool, provider, paused: false };
+
   // Destructure *all* Swap params PLUS the event object:
   pool.on(
     "Swap",
@@ -44,6 +47,11 @@ export async function subscribeSwaps(onSwap, poolAddress, chain) {
       tick,          // int24
       event          // Event object
     ) => {
+      // In manual mode (paused), skip real swaps - only process dummy swaps
+      if (handle.paused && !event.dummy) {
+        return;
+      }
+
       // Fetch block for timestamp (and fallback blockNumber) with retry + WS rate limiting
       const block = await retry(() => event.getBlock(), {
         label: `[SubscribeSwap] getBlock tx=${event.transactionHash ?? 'unknown'}`
@@ -65,10 +73,13 @@ export async function subscribeSwaps(onSwap, poolAddress, chain) {
         tick:         tick.toString(),
         transactionHash: event.transactionHash ?? null,
         blockNumber:     event.blockNumber     ?? block.number,
-        timestamp:       block.timestamp
+        timestamp:       block.timestamp,
+        ...(event.dummy && { dummy: true }),  // Propagate dummy flag from injected events
       };
 
       onSwap(swap);
     }
   );
+
+  return handle;
 }

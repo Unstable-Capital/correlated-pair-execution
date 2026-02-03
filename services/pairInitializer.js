@@ -781,26 +781,25 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       });
     }
 
-    subscribeSwaps(async swap => {
+    const swapSubscription = await subscribeSwaps(async swap => {
       executor.emit("newSwap", swap);
     }, cfg.poolAddress, cfg.chain);
 
-    // For block-based strategies, subscribe directly to WebSocket provider for block events
-    // (WebSocket subscription is set up in configParser.js via subscribeBlocks, indexed by pair)
+    // Store subscription handle for dummy swap injection (manual signal mode)
+    executor.swapSubscription = swapSubscription;
+
+    // In manual mode, pause real swaps - only dummy swaps will be processed
+    if (cfg.manualSignal) {
+      swapSubscription.paused = true;
+    }
+
+    // For block-based strategies, listen on HTTP provider for block events
+    // (configParser's subscribeBlocks forwards WebSocket blocks to httpProvider.emit("block"))
     if (cfg.strategyType === 'blockLastPrice') {
-      const wsSubscription = config.wsBlockSubscriptions[i];
-      if (wsSubscription?.provider) {
-        wsSubscription.provider.on("block", (blockNumber) => {
-          executor.emit("newBlock", blockNumber);
-        });
-        console.log(`[Main] Subscribed to WebSocket block events for BlockLastPriceStrategy`);
-      } else {
-        // Fallback to HTTP provider polling if no WebSocket available
-        cfg.provider.on("block", (blockNumber) => {
-          executor.emit("newBlock", blockNumber);
-        });
-        console.warn(`[Main] No WebSocket provider, using HTTP polling for BlockLastPriceStrategy`);
-      }
+      config.provider[i].on("block", (blockNumber) => {
+        executor.emit("newBlock", blockNumber);
+      });
+      console.log(`[Main] Subscribed to block events for BlockLastPriceStrategy`);
     }
 
   }); // end single logger context

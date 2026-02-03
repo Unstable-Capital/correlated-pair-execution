@@ -18,7 +18,7 @@
 
 import EventEmitter from 'events';
 import { initSerialQueue, scheduleSerialDebounced } from './serialQueue.js';
-import { runWithLoggerContext, logMilestone } from './logger.js';
+import { runWithLoggerContext, logMilestone, startCycle, endCycle, printCycleAnalysis } from './logger.js';
 
 // Default debounce if strategy doesn't specify
 const DEFAULT_DEBOUNCE_SECS = 1;
@@ -61,6 +61,24 @@ export class Executor extends EventEmitter {
     this.paused = config.manualSignal ?? false;
     this.loggerContext = config.loggerContext ?? null;
 
+    // ── Manual Signal Mode (benchmarking) ────────────────────────────────
+    // Allows one-shot pipeline execution triggered by REPL "signal arm <SIG>".
+    //
+    // Event flow:
+    //   1. User runs "signal arm TOKEN0_BUY" → sets armedSignal = { signal, armed: true }
+    //   2. Next newBlock event → injects dummy Swap via pool.emit("Swap", ...)
+    //      This enters the full subscribeSwaps path (including getBlock RPC latency).
+    //      armedSignal.armed set to false (one-shot).
+    //   3. subscribeSwaps handler → newSwap → dataStore.appendSwap → strategy.onSwap
+    //   4. strategy emits 'dataReady' → executor detects armedSignal with armed=false
+    //      → runs pipeline with forced signal, then resets armedSignal to null.
+    //
+    // Production path is unaffected: all checks gate on this.paused or this.armedSignal,
+    // both of which are false/null when manualSignal is not enabled.
+    // ─────────────────────────────────────────────────────────────────────
+    this.armedSignal = null;         // { signal, armed } or null
+    this.swapSubscription = null;    // { pool, provider } set by pairInitializer
+
     // LidoFetcher (optional, required if requireLido=true)
     this.lidoFetcher = config.lidoFetcher ?? null;
 
@@ -84,7 +102,7 @@ export class Executor extends EventEmitter {
 
     // Log manual signal mode if enabled
     if (this.paused) {
-      console.log('[Executor] MANUAL SIGNAL MODE - automatic signals disabled, use REPL commands to trigger trades');
+      console.log('[Executor] MANUAL SIGNAL MODE - use "signal arm <signal>" to trigger on next block');
     }
 
     // Initialize Lido fetching if required
@@ -99,10 +117,23 @@ export class Executor extends EventEmitter {
     // Listen to strategy's 'dataReady' events
     if (this.strategy.on) {
       this.strategy.on('dataReady', (_event) => {
-        // Skip if paused (REPL commands can still trigger cycles manually)
+        // ── Manual signal mode: step 4 (see event flow above) ──────────
         if (this.paused) {
+          if (this.armedSignal && !this.armedSignal.armed) {
+            const forcedSignal = this.armedSignal.signal;
+            this.armedSignal = null;
+            const nowSecs = Math.floor(Date.now() / 1000);
+            scheduleSerialDebounced(this.queueName, nowSecs, async () => {
+              await this.runPipeline({ forcedSignal });
+              const cycleResult = endCycle();
+              if (cycleResult) {
+                printCycleAnalysis(cycleResult);
+              }
+            });
+          }
           return;
         }
+        // ── Production path ────────────────────────────────────────────
         // Convert milliseconds to seconds for serialQueue
         const nowSecs = Math.floor(Date.now() / 1000);
         scheduleSerialDebounced(this.queueName, nowSecs, () => this.runPipeline());
@@ -126,11 +157,57 @@ export class Executor extends EventEmitter {
     });
 
     // Handle newBlock events - forward to strategy (for block-based strategies)
-    this.on('newBlock', (blockNumber) => {
+    this.on('newBlock', async (blockNumber) => {
       try {
         if (this.strategy.onNewBlock) {
           this.strategy.onNewBlock(blockNumber);
         }
+
+        // ── Manual signal mode: step 2 (see event flow above) ────────
+        // Inject dummy Swap into subscribeSwaps to benchmark the full pipeline.
+        // Uses pool.emit("Swap") so the event traverses the real handler path
+        // (getBlock RPC → newSwap → dataStore → strategy → dataReady → pipeline).
+        if (this.armedSignal?.armed) {
+          startCycle('ARMED_SIGNAL');
+
+          if (!this.swapSubscription) {
+            console.warn('[Executor] Cannot inject dummy swap: swapSubscription not set');
+            return;
+          }
+          const { pool, provider } = this.swapSubscription;
+          const lastSwap = this.dataStore.getSwaps().at(-1);
+
+          if (lastSwap) {
+            if (!lastSwap.sqrtPriceX96) {
+              console.error('[Executor] Cannot inject dummy swap: lastSwap missing sqrtPriceX96');
+              return;
+            }
+
+            const signal = this.armedSignal.signal;
+            this.armedSignal.armed = false; // One-shot: mark as triggered
+
+            const fakeEvent = {
+              blockNumber,
+              transactionHash: null,
+              dummy: true,
+              getBlock: () => provider.getBlock(blockNumber),
+            };
+
+            console.log(`[Executor] Injecting dummy Swap event for block ${blockNumber}, armed signal: ${signal}`);
+            pool.emit(
+              "Swap",
+              lastSwap.sender,
+              lastSwap.recipient,
+              0n,                              // amount0 (zero; signal is forced)
+              0n,                              // amount1
+              BigInt(lastSwap.sqrtPriceX96),   // real price data for valid midPrice
+              BigInt(lastSwap.liquidity),
+              Number(lastSwap.tick),
+              fakeEvent
+            );
+          }
+        }
+        // ── End manual signal mode ───────────────────────────────────
       } catch (error) {
         console.error(`[Executor] newBlock failed @${blockNumber}:`, error);
         // Non-breaking: continue
@@ -215,6 +292,28 @@ export class Executor extends EventEmitter {
    */
   async runPipelineWithSignal(signal) {
     return this.runPipeline({ forcedSignal: signal });
+  }
+
+  /**
+   * Arm a signal to trigger on the next block (for manual signal mode).
+   * The pipeline will run with this forced signal when the next newBlock arrives.
+   * @param {string} signal - Signal to arm (TOKEN0_BUY, TOKEN1_BUY, etc.)
+   */
+  armSignal(signal) {
+    if (!this.paused) {
+      console.warn('[Executor] armSignal only works in manual signal mode (paused)');
+      return;
+    }
+    this.armedSignal = { signal, armed: true };
+    console.log(`[Executor] Armed signal: ${signal} - will trigger on next block`);
+  }
+
+  /**
+   * Check if a signal is currently armed.
+   * @returns {string|null} The armed signal, or null if none
+   */
+  getArmedSignal() {
+    return this.armedSignal?.signal ?? null;
   }
 
   /**

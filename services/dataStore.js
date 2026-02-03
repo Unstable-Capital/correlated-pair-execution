@@ -149,6 +149,7 @@ export class DataStore {
 
   /**
    * Append a new swap to memory and persist to file.
+   * Dummy swaps (swap.dummy === true) are added to memory but not persisted.
    * @param {Object} swap - New swap
    * @returns {Object} - Normalized swap
    */
@@ -163,13 +164,17 @@ export class DataStore {
 
     this.trimSwaps();
 
-    await fs.promises.appendFile(
-      this.swapFilePath,
-      JSON.stringify(normalized) + os.EOL,
-      { encoding: 'utf8' }
-    );
+    // Skip file persistence for dummy swaps (used in manual signal mode)
+    if (!swap.dummy) {
+      await fs.promises.appendFile(
+        this.swapFilePath,
+        JSON.stringify(normalized) + os.EOL,
+        { encoding: 'utf8' }
+      );
+    }
 
-    console.log(`[DataStore] Appended swap @${normalized.timestamp}, n=${this.swaps.length}`);
+    const label = swap.dummy ? 'dummy swap' : 'swap';
+    console.log(`[DataStore] Appended ${label} @${normalized.timestamp}, n=${this.swaps.length}`);
 
     return normalized;
   }

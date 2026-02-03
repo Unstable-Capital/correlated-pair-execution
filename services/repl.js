@@ -10,6 +10,7 @@
  *   signal           - Display current threshold info and computed signal
  *   signal run       - Run cycle with computed signal
  *   signal run <SIG> - Run cycle with forced signal
+ *   signal arm <SIG> - Arm signal to trigger on next block (manual mode)
  *   position         - Show position from cached provider state (no RPC calls)
   position refresh - Fetch fresh position from chain
  *   markets          - Show all available markets by category
@@ -255,6 +256,7 @@ Available commands:
   signal           - Display current threshold info and computed signal
   signal run       - Run cycle with computed signal
   signal run <SIG> - Run cycle with forced signal
+  signal arm <SIG> - Arm signal to trigger on next block (manual mode)
                      Signals: ${VALID_SIGNALS.join(', ')}
                      Aliases: s
   position         - Show position from cached provider state (no RPC calls)
@@ -304,6 +306,7 @@ Examples:
   > signal                # Show current threshold info
   > signal run            # Run cycle with computed signal
   > signal run TOKEN1_BUY # Run cycle with forced signal
+  > signal arm TOKEN0_BUY # Arm signal, triggers on next block (manual mode)
   > position              # Show position (cached)
   > position refresh      # Fetch fresh from chain
   > markets               # Show all available markets
@@ -364,6 +367,7 @@ Examples:
    *   signal              - Display current threshold info only
    *   signal run          - Run cycle with computed signal
    *   signal run <SIGNAL> - Run cycle with forced signal
+   *   signal arm <SIGNAL> - Arm signal to trigger on next block (manual mode)
    *
    * @param {string[]} args - Command arguments
    */
@@ -380,12 +384,39 @@ Examples:
     // Display threshold info
     this.displayThresholdInfo(thresholdInfo, pair);
 
-    // Check if 'run' subcommand was provided
+    // Check subcommand
     const subcommand = args[0]?.toLowerCase();
+
+    // Handle 'arm' subcommand (for manual signal mode)
+    if (subcommand === 'arm') {
+      const signalToArm = args[1]?.toUpperCase();
+      if (!signalToArm) {
+        print(`\n[REPL] Usage: signal arm <SIGNAL>`);
+        print(`       Signals: ${VALID_SIGNALS.join(', ')}`);
+        return;
+      }
+      if (!VALID_SIGNALS.includes(signalToArm)) {
+        print(`\n[REPL] Invalid signal: ${signalToArm}`);
+        print(`       Valid signals: ${VALID_SIGNALS.join(', ')}`);
+        return;
+      }
+      if (!pair.executor?.armSignal) {
+        print(`\n[REPL] Error: executor does not support armSignal`);
+        return;
+      }
+      if (!pair.executor.isPaused()) {
+        print(`\n[REPL] Error: armSignal only works in manual signal mode`);
+        return;
+      }
+      pair.executor.armSignal(signalToArm);
+      print(`\n[REPL] Armed signal: ${signalToArm} - will trigger on next block`);
+      return;
+    }
+
     if (subcommand !== 'run') {
       if (args.length > 0) {
         print(`\n[REPL] Unknown subcommand: ${args[0]}`);
-        print('       Usage: signal run [SIGNAL]');
+        print('       Usage: signal run [SIGNAL] | signal arm <SIGNAL>');
       }
       return;
     }
