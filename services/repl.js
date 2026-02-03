@@ -408,6 +408,14 @@ Examples:
         print(`\n[REPL] Error: armSignal only works in manual signal mode`);
         return;
       }
+      // Listen for pipeline completion to display position (one-shot)
+      pair.executor.once('armedSignalComplete', (result) => {
+        if (result?.positionData) {
+          this.displayPositionData(pair, result.positionData, result.position);
+        } else if (result?.position) {
+          print(`\n[REPL] Position after armed signal: ${result.position}`);
+        }
+      });
       pair.executor.armSignal(signalToArm);
       print(`\n[REPL] Armed signal: ${signalToArm} - will trigger on next block`);
       return;

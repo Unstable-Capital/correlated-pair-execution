@@ -7,8 +7,13 @@ import { wrapProviderSend } from './rateLimiter.js';
 /**
  * Subscribes to Uniswap Swap events via WebSocket.
  * @param {Function} onSwap - callback invoked with a parsed swap object
+ * @param {string} poolAddress - Uniswap pool address
+ * @param {string} chain - Chain name
+ * @param {Object} [options] - Optional configuration
+ * @param {import('./BlockTimestampCache.js').BlockTimestampCache} [options.blockTimestampCache] - Cache for block timestamps from newHeads
  */
-export async function subscribeSwaps(onSwap, poolAddress, chain) {
+export async function subscribeSwaps(onSwap, poolAddress, chain, options = {}) {
+  const { blockTimestampCache } = options;
   // Create a WebSocket provider
   const provider = new WebSocketProvider(wsUrl[chain]);
   wrapProviderSend(provider, { queueName: "default" });
@@ -19,15 +24,15 @@ export async function subscribeSwaps(onSwap, poolAddress, chain) {
   // Reconnect logic
   if (provider.websocket) {
     provider.websocket.on("open", () => {
-      console.log("WS connected, listening for Swap events…");
+      console.log("[SubscribeSwap] WS connected, listening for Swap events...");
     });
     provider.websocket.on("close", () => {
-      console.warn("WS closed — reconnecting in 1s…");
-      setTimeout(() => subscribeSwaps(onSwap, poolAddress, chain), 1000);
+      console.warn("[SubscribeSwap] WS closed - reconnecting in 1s...");
+      setTimeout(() => subscribeSwaps(onSwap, poolAddress, chain, options), 1000);
     });
   } else {
     console.warn(
-      "Warning: provider.websocket is undefined; cannot subscribe to socket events."
+      "[SubscribeSwap] provider.websocket is undefined; cannot subscribe to socket events."
     );
   }
 
@@ -52,15 +57,23 @@ export async function subscribeSwaps(onSwap, poolAddress, chain) {
         return;
       }
 
-      // Fetch block for timestamp (and fallback blockNumber) with retry + WS rate limiting
-      const block = await retry(() => event.getBlock(), {
-        label: `[SubscribeSwap] getBlock tx=${event.transactionHash ?? 'unknown'}`
-      }).catch(err => {
-        console.error('[SubscribeSwap] Failed to get block after retries; skipping event:', err);
-        return null;
-      });
-
-      if (!block) return; // skip this Swap event
+      // Resolve block timestamp from cache (fed by subscribeBlocks newHeads interception).
+      // Falls back to getBlock RPC on cache miss/timeout or if no cache is available.
+      const blockNumber = event.blockNumber;
+      let timestamp;
+      if (blockTimestampCache) {
+        timestamp = await blockTimestampCache.get(blockNumber);
+      }
+      if (timestamp == null) {
+        const block = await retry(() => event.getBlock(), {
+          label: `[SubscribeSwap] getBlock tx=${event.transactionHash ?? 'unknown'}`
+        }).catch(err => {
+          console.error('[SubscribeSwap] Failed to get block after retries; skipping event:', err);
+          return null;
+        });
+        if (!block) return;
+        timestamp = block.timestamp;
+      }
 
       // Build a normalized swap object, converting BigInts/BigNumbers → strings
       const swap = {
@@ -72,9 +85,9 @@ export async function subscribeSwaps(onSwap, poolAddress, chain) {
         liquidity:    liquidity.toString(),
         tick:         tick.toString(),
         transactionHash: event.transactionHash ?? null,
-        blockNumber:     event.blockNumber     ?? block.number,
-        timestamp:       block.timestamp,
-        ...(event.dummy && { dummy: true }),  // Propagate dummy flag from injected events
+        blockNumber,
+        timestamp,
+        ...(event.dummy && { dummy: true }),
       };
 
       onSwap(swap);

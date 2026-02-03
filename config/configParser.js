@@ -638,56 +638,67 @@ Examples:
   config.provider = config.chain.map(chain => new JsonRpcProvider(rpcUrl[chain]));
   config.provider.forEach(provider => wrapProviderSend(provider, { queueName: "default" }));
 
-  // Set up WebSocket block subscriptions (blockLastPrice mode only)
-  // Uses subscribeBlocks for reconnection handling
-  // Indexed by pair so pairInitializer can subscribe directly to the provider
+  // Set up one WebSocket block subscription per chain (shared across all pairs on that chain).
+  // Provides block timestamp cache for subscribeSwap (eliminates getBlock RPC) and
+  // forwards block events to blockLastPrice httpProviders.
+  const chainBlockSubs = new Map(); // chain → { subscription, blockProviders }
   config.wsBlockSubscriptions = new Array(config.chain.length).fill(null);
   for (let i = 0; i < config.chain.length; i++) {
     const chain = config.chain[i];
-    const strategyType = config.strategyType[i];
-    const httpProvider = config.provider[i];
-
-    // Only set up WS block subscription for blockLastPrice mode
-    if (strategyType !== 'blockLastPrice') {
-      continue;
-    }
 
     if (!wsUrl[chain]) {
-      console.warn(`[Config] No WebSocket URL for chain ${chain}, using HTTP polling for blocks`);
+      console.warn(`[Config] No WebSocket URL for chain ${chain}, block timestamp cache unavailable`);
       continue;
     }
 
-    try {
-      const subscription = subscribeBlocks(
-        // onBlock: forward to HTTP provider and update cache
-        (blockNumber) => {
-          httpProvider.emit("block", blockNumber);
-          if (httpProvider.setCachedBlockNumber) {
-            httpProvider.setCachedBlockNumber(blockNumber);
+    if (!chainBlockSubs.has(chain)) {
+      try {
+        // blockProviders: httpProviders that need block event forwarding (blockLastPrice only)
+        const blockProviders = [];
+        const subscription = subscribeBlocks(
+          (blockNumber) => {
+            for (const hp of blockProviders) {
+              hp.emit("block", blockNumber);
+              if (hp.setCachedBlockNumber) {
+                hp.setCachedBlockNumber(blockNumber);
+              }
+            }
+          },
+          chain,
+          {
+            silent: true,
+            onError: () => {
+              for (const hp of blockProviders) {
+                if (hp.clearCachedBlockNumber) hp.clearCachedBlockNumber();
+              }
+            },
+            onDisconnect: () => {
+              for (const hp of blockProviders) {
+                if (hp.clearCachedBlockNumber) hp.clearCachedBlockNumber();
+              }
+            },
           }
-        },
-        chain,
-        {
-          silent: true, // suppress per-block logs
-          onError: () => {
-            // Clear cache on error to fall back to RPC
-            if (httpProvider.clearCachedBlockNumber) {
-              httpProvider.clearCachedBlockNumber();
-            }
-          },
-          onDisconnect: () => {
-            // Clear cache on disconnect to fall back to RPC
-            if (httpProvider.clearCachedBlockNumber) {
-              httpProvider.clearCachedBlockNumber();
-            }
-          },
-        }
-      );
-      config.wsBlockSubscriptions[i] = subscription;
-      console.log(`[Config] Hybrid provider for ${chain}: HTTP for RPC, WebSocket for block events`);
-    } catch (err) {
-      console.warn(`[Config] Failed to set up WebSocket for ${chain}: ${err.message}, using HTTP polling`);
+        );
+        chainBlockSubs.set(chain, { subscription, blockProviders });
+        console.log(`[Config] WebSocket block subscription for ${chain}: block events + timestamp cache`);
+      } catch (err) {
+        console.warn(`[Config] Failed to set up WebSocket for ${chain}: ${err.message}`);
+        continue;
+      }
     }
+
+    const entry = chainBlockSubs.get(chain);
+
+    // blockLastPrice pairs need block events forwarded to their per-pair HTTP JsonRpcProvider
+    // (the providers that RPC calls go through). The onBlock callback emits "block" on them
+    // so blockLastPrice pairs get instant block notifications without HTTP polling.
+    if (config.strategyType[i] === 'blockLastPrice') {
+      entry.blockProviders.push(config.provider[i]);
+    }
+
+    // All pairs on the same chain share one subscription instance (same reference).
+    // This gives every pair access to the shared blockTimestampCache for subscribeSwap.
+    config.wsBlockSubscriptions[i] = entry.subscription;
   }
 
   // Validate wallet index

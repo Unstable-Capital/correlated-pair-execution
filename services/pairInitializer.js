@@ -781,9 +781,11 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       });
     }
 
+    const wsSub = config.wsBlockSubscriptions[i];
+    const blockTimestampCache = wsSub ? wsSub.blockTimestampCache : null;
     const swapSubscription = await subscribeSwaps(async swap => {
       executor.emit("newSwap", swap);
-    }, cfg.poolAddress, cfg.chain);
+    }, cfg.poolAddress, cfg.chain, { blockTimestampCache });
 
     // Store subscription handle for dummy swap injection (manual signal mode)
     executor.swapSubscription = swapSubscription;

@@ -124,11 +124,12 @@ export class Executor extends EventEmitter {
             this.armedSignal = null;
             const nowSecs = Math.floor(Date.now() / 1000);
             scheduleSerialDebounced(this.queueName, nowSecs, async () => {
-              await this.runPipeline({ forcedSignal });
+              const result = await this.runPipeline({ forcedSignal });
               const cycleResult = endCycle();
               if (cycleResult) {
                 printCycleAnalysis(cycleResult);
               }
+              this.emit('armedSignalComplete', result);
             });
           }
           return;
@@ -174,7 +175,7 @@ export class Executor extends EventEmitter {
             console.warn('[Executor] Cannot inject dummy swap: swapSubscription not set');
             return;
           }
-          const { pool, provider } = this.swapSubscription;
+          const { pool } = this.swapSubscription;
           const lastSwap = this.dataStore.getSwaps().at(-1);
 
           if (lastSwap) {
@@ -190,7 +191,6 @@ export class Executor extends EventEmitter {
               blockNumber,
               transactionHash: null,
               dummy: true,
-              getBlock: () => provider.getBlock(blockNumber),
             };
 
             console.log(`[Executor] Injecting dummy Swap event for block ${blockNumber}, armed signal: ${signal}`);
@@ -201,7 +201,7 @@ export class Executor extends EventEmitter {
               0n,                              // amount0 (zero; signal is forced)
               0n,                              // amount1
               BigInt(lastSwap.sqrtPriceX96),   // real price data for valid midPrice
-              BigInt(lastSwap.liquidity),
+              lastSwap.liquidity != null ? BigInt(lastSwap.liquidity) : 0n, // historical swaps lack liquidity
               Number(lastSwap.tick),
               fakeEvent
             );

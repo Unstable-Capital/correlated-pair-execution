@@ -1,11 +1,14 @@
 /**
  * Block header subscription service.
- * Subscribes to new block headers via WebSocket for block-based strategies.
+ * Subscribes to new block headers via WebSocket.
+ * Intercepts raw newHeads messages to cache block timestamps,
+ * eliminating the need for getBlock RPC calls in subscribeSwap.
  */
 
 import { wsUrl } from "../config/urls.js";
 import { WebSocketProvider } from "ethers";
 import { wrapProviderSend } from './rateLimiter.js';
+import { BlockTimestampCache } from './BlockTimestampCache.js';
 
 /**
  * Creates a block subscription manager that handles reconnection with proper cleanup.
@@ -15,13 +18,14 @@ import { wrapProviderSend } from './rateLimiter.js';
  * @param {boolean} [options.silent=false] - If true, suppress block event logs
  * @param {Function} [options.onError] - Callback invoked on WebSocket errors
  * @param {Function} [options.onDisconnect] - Callback invoked on WebSocket disconnect (before reconnect)
- * @returns {{provider: WebSocketProvider, stop: Function}} - Provider and stop function
+ * @returns {{provider: WebSocketProvider, stop: Function, blockTimestampCache: BlockTimestampCache}} - Provider, stop function, and timestamp cache
  */
 export function subscribeBlocks(onBlock, chain, options = {}) {
   const { silent = false, onError, onDisconnect } = options;
   let provider = null;
   let stopped = false;
   let reconnectTimeout = null;
+  const blockTimestampCache = new BlockTimestampCache();
 
   function connect() {
     if (stopped) return;
@@ -30,6 +34,28 @@ export function subscribeBlocks(onBlock, chain, options = {}) {
     wrapProviderSend(provider, { queueName: "default" });
 
     if (provider.websocket) {
+      // Intercept raw WebSocket messages to extract block timestamps from newHeads.
+      // The ws library fires EventEmitter "message" independently of ethers' onmessage
+      // property handler, so this does not interfere with ethers' internal processing.
+      provider.websocket.on("message", (data) => {
+        try {
+          const text = typeof data === 'string' ? data : data.toString();
+          const msg = JSON.parse(text);
+          if (msg.method !== 'eth_subscription') return;
+          const result = msg.params && msg.params.result;
+          if (!result || result.number == null || result.timestamp == null) return;
+          const blockNumber = parseInt(result.number, 16);
+          const timestamp = parseInt(result.timestamp, 16);
+          if (Number.isFinite(blockNumber) && Number.isFinite(timestamp)) {
+            blockTimestampCache.set(blockNumber, timestamp);
+          }
+        } catch (err) {
+          if (!(err instanceof SyntaxError)) {
+            console.error('[SubscribeBlocks] Unexpected error parsing WS message:', err.message);
+          }
+        }
+      });
+
       provider.websocket.on("open", () => {
         if (!silent) console.log("[SubscribeBlocks] WS connected, listening for new blocks...");
       });
@@ -76,5 +102,6 @@ export function subscribeBlocks(onBlock, chain, options = {}) {
   return {
     get provider() { return provider; },
     stop,
+    blockTimestampCache,
   };
 }
