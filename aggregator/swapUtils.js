@@ -1,7 +1,7 @@
 import { getQuote, swap } from './aggregatorFunctions.js';
 import { adapters } from './list.js';
 import { ethers } from 'ethers';
-import { logTrade } from '../services/logger.js';
+import { logTrade, logQuoteReturn, logQuoteTimeout } from '../services/logger.js';
 import { erc20Abi, chainlinkAggregatorV3Abi } from '../config/abis/index.js';
 import { chainlinkEthUsdFeed } from '../config/addresses.js';
 import { getBaselineSlippage } from './slippageConfig.js';
@@ -251,6 +251,7 @@ export async function getComparedQuotes({
       }
 
       // Wrap quote fetch with timeout to prevent hanging on unresponsive APIs
+      const quoteStart = Date.now();
       const quote = await withTimeout(
         getQuote({
           protocol: adapter.name,
@@ -266,11 +267,14 @@ export async function getComparedQuotes({
         QUOTE_TIMEOUT_MS,
         adapter.name
       );
+      const quoteDuration = Date.now() - quoteStart;
 
       // Handle timeout (returns null) or missing amountReturned
       if (!quote) {
+        logQuoteTimeout(adapter.name, quoteDuration);
         return null;
       }
+      logQuoteReturn(adapter.name, quoteDuration);
 
       // Validate required field - amountReturned must exist
       if (!quote.amountReturned) {

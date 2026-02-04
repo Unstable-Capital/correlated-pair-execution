@@ -344,6 +344,41 @@ export function logBlockArrival(blockNumber) {
 }
 
 /**
+ * Log an aggregator quote return within the current cycle.
+ * Called from swapUtils after each adapter's quote fetch completes.
+ * @param {string} adapterName - Aggregator name (e.g., 'kyberswap', 'paraswap', 'odos')
+ * @param {number} durationMs - Time from quote request to response
+ */
+export function logQuoteReturn(adapterName, durationMs) {
+  if (!currentCycle) return;
+  const now = Date.now();
+  cycleEvents.push({
+    type: 'QUOTE_RETURN',
+    name: adapterName,
+    timestamp: now,
+    elapsed: now - currentCycle.startTime,
+    durationMs,
+  });
+}
+
+/**
+ * Log an aggregator quote timeout within the current cycle.
+ * @param {string} adapterName - Aggregator name (e.g., 'kyberswap', 'paraswap', 'odos')
+ * @param {number} durationMs - Time from quote request to timeout
+ */
+export function logQuoteTimeout(adapterName, durationMs) {
+  if (!currentCycle) return;
+  const now = Date.now();
+  cycleEvents.push({
+    type: 'QUOTE_TIMEOUT',
+    name: adapterName,
+    timestamp: now,
+    elapsed: now - currentCycle.startTime,
+    durationMs,
+  });
+}
+
+/**
  * Record an RPC call in the current cycle (called from logRpc).
  * @param {string} method - RPC method name
  * @param {number} ms - Duration in milliseconds
@@ -406,7 +441,8 @@ export function printCycleAnalysis(cycleResult, printFn = null) {
   // Print events in chronological order
   for (const event of sortedEvents) {
     const elapsed = `${event.elapsed}ms`.padStart(10);
-    const duration = event.type === 'RPC' ? `${event.durationMs}ms`.padStart(10) : ''.padStart(10);
+    const hasDuration = event.type === 'RPC' || event.type === 'QUOTE_RETURN' || event.type === 'QUOTE_TIMEOUT';
+    const duration = hasDuration ? `${event.durationMs}ms`.padStart(10) : ''.padStart(10);
     const type = event.type.padEnd(12);
     print(`${elapsed} ${duration} ${type} ${event.name}`);
   }
