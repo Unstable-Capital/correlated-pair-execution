@@ -2,6 +2,7 @@ import { ethers } from 'ethers';
 import { estimateGas, sendTransaction, sendCalls } from 'viem/actions';
 import { getGasLimit } from '../../config/gas.js';
 import { buildGasFeeOverrides } from '../../services/utils.js';
+import { logMilestone } from '../../services/logger.js';
 
 export async function sendTx(calls, signingWallet, options = {}) {
   const { onReceipt, estimateGas: shouldEstimateGas = false, gasFetchPromise = null } = options;
@@ -46,8 +47,7 @@ export async function sendTx(calls, signingWallet, options = {}) {
     // Send and wait for confirmation
     const txResponse = await signingWallet.sendTransaction(txRequest);
     const receipt = await txResponse.wait();
-    // console.log("txResponse: ", txResponse);
-    // console.log("receipt: ", receipt);
+    logMilestone(`TX_CONFIRMED (block ${receipt.blockNumber})`);
 
     // Track gas used (receipt.gasUsed is already BigInt in ethers v6)
     if (receipt.gasUsed) {

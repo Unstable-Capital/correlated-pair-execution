@@ -245,6 +245,7 @@ export class FlashLoanExecutor {
 
     console.log(`[FlashLoan Executor] Transaction sent: ${tx.hash}`);
     const receipt = await tx.wait();
+    logMilestone(`TX_CONFIRMED (block ${receipt.blockNumber})`);
     console.log(`[FlashLoan Executor] Transaction confirmed in block ${receipt.blockNumber}`);
 
     return { txHash: tx.hash, receipt };
@@ -477,6 +478,7 @@ export class FlashLoanExecutor {
 
     console.log(`[FlashLoan Executor] Transaction sent: ${tx.hash}`);
     const receipt = await tx.wait();
+    logMilestone(`TX_CONFIRMED (block ${receipt.blockNumber})`);
     console.log(`[FlashLoan Executor] Transaction confirmed in block ${receipt.blockNumber}`);
 
     return { txHash: tx.hash, receipt };
@@ -669,6 +671,7 @@ export class FlashLoanExecutor {
 
     console.log(`[FlashLoan Executor] Transaction sent: ${tx.hash}`);
     const receipt = await tx.wait();
+    logMilestone(`TX_CONFIRMED (block ${receipt.blockNumber})`);
     console.log(`[FlashLoan Executor] Transaction confirmed in block ${receipt.blockNumber}`);
 
     return { txHash: tx.hash, receipt };
@@ -874,6 +877,7 @@ export class FlashLoanExecutor {
 
     console.log(`[FlashLoan Executor] Transaction sent: ${tx.hash}`);
     const receipt = await tx.wait();
+    logMilestone(`TX_CONFIRMED (block ${receipt.blockNumber})`);
     console.log(`[FlashLoan Executor] Transaction confirmed in block ${receipt.blockNumber}`);
 
     return { txHash: tx.hash, receipt };
