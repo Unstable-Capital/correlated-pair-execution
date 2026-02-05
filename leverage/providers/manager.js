@@ -819,11 +819,26 @@ export class LendingProviderManager extends ILendingProviderManager {
           continue;
         }
 
+        // For Morpho vaults, check maxWithdraw liquidity (prevents reverts from 100% utilization)
+        let maxWithdrawToken = null;
+        if (isMorphoVault && provider.readMaxWithdraw) {
+          const maxWithdrawWei = provider.readMaxWithdraw();
+          if (maxWithdrawWei != null) {
+            const decimals = Number(provider.vault?.asset?.decimals ?? 18);
+            maxWithdrawToken = Number(ethers.formatUnits(maxWithdrawWei, decimals));
+            const maxWithdrawUsd = maxWithdrawToken * tokenPrice;
+            if (maxWithdrawUsd < netUsd) {
+              console.log(`[Earning] Insufficient maxWithdraw for provider ${provider.id}, token ${tokenKey}: maxWithdraw=${maxWithdrawToken.toFixed(6)}, maxWithdrawUsd=${maxWithdrawUsd.toFixed(2)}, netUsd=${netUsd.toFixed(2)}`);
+              continue;
+            }
+          }
+        }
+
         if (!Number.isFinite(apy)) {
           apy = 0;
         }
 
-        candidates.push({ provider, tvlToken, tvlUsd, apy });
+        candidates.push({ provider, tvlToken, tvlUsd, apy, maxWithdrawToken });
       }
 
       if (!candidates.length) {
@@ -831,7 +846,8 @@ export class LendingProviderManager extends ILendingProviderManager {
       }
 
       candidates.forEach((c) => {
-        console.log(`[Earning Provider] Candidate for ${tokenKey} on provider ${c.provider.id}: TVL Token=${c.tvlToken}, TVL USD=${c.tvlUsd}, APY=${c.apy}`);
+        const maxWithdrawStr = c.maxWithdrawToken != null ? `, maxWithdraw=${c.maxWithdrawToken.toFixed(6)}` : '';
+        console.log(`[Earning Provider] Candidate for ${tokenKey} on provider ${c.provider.id}: TVL Token=${c.tvlToken}, TVL USD=${c.tvlUsd}, APY=${c.apy}${maxWithdrawStr}`);
       });
 
       const maxApy = Math.max(...candidates.map((c) => c.apy));
@@ -842,6 +858,7 @@ export class LendingProviderManager extends ILendingProviderManager {
         tvlToken: bestCandidate.tvlToken,
         tvlUsd: bestCandidate.tvlUsd,
         apy: bestCandidate.apy,
+        maxWithdrawToken: bestCandidate.maxWithdrawToken,
       };
     }
 

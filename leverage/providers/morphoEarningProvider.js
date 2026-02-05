@@ -23,6 +23,7 @@ const VAULT_ABI = [
   'function balanceOf(address owner) view returns (uint256)',
   'function totalAssets() view returns (uint256)',
   'function totalSupply() view returns (uint256)',
+  'function maxWithdraw(address owner) view returns (uint256)',
 ];
 
 // Chainlink ABI for price fetching
@@ -94,6 +95,7 @@ export class MorphoEarningProvider extends BaseProvider {
       shares: `${this.id}:shares`,
       totalAssets: `${this.id}:totalAssets`,
       totalSupply: `${this.id}:totalSupply`,
+      maxWithdraw: `${this.id}:maxWithdraw`,
       feed1Price: `${this.id}:feed1Price`,
       feed2Price: `${this.id}:feed2Price`,
     };
@@ -145,6 +147,16 @@ export class MorphoEarningProvider extends BaseProvider {
       });
     }
 
+    if (!this.cache.isValid(keys.maxWithdraw)) {
+      specs.push({
+        name: keys.maxWithdraw,
+        target: this.vaultAddress,
+        abi: VAULT_ABI,
+        method: 'maxWithdraw',
+        args: [userAddress],
+      });
+    }
+
     // Add oracle price specs if configured
     if (this.oracleFeeds) {
       const { feed1, feed2 } = this.oracleFeeds;
@@ -193,6 +205,9 @@ export class MorphoEarningProvider extends BaseProvider {
     if (values[keys.totalSupply] !== undefined) {
       this.cache.set(keys.totalSupply, values[keys.totalSupply]);
     }
+    if (values[keys.maxWithdraw] !== undefined) {
+      this.cache.set(keys.maxWithdraw, values[keys.maxWithdraw]);
+    }
     // Cache oracle prices
     if (values[keys.feed1Price] !== undefined) {
       this.cache.set(keys.feed1Price, values[keys.feed1Price]);
@@ -200,6 +215,17 @@ export class MorphoEarningProvider extends BaseProvider {
     if (values[keys.feed2Price] !== undefined) {
       this.cache.set(keys.feed2Price, values[keys.feed2Price]);
     }
+  }
+
+  /**
+   * Read cached maxWithdraw value.
+   * @returns {bigint|null} Maximum withdrawable amount in wei, or null if not cached
+   */
+  readMaxWithdraw() {
+    const keys = this._cacheKeys();
+    const entry = this.cache.get(keys.maxWithdraw);
+    if (!entry.valid) return null;
+    return BigInt(entry.value);
   }
 
   /**
