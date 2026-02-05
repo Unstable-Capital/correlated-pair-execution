@@ -344,16 +344,32 @@ export function logBlockArrival(blockNumber) {
 }
 
 /**
- * Log an aggregator quote return within the current cycle.
- * Called from swapUtils after each adapter's quote fetch completes.
- * @param {string} adapterName - Aggregator name (e.g., 'kyberswap', 'paraswap', 'odos')
- * @param {number} durationMs - Time from quote request to response
+ * Log completion of an aggregator's price/route request (request #1).
+ * @param {string} adapterName - Aggregator name
+ * @param {number} durationMs - Time for the price request
  */
-export function logQuoteReturn(adapterName, durationMs) {
+export function logQuotePrice(adapterName, durationMs) {
   if (!currentCycle) return;
   const now = Date.now();
   cycleEvents.push({
-    type: 'QUOTE_RETURN',
+    type: 'QUOTE_PRICE',
+    name: adapterName,
+    timestamp: now,
+    elapsed: now - currentCycle.startTime,
+    durationMs,
+  });
+}
+
+/**
+ * Log completion of an aggregator's build/assemble request (request #2).
+ * @param {string} adapterName - Aggregator name
+ * @param {number} durationMs - Time for the build request
+ */
+export function logQuoteBuild(adapterName, durationMs) {
+  if (!currentCycle) return;
+  const now = Date.now();
+  cycleEvents.push({
+    type: 'QUOTE_BUILD',
     name: adapterName,
     timestamp: now,
     elapsed: now - currentCycle.startTime,
@@ -432,7 +448,7 @@ export function printCycleAnalysis(cycleResult, printFn = null) {
   print('='.repeat(100));
 
   // Timeline header
-  print(`${'Elapsed'.padStart(10)} ${'Duration'.padStart(10)} ${'Type'.padEnd(12)} ${'Name'}`);
+  print(`${'Elapsed'.padStart(10)} ${'Duration'.padStart(10)} ${'Type'.padEnd(14)} ${'Name'}`);
   print('-'.repeat(100));
 
   // Sort events by elapsed time for correct timeline display
@@ -441,9 +457,9 @@ export function printCycleAnalysis(cycleResult, printFn = null) {
   // Print events in chronological order
   for (const event of sortedEvents) {
     const elapsed = `${event.elapsed}ms`.padStart(10);
-    const hasDuration = event.type === 'RPC' || event.type === 'QUOTE_RETURN' || event.type === 'QUOTE_TIMEOUT';
+    const hasDuration = event.type === 'RPC' || event.type === 'QUOTE_PRICE' || event.type === 'QUOTE_BUILD' || event.type === 'QUOTE_TIMEOUT';
     const duration = hasDuration ? `${event.durationMs}ms`.padStart(10) : ''.padStart(10);
-    const type = event.type.padEnd(12);
+    const type = event.type.padEnd(14);
     print(`${elapsed} ${duration} ${type} ${event.name}`);
   }
 

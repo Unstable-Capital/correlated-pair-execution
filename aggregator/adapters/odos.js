@@ -89,6 +89,8 @@ export async function getQuote(chain, from, to, amount, extra) {
 	});
 	const quote = quoteResponse.data;
 
+	extra.onPriceComplete?.();
+
 	const swapDataResponse = await axios.post('https://api.odos.xyz/sor/assemble', {
 		userAddr: extra.userAddress, // the checksummed address used to generate the quote
 		pathId: quote.pathId, // Replace with the pathId from quote response in step 1

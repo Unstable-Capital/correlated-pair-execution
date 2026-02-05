@@ -1,7 +1,7 @@
 import { getQuote, swap } from './aggregatorFunctions.js';
 import { adapters } from './list.js';
 import { ethers } from 'ethers';
-import { logTrade, logQuoteReturn, logQuoteTimeout } from '../services/logger.js';
+import { logTrade, logQuotePrice, logQuoteBuild, logQuoteTimeout } from '../services/logger.js';
 import { erc20Abi, chainlinkAggregatorV3Abi } from '../config/abis/index.js';
 import { chainlinkEthUsdFeed } from '../config/addresses.js';
 import { getBaselineSlippage } from './slippageConfig.js';
@@ -252,6 +252,7 @@ export async function getComparedQuotes({
 
       // Wrap quote fetch with timeout to prevent hanging on unresponsive APIs
       const quoteStart = Date.now();
+      let priceCompleteTime = null;
       const quote = await withTimeout(
         getQuote({
           protocol: adapter.name,
@@ -261,20 +262,28 @@ export async function getComparedQuotes({
           amount: amount,
           extra: {
             userAddress: userAddress,
-            slippage: adapterSlippage.toString()
+            slippage: adapterSlippage.toString(),
+            onPriceComplete: () => { priceCompleteTime = Date.now(); }
           }
         }),
         QUOTE_TIMEOUT_MS,
         adapter.name
       );
-      const quoteDuration = Date.now() - quoteStart;
+      const quoteEnd = Date.now();
 
       // Handle timeout (returns null) or missing amountReturned
       if (!quote) {
-        logQuoteTimeout(adapter.name, quoteDuration);
+        // If price phase completed before timeout, log it separately
+        if (priceCompleteTime) {
+          logQuotePrice(adapter.name, priceCompleteTime - quoteStart);
+        }
+        logQuoteTimeout(adapter.name, quoteEnd - quoteStart);
         return null;
       }
-      logQuoteReturn(adapter.name, quoteDuration);
+      const priceDuration = priceCompleteTime ? priceCompleteTime - quoteStart : null;
+      const buildDuration = priceCompleteTime ? quoteEnd - priceCompleteTime : null;
+      if (priceDuration != null) logQuotePrice(adapter.name, priceDuration);
+      if (buildDuration != null) logQuoteBuild(adapter.name, buildDuration);
 
       // Validate required field - amountReturned must exist
       if (!quote.amountReturned) {

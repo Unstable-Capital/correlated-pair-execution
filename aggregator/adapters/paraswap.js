@@ -47,7 +47,7 @@ export async function getQuote(
 	from,
 	to,
 	amount,
-	{ fromToken, toToken, userAddress, slippage, amountOut }
+	{ fromToken, toToken, userAddress, slippage, amountOut, onPriceComplete }
 ) {
 	// ethereum = 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE
 	// amount should include decimals
@@ -62,6 +62,8 @@ export async function getQuote(
 	const data = await fetch(
 		`https://apiv5.paraswap.io/prices/?srcToken=${tokenFrom}&destToken=${tokenTo}&amount=${finalAmount}&srcDecimals=${srcDecimals}&destDecimals=${destDecimals}&partner=${partner}&side=${side}&network=${chainToId[chain]}&excludeDEXS=ParaSwapPool,ParaSwapLimitOrders&version=6.2`
 	).then((r) => r.json());
+
+	onPriceComplete?.();
 
 	const dataSwap =
 		userAddress !== zeroAddress

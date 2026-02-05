@@ -85,6 +85,8 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 		throw new Error(`KyberSwap quote failed: ${errorMsg}`);
 	}
 
+	extra.onPriceComplete?.();
+
 	// Build transaction if user address provided
 	let tx = null;
 	if (extra.userAddress !== zeroAddress) {
