@@ -322,6 +322,8 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
     manualSignal: config.manualSignal[i],
     // Gas estimation: false = use fixed limits (default), true = estimate gas
     estimateGas: config.estimateGas[i],
+    // Skip outlier removal in mean calculation
+    skipOutlierRemoval: config.skipOutlierRemoval[i],
     // Global flags (not per-pair)
     dryRun: config.dryRun ?? false,
   };

@@ -13,7 +13,7 @@
 import { ethers } from 'ethers';
 import { getOptimizedQuote, getContractSwapParams, encodeMorphoMarketParams } from './quoteHelper.js';
 import { flashLoanExecutorAbi, getGasLimit } from '../../config/index.js';
-import { logMilestone } from '../../services/logger.js';
+import { logMilestone, logQuoteFetchComplete } from '../../services/logger.js';
 import { buildGasFeeOverrides } from '../../services/utils.js';
 
 // Gas buffer percentage (50% extra to account for flash loan complexity and varying swap routes)
@@ -171,7 +171,8 @@ export class FlashLoanExecutor {
       signal,
       action,
     });
-    logMilestone('QUOTE_FETCH_COMPLETE', { protocol: quoteResult.best.protocol });
+    const ranking = quoteResult.quotes.map(q => q.protocol);
+    logQuoteFetchComplete(ranking, quoteResult.pendingCount);
 
     const swapParams = getContractSwapParams(quoteResult.best);
     console.log(`[FlashLoan Executor] Using ${quoteResult.best.protocol} for swap`);
@@ -384,7 +385,8 @@ export class FlashLoanExecutor {
       signal,
       action,
     });
-    logMilestone('QUOTE_FETCH_COMPLETE', { protocol: quoteResult.best.protocol });
+    const ranking = quoteResult.quotes.map(q => q.protocol);
+    logQuoteFetchComplete(ranking, quoteResult.pendingCount);
 
     const swapParams = getContractSwapParams(quoteResult.best);
     console.log(`[FlashLoan Executor] Using ${quoteResult.best.protocol} for swap`);
@@ -602,7 +604,8 @@ export class FlashLoanExecutor {
       signal,
       action,
     });
-    logMilestone('QUOTE_FETCH_COMPLETE', { protocol: quoteResult.best.protocol });
+    const ranking = quoteResult.quotes.map(q => q.protocol);
+    logQuoteFetchComplete(ranking, quoteResult.pendingCount);
 
     const swapParams = getContractSwapParams(quoteResult.best);
     console.log(`[FlashLoan Executor] Using ${quoteResult.best.protocol} for swap`);
@@ -791,7 +794,8 @@ export class FlashLoanExecutor {
       signal,
       action,
     });
-    logMilestone('QUOTE_FETCH_COMPLETE', { protocol: quoteResult.best.protocol });
+    const ranking = quoteResult.quotes.map(q => q.protocol);
+    logQuoteFetchComplete(ranking, quoteResult.pendingCount);
 
     const swapParams = getContractSwapParams(quoteResult.best);
     console.log(`[FlashLoan Executor] Using ${quoteResult.best.protocol} for swap`);

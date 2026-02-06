@@ -1,7 +1,7 @@
 import { getQuote, swap } from './aggregatorFunctions.js';
 import { adapters } from './list.js';
 import { ethers } from 'ethers';
-import { logTrade, logQuotePrice, logQuoteBuild, logQuoteTimeout } from '../services/logger.js';
+import { logTrade, logFetchPrice, logFetchBuild, logFetchTimeout, logFetchFail } from '../services/logger.js';
 import { erc20Abi, chainlinkAggregatorV3Abi } from '../config/abis/index.js';
 import { chainlinkEthUsdFeed } from '../config/addresses.js';
 import { getBaselineSlippage } from './slippageConfig.js';
@@ -16,6 +16,17 @@ import {
   calculateTargetPrice,
   applySlippageBounds,
 } from '../services/swap/swapConstants.js';
+
+// Import quote comparison utilities
+import {
+  raceToThreshold,
+  MIN_QUOTES_THRESHOLD,
+  calculateSingleQuoteNetValue,
+  sortQuotesByNetValue,
+  findWouldBeRank,
+  logQuoteComparison,
+  logLateQuote,
+} from './quoteComparison/index.js';
 
 // Slippage adjustment parameters (adaptive mode specific)
 const SLIPPAGE_ADJUSTMENT = {
@@ -230,8 +241,9 @@ export async function getComparedQuotes({
     amountInUsd = fromAmountFormatted * Number(meta.fromPriceUsd);
   }
 
-  // Fetch quotes from all adapters
-  const quotePromises = allowedAdapters.map(async (adapter) => {
+  // Helper to fetch and process a single adapter quote
+  const fetchAdapterQuote = async (adapter) => {
+    const quoteStart = Date.now();
     try {
       // For adaptive mode, use historical success rate adjustment
       // For targetBps mode, use baseline slippage (actual slippage calculated after quote)
@@ -251,7 +263,6 @@ export async function getComparedQuotes({
       }
 
       // Wrap quote fetch with timeout to prevent hanging on unresponsive APIs
-      const quoteStart = Date.now();
       let priceCompleteTime = null;
       const quote = await withTimeout(
         getQuote({
@@ -270,31 +281,33 @@ export async function getComparedQuotes({
         adapter.name
       );
       const quoteEnd = Date.now();
+      const totalDuration = quoteEnd - quoteStart;
 
       // Handle timeout (returns null) or missing amountReturned
       if (!quote) {
-        // If price phase completed before timeout, log it separately
+        // If price phase completed before timeout, log it
         if (priceCompleteTime) {
-          logQuotePrice(adapter.name, priceCompleteTime - quoteStart);
+          logFetchPrice(adapter.name, priceCompleteTime - quoteStart, quoteStart);
         }
-        logQuoteTimeout(adapter.name, quoteEnd - quoteStart);
+        logFetchTimeout(adapter.name, totalDuration, quoteStart);
         return null;
       }
       const priceDuration = priceCompleteTime ? priceCompleteTime - quoteStart : null;
       const buildDuration = priceCompleteTime ? quoteEnd - priceCompleteTime : null;
-      if (priceDuration != null) logQuotePrice(adapter.name, priceDuration);
-      if (buildDuration != null) logQuoteBuild(adapter.name, buildDuration);
+      // Log with start times for correct elapsed time in timeline
+      if (priceDuration != null) logFetchPrice(adapter.name, priceDuration, quoteStart);
+      if (buildDuration != null) logFetchBuild(adapter.name, buildDuration, priceCompleteTime);
 
       // Validate required field - amountReturned must exist
       if (!quote.amountReturned) {
         if (logComparison) {
           console.warn(`[Quote] ${adapter.name} returned no amountReturned, skipping`);
         }
+        logFetchFail(adapter.name, totalDuration, 'no amountReturned', quoteStart);
         return null;
       }
 
       // For targetBps mode: check if quote meets minimum target
-      // Fix Low: Guard both meta.toDecimals and meta.fromDecimals
       if (slippageMethod === 'targetBps' && targetPrice !== null && meta.toDecimals && meta.fromDecimals) {
         // Convert quote output to human-readable number to compare with target price
         // quotePrice = output tokens per input token
@@ -336,8 +349,8 @@ export async function getComparedQuotes({
           // quotePrice = token0/token1 (output/input)
           // targetPrice = mean * (1 - bpsFactor) = max token1/token0 we're willing to pay
           // Convert to token0/token1: min we need to receive = 1/targetPrice
-          effectiveQuotePrice = 1 / quotePrice; // Convert to token1/token0 for logging (quotePrice validated above)
-          effectiveTargetPrice = 1 / targetPrice; // Min token0/token1 we need (targetPrice validated above)
+          effectiveQuotePrice = 1 / quotePrice; // Convert to token1/token0 for logging
+          effectiveTargetPrice = 1 / targetPrice; // Min token0/token1 we need
           meetTarget = quotePrice >= effectiveTargetPrice;
         } else if (swapDirection === 'TOKEN0_TO_TOKEN1') {
           // Swapping token0 → token1
@@ -387,18 +400,54 @@ export async function getComparedQuotes({
         quotedSlippage: adapterSlippage,
         historicalSlippage: historicalSlippage,
         estimatedGas,
-        gasCostWei
+        gasCostWei,
+        fetchDurationMs: totalDuration,
       };
     } catch (error) {
+      const totalDuration = Date.now() - quoteStart;
       if (logComparison) {
         console.warn(`[Quote] Failed to get quote from ${adapter.name}:`, error.message);
       }
+      logFetchFail(adapter.name, totalDuration, error.message, quoteStart);
       return null;
     }
-  });
+  };
 
-  const quoteResults = await Promise.all(quotePromises);
-  const validQuotes = quoteResults.filter(q => q !== null && q.amountReturned > 0n);
+  // Create quote entries for race to threshold
+  const quoteEntries = allowedAdapters.map(adapter => ({
+    adapter,
+    promise: fetchAdapterQuote(adapter),
+  }));
+
+  // State for tracking ranked quotes (shared with late arrival callback)
+  const rankedQuotes = [];
+
+  // Race to threshold - return early when MIN_QUOTES_THRESHOLD successful quotes received
+  const { ranked, pendingIndices } = await raceToThreshold(
+    quoteEntries,
+    Math.min(MIN_QUOTES_THRESHOLD, allowedAdapters.length),
+    {
+      onLateResult: ({ adapter, result }) => {
+        // Fire-and-forget: process late quote and log comparison
+        if (result && result.amountReturned > 0n) {
+          // Calculate net value for comparison
+          calculateSingleQuoteNetValue(result, meta, nativeTokenPriceUsd, toToken);
+
+          if (logComparison) {
+            logLateQuote(result, rankedQuotes, meta);
+          }
+        }
+      },
+      onLateError: ({ adapter, error }) => {
+        // Late error already logged by fetchAdapterQuote
+      },
+    }
+  );
+
+  // Extract valid quotes from ranked results
+  const validQuotes = ranked
+    .filter(r => r.result !== null && r.result.amountReturned > 0n)
+    .map(r => r.result);
 
   // For targetBps mode: if NO quotes meet target, abort trade
   if (slippageMethod === 'targetBps' && targetPrice !== null && validQuotes.length === 0) {
@@ -409,93 +458,27 @@ export async function getComparedQuotes({
     throw new Error('No valid quotes received from any adapter');
   }
 
-  // Calculate net values
-  const nativeTokenAddress = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
-  const isOutputNative = toToken.toLowerCase() === nativeTokenAddress.toLowerCase() ||
-                         (meta.toSymbol && (meta.toSymbol === 'ETH' || meta.toSymbol === 'WETH'));
-
-  validQuotes.forEach(q => {
-    // Adjust for historical slippage
-    let adjustedOutput = q.amountReturned;
-    if (q.historicalSlippage !== null && q.historicalSlippage > 0) {
-      const slippageFactor = BigInt(Math.floor((1 - q.historicalSlippage / 100) * 10000));
-      adjustedOutput = (q.amountReturned * slippageFactor) / 10000n;
-    }
-    q.expectedOutput = adjustedOutput;
-
-    // Calculate net value
-    if (nativeTokenPriceUsd && meta.toPriceUsd) {
-      const outputValueUsd = Number(ethers.formatUnits(q.expectedOutput, meta.toDecimals || 18)) * Number(meta.toPriceUsd);
-      const gasCostUsd = Number(ethers.formatUnits(q.gasCostWei, 18)) * nativeTokenPriceUsd;
-      q.outputValueUsd = outputValueUsd;
-      q.gasCostUsd = gasCostUsd;
-      q.netValueUsd = outputValueUsd - gasCostUsd;
-    } else if (isOutputNative) {
-      q.netValue = q.expectedOutput - q.gasCostWei;
-    } else {
-      q.netValue = q.expectedOutput;
-    }
-  });
+  // Calculate net values for all ranked quotes
+  validQuotes.forEach(q => calculateSingleQuoteNetValue(q, meta, nativeTokenPriceUsd, toToken));
 
   // Sort by net value (descending)
-  validQuotes.sort((a, b) => {
-    const aValue = a.netValueUsd !== undefined ? a.netValueUsd : Number(a.netValue);
-    const bValue = b.netValueUsd !== undefined ? b.netValueUsd : Number(b.netValue);
-    return bValue - aValue;
-  });
+  sortQuotesByNetValue(validQuotes);
+
+  // Store sorted quotes for late arrival comparison
+  rankedQuotes.push(...validQuotes);
 
   // Log comparison
   if (logComparison) {
-    logQuoteComparison(validQuotes, meta);
+    logQuoteComparison(validQuotes, meta, { pendingCount: pendingIndices.length });
   }
 
   return {
     quotes: validQuotes,
     gasPrice,
     nativeTokenPriceUsd,
-    amountInUsd
+    amountInUsd,
+    pendingCount: pendingIndices.length,
   };
-}
-
-/**
- * Log quote comparison table
- */
-function logQuoteComparison(quotes, meta) {
-  console.log(`\n[Swap] Quotes comparison (${quotes.length} received):`);
-  console.log('─'.repeat(95));
-
-  if (meta.toSymbol && meta.toDecimals) {
-    quotes.forEach((q, i) => {
-      const quotedAmount = ethers.formatUnits(q.amountReturned, meta.toDecimals);
-      const gasCostEth = ethers.formatUnits(q.gasCostWei, 18);
-
-      if (q.netValueUsd !== undefined) {
-        const rank = `${i + 1}.`.padStart(3);
-        const protocol = q.protocol.padEnd(10);
-        const quotedStr = `${Number(quotedAmount).toFixed(6)} ${meta.toSymbol}`.padEnd(18);
-        const outputUsd = `$${q.outputValueUsd.toFixed(2)}`.padStart(8);
-        const gasUsdStr = q.gasCostUsd < 0.01 ? q.gasCostUsd.toFixed(4) : q.gasCostUsd.toFixed(2);
-        const gasUsd = `$${gasUsdStr}`.padStart(8);
-        const netUsd = `$${q.netValueUsd.toFixed(2)}`.padStart(8);
-        let adjNote = '';
-        if (q.historicalSlippage !== null && q.historicalSlippage > 0) {
-          adjNote = ` [adj: -${q.historicalSlippage.toFixed(2)}%]`;
-        }
-        console.log(`  ${rank} ${protocol} → ${quotedStr} (${outputUsd}) - Gas: ${gasUsd} = Net: ${netUsd}${adjNote}`);
-      } else {
-        const outputStr = `${Number(quotedAmount).toFixed(6)} ${meta.toSymbol}`;
-        const gasStr = `${Number(gasCostEth).toFixed(6)} ETH`;
-        console.log(`  ${i + 1}. ${q.protocol.padEnd(10)} → ${outputStr.padEnd(20)} (gas: ${gasStr})`);
-      }
-    });
-  } else {
-    quotes.forEach((q, i) => {
-      const gasCostEth = ethers.formatUnits(q.gasCostWei, 18);
-      console.log(`  ${i + 1}. ${q.protocol.padEnd(10)} → ${q.amountReturned.toString().padEnd(25)} (gas: ${Number(gasCostEth).toFixed(6)} ETH)`);
-    });
-  }
-
-  console.log('─'.repeat(95) + '\n');
 }
 
 /**

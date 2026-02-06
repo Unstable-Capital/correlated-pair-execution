@@ -344,53 +344,90 @@ export function logBlockArrival(blockNumber) {
 }
 
 /**
- * Log completion of an aggregator's price/route request (request #1).
+ * Log an aggregator's price/route fetch (request #1).
  * @param {string} adapterName - Aggregator name
  * @param {number} durationMs - Time for the price request
+ * @param {number} startedAt - Timestamp when price fetch started (for elapsed time)
  */
-export function logQuotePrice(adapterName, durationMs) {
+export function logFetchPrice(adapterName, durationMs, startedAt) {
   if (!currentCycle) return;
-  const now = Date.now();
   cycleEvents.push({
-    type: 'QUOTE_PRICE',
+    type: 'FETCH_PRICE',
     name: adapterName,
-    timestamp: now,
-    elapsed: now - currentCycle.startTime,
+    timestamp: startedAt,
+    elapsed: startedAt - currentCycle.startTime,
     durationMs,
   });
 }
 
 /**
- * Log completion of an aggregator's build/assemble request (request #2).
+ * Log an aggregator's build/assemble fetch (request #2).
  * @param {string} adapterName - Aggregator name
  * @param {number} durationMs - Time for the build request
+ * @param {number} startedAt - Timestamp when build fetch started (for elapsed time)
  */
-export function logQuoteBuild(adapterName, durationMs) {
+export function logFetchBuild(adapterName, durationMs, startedAt) {
   if (!currentCycle) return;
-  const now = Date.now();
   cycleEvents.push({
-    type: 'QUOTE_BUILD',
+    type: 'FETCH_BUILD',
     name: adapterName,
-    timestamp: now,
-    elapsed: now - currentCycle.startTime,
+    timestamp: startedAt,
+    elapsed: startedAt - currentCycle.startTime,
     durationMs,
   });
 }
 
 /**
- * Log an aggregator quote timeout within the current cycle.
+ * Log an aggregator fetch timeout within the current cycle.
  * @param {string} adapterName - Aggregator name (e.g., 'kyberswap', 'paraswap', 'odos')
- * @param {number} durationMs - Time from quote request to timeout
+ * @param {number} durationMs - Time from fetch start to timeout
+ * @param {number} startedAt - Timestamp when fetch started (for elapsed time)
  */
-export function logQuoteTimeout(adapterName, durationMs) {
+export function logFetchTimeout(adapterName, durationMs, startedAt) {
+  if (!currentCycle) return;
+  cycleEvents.push({
+    type: 'FETCH_TIMEOUT',
+    name: adapterName,
+    timestamp: startedAt,
+    elapsed: startedAt - currentCycle.startTime,
+    durationMs,
+  });
+}
+
+/**
+ * Log a fetch failure (error, not timeout).
+ * @param {string} adapterName - Aggregator name
+ * @param {number} durationMs - Time until failure
+ * @param {string} [error] - Optional error message
+ * @param {number} startedAt - Timestamp when fetch started (for elapsed time)
+ */
+export function logFetchFail(adapterName, durationMs, error = null, startedAt = null) {
+  if (!currentCycle) return;
+  const timestamp = startedAt || Date.now();
+  cycleEvents.push({
+    type: 'FETCH_FAIL',
+    name: adapterName + (error ? `: ${error.slice(0, 50)}` : ''),
+    timestamp,
+    elapsed: timestamp - currentCycle.startTime,
+    durationMs,
+  });
+}
+
+/**
+ * Log quote fetch complete with ranking.
+ * @param {string[]} ranking - Array of adapter names in rank order (best first)
+ * @param {number} pending - Number of adapters still pending
+ */
+export function logQuoteFetchComplete(ranking, pending = 0) {
   if (!currentCycle) return;
   const now = Date.now();
+  const rankingStr = ranking.length > 0 ? ` [${ranking.join(', ')}]` : '';
+  const pendingStr = pending > 0 ? ` (+${pending} pending)` : '';
   cycleEvents.push({
-    type: 'QUOTE_TIMEOUT',
-    name: adapterName,
+    type: 'MILESTONE',
+    name: `QUOTE_FETCH_COMPLETE${rankingStr}${pendingStr}`,
     timestamp: now,
     elapsed: now - currentCycle.startTime,
-    durationMs,
   });
 }
 
@@ -457,7 +494,7 @@ export function printCycleAnalysis(cycleResult, printFn = null) {
   // Print events in chronological order
   for (const event of sortedEvents) {
     const elapsed = `${event.elapsed}ms`.padStart(10);
-    const hasDuration = event.type === 'RPC' || event.type === 'QUOTE_PRICE' || event.type === 'QUOTE_BUILD' || event.type === 'QUOTE_TIMEOUT';
+    const hasDuration = event.type === 'RPC' || event.type === 'FETCH_PRICE' || event.type === 'FETCH_BUILD' || event.type === 'FETCH_TIMEOUT' || event.type === 'FETCH_FAIL';
     const duration = hasDuration ? `${event.durationMs}ms`.padStart(10) : ''.padStart(10);
     const type = event.type.padEnd(14);
     print(`${elapsed} ${duration} ${type} ${event.name}`);
