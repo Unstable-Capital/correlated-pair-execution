@@ -2,12 +2,12 @@
  * Block-based aggregation strategy using last price per block.
  *
  * Groups swaps by block number and uses the last swap's midPrice as the block's price.
- * Implements soft finalization (1s after first swap) and hard finalization (on next block header).
+ * Implements soft finalization (100ms after first swap) and hard finalization (on next block header).
  *
  * Key characteristics:
  * - Uses blockNumber as the aggregation unit
  * - Takes lastMidPrice from the swap with highest logIndex in each block
- * - Soft finalization: 1s after first swap of block (for trading)
+ * - Soft finalization: 100ms after first swap of block (for trading)
  * - Hard finalization: when next block header arrives (for data reconciliation)
  * - Carries forward price for blocks without swaps
  * - Emits 'dataReady' events on finalization
@@ -18,7 +18,7 @@ import { AggregationStrategy } from './AggregationStrategy.js';
 import { avgBlockTimeMs, DEFAULT_BLOCK_TIME_MS } from '../../../config/chains.js';
 
 // Maximum debounce window in milliseconds
-const MAX_DEBOUNCE_MS = 1000;
+const MAX_DEBOUNCE_MS = 100;
 
 export class BlockLastPriceStrategy extends AggregationStrategy {
   /**

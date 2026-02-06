@@ -55,57 +55,57 @@ describe('BlockLastPriceStrategy', () => {
   describe('chain-aware timing', () => {
     it('uses default block time when chainId is not provided', () => {
       const s = new BlockLastPriceStrategy({ windowBlocks: 100 });
-      // Default is 2000ms, 50% = 1000ms (at cap)
-      assert.strictEqual(s.softFinalizationDelayMs, 1000);
-      assert.strictEqual(s.recommendedDebounceSecs, 1);
+      // Default is 2000ms, 50% = 1000ms, capped at 100ms
+      assert.strictEqual(s.softFinalizationDelayMs, 100);
+      assert.strictEqual(s.recommendedDebounceSecs, 0.1);
       s.stop();
     });
 
     it('uses default block time for unknown chainId', () => {
       const s = new BlockLastPriceStrategy({ windowBlocks: 100, chainId: 999999 });
-      // Default is 2000ms, 50% = 1000ms (at cap)
-      assert.strictEqual(s.softFinalizationDelayMs, 1000);
-      assert.strictEqual(s.recommendedDebounceSecs, 1);
+      // Default is 2000ms, 50% = 1000ms, capped at 100ms
+      assert.strictEqual(s.softFinalizationDelayMs, 100);
+      assert.strictEqual(s.recommendedDebounceSecs, 0.1);
       s.stop();
     });
 
-    it('calculates timing for Ethereum (12s blocks, capped at 1s)', () => {
+    it('calculates timing for Ethereum (12s blocks, capped at 100ms)', () => {
       const s = new BlockLastPriceStrategy({ windowBlocks: 100, chainId: chainId.ethereum });
-      // Ethereum is 12000ms, 50% = 6000ms, but capped at 1000ms
-      assert.strictEqual(s.softFinalizationDelayMs, 1000);
-      assert.strictEqual(s.recommendedDebounceSecs, 1);
+      // Ethereum is 12000ms, 50% = 6000ms, capped at 100ms
+      assert.strictEqual(s.softFinalizationDelayMs, 100);
+      assert.strictEqual(s.recommendedDebounceSecs, 0.1);
       s.stop();
     });
 
-    it('calculates timing for Base (2s blocks)', () => {
+    it('calculates timing for Base (2s blocks, capped at 100ms)', () => {
       const s = new BlockLastPriceStrategy({ windowBlocks: 100, chainId: chainId.base });
-      // Base is 2000ms, 50% = 1000ms (at cap)
-      assert.strictEqual(s.softFinalizationDelayMs, 1000);
-      assert.strictEqual(s.recommendedDebounceSecs, 1);
+      // Base is 2000ms, 50% = 1000ms, capped at 100ms
+      assert.strictEqual(s.softFinalizationDelayMs, 100);
+      assert.strictEqual(s.recommendedDebounceSecs, 0.1);
       s.stop();
     });
 
-    it('calculates timing for Arbitrum (250ms blocks)', () => {
+    it('calculates timing for Arbitrum (250ms blocks, capped at 100ms)', () => {
       const s = new BlockLastPriceStrategy({ windowBlocks: 100, chainId: chainId.arbitrum });
-      // Arbitrum is 250ms, 50% = 125ms
-      assert.strictEqual(s.softFinalizationDelayMs, 125);
-      assert.strictEqual(s.recommendedDebounceSecs, 0.125);
+      // Arbitrum is 250ms, 50% = 125ms, capped at 100ms
+      assert.strictEqual(s.softFinalizationDelayMs, 100);
+      assert.strictEqual(s.recommendedDebounceSecs, 0.1);
       s.stop();
     });
 
-    it('calculates timing for Polygon (2s blocks)', () => {
+    it('calculates timing for Polygon (2s blocks, capped at 100ms)', () => {
       const s = new BlockLastPriceStrategy({ windowBlocks: 100, chainId: chainId.polygon });
-      // Polygon is 2000ms, 50% = 1000ms (at cap)
-      assert.strictEqual(s.softFinalizationDelayMs, 1000);
-      assert.strictEqual(s.recommendedDebounceSecs, 1);
+      // Polygon is 2000ms, 50% = 1000ms, capped at 100ms
+      assert.strictEqual(s.softFinalizationDelayMs, 100);
+      assert.strictEqual(s.recommendedDebounceSecs, 0.1);
       s.stop();
     });
 
-    it('calculates timing for Fantom (1s blocks)', () => {
+    it('calculates timing for Fantom (1s blocks, capped at 100ms)', () => {
       const s = new BlockLastPriceStrategy({ windowBlocks: 100, chainId: chainId.fantom });
-      // Fantom is 1000ms, 50% = 500ms
-      assert.strictEqual(s.softFinalizationDelayMs, 500);
-      assert.strictEqual(s.recommendedDebounceSecs, 0.5);
+      // Fantom is 1000ms, 50% = 500ms, capped at 100ms
+      assert.strictEqual(s.softFinalizationDelayMs, 100);
+      assert.strictEqual(s.recommendedDebounceSecs, 0.1);
       s.stop();
     });
 
