@@ -42,13 +42,9 @@ export function approvalAddress() {
 	return '0x216b4b4ba9f3e719726886d34a177484278bfcae';
 }
 const nativeToken = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE';
-export async function getQuote(
-	chain,
-	from,
-	to,
-	amount,
-	{ fromToken, toToken, userAddress, slippage, amountOut, onPriceComplete }
-) {
+export async function getQuote(chain, from, to, amount, extra = {}) {
+	const { fromToken, toToken, userAddress, slippage, amountOut, onPriceComplete, getSlippage } = extra;
+
 	// ethereum = 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE
 	// amount should include decimals
 
@@ -65,6 +61,11 @@ export async function getQuote(
 
 	onPriceComplete?.();
 
+	// Allow caller to recalculate slippage based on quote (for targetBps mode)
+	const finalSlippage = getSlippage
+		? getSlippage({ amountReturned: data.priceRoute.destAmount })
+		: slippage;
+
 	const dataSwap =
 		userAddress !== zeroAddress
 			? await fetch(`https://apiv5.paraswap.io/transactions/${chainToId[chain]}?ignoreChecks=true`, {
@@ -74,7 +75,7 @@ export async function getQuote(
 						srcDecimals: data.priceRoute.srcDecimals,
 						destToken: data.priceRoute.destToken,
 						destDecimals: data.priceRoute.destDecimals,
-						slippage: slippage * 100,
+						slippage: finalSlippage * 100,
 						userAddress: userAddress,
 						partner: partner,
 						// partnerAddress: defillamaReferrerAddress,

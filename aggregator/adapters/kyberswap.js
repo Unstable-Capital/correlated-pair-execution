@@ -90,6 +90,11 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 	// Build transaction if user address provided
 	let tx = null;
 	if (extra.userAddress !== zeroAddress) {
+		// Allow caller to recalculate slippage based on quote (for targetBps mode)
+		const finalSlippage = extra.getSlippage
+			? extra.getSlippage({ amountReturned: quote.data.routeSummary.amountOut })
+			: extra.slippage;
+
 		const buildResponse = await fetch(
 			`https://aggregator-api.kyberswap.com/${chainToId[chain]}/api/v1/route/build`,
 			{
@@ -101,7 +106,7 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 					routeSummary: quote.data.routeSummary,
 					sender: extra.userAddress,
 					recipient: extra.userAddress,
-					slippageTolerance: +extra.slippage * 100,
+					slippageTolerance: +finalSlippage * 100,
 					source: clientId
 				})
 			}

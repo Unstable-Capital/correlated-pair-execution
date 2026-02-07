@@ -40,6 +40,77 @@ const SLIPPAGE_ADJUSTMENT = {
 const QUOTE_TIMEOUT_MS = 5000;
 
 /**
+ * Calculate slippage as the buffer between quote price and target price.
+ * Used both in the getSlippage callback (for KyberSwap/ParaSwap) and post-quote validation.
+ * @param {number} quotePrice - Quote price in output/input terms
+ * @param {number} effectiveTargetPrice - Target price in output/input terms (same units as quotePrice)
+ * @returns {number} - Slippage percentage, bounded by min/max
+ */
+function calculateSlippageFromPrices(quotePrice, effectiveTargetPrice) {
+  if (!Number.isFinite(quotePrice) || quotePrice <= 0) {
+    return SLIPPAGE_ADJUSTMENT.minSlippage;
+  }
+  const slippagePct = ((quotePrice - effectiveTargetPrice) / quotePrice) * 100;
+  return Math.max(
+    SLIPPAGE_ADJUSTMENT.minSlippage,
+    Math.min(SLIPPAGE_ADJUSTMENT.maxSlippage, slippagePct)
+  );
+}
+
+/**
+ * Calculate slippage based on quote output vs target price.
+ * Used as a callback for adapters that allow slippage to be set after getting the price quote.
+ * @param {Object} params
+ * @param {bigint} params.amountReturned - Quote output amount (raw, with decimals)
+ * @param {bigint} params.inputAmount - Input amount (raw, with decimals)
+ * @param {number} params.toDecimals - Output token decimals
+ * @param {number} params.fromDecimals - Input token decimals
+ * @param {number} params.targetPrice - Target price in token1/token0 terms
+ * @param {string} params.swapDirection - TradeDirection value
+ * @param {number} params.fallbackSlippage - Fallback slippage if calculation fails
+ * @returns {number} - Calculated slippage percentage, bounded by min/max
+ */
+function calculateSlippageFromQuote({
+  amountReturned,
+  inputAmount,
+  toDecimals,
+  fromDecimals,
+  targetPrice,
+  swapDirection,
+  fallbackSlippage,
+}) {
+  try {
+    const quoteOutputNum = Number(ethers.formatUnits(amountReturned, toDecimals));
+    const inputNum = Number(ethers.formatUnits(inputAmount, fromDecimals));
+
+    if (!Number.isFinite(inputNum) || inputNum <= 0) {
+      return fallbackSlippage;
+    }
+
+    const quotePrice = quoteOutputNum / inputNum;
+    if (!Number.isFinite(quotePrice) || quotePrice <= 0) {
+      return fallbackSlippage;
+    }
+
+    // Convert targetPrice to output/input terms based on swap direction
+    let effectiveTargetPrice;
+    if (swapDirection === TradeDirection.TOKEN1_TO_TOKEN0) {
+      // targetPrice is in token1/token0, quotePrice is token0/token1 (output/input)
+      // Convert: effectiveTargetPrice = 1/targetPrice
+      if (targetPrice <= 0) return fallbackSlippage;
+      effectiveTargetPrice = 1 / targetPrice;
+    } else {
+      // TOKEN0_TO_TOKEN1: quotePrice is token1/token0, same as targetPrice format
+      effectiveTargetPrice = targetPrice;
+    }
+
+    return calculateSlippageFromPrices(quotePrice, effectiveTargetPrice);
+  } catch {
+    return fallbackSlippage;
+  }
+}
+
+/**
  * Wrap a promise with a timeout. Returns null if timeout is reached.
  * @param {Promise} promise - The promise to wrap
  * @param {number} timeoutMs - Timeout in milliseconds
@@ -264,6 +335,31 @@ export async function getComparedQuotes({
 
       // Wrap quote fetch with timeout to prevent hanging on unresponsive APIs
       let priceCompleteTime = null;
+
+      // targetBps mode slippage calculation:
+      //
+      // KyberSwap & ParaSwap: Use getSlippage callback to calculate slippage AFTER getting
+      // the price quote but BEFORE building the tx. This sets on-chain slippage protection
+      // to the quote-to-target buffer (e.g., if quote is 0.5% better than target, slippage = 0.5%).
+      //
+      // Odos: Cannot use callback since slippage is locked in the first API call. Uses baseline
+      // slippage instead. On-chain protection is less precise but post-quote filtering still applies.
+      //
+      // Post-quote filtering (below): ALL adapters' quotes are checked against targetPrice.
+      // Quotes that don't meet target are rejected. This is the primary enforcement mechanism
+      // and catches any quotes that slip through (including Odos with baseline slippage).
+      const getSlippageCallback = (slippageMethod === 'targetBps' && targetPrice !== null && meta.toDecimals && meta.fromDecimals)
+        ? (priceQuote) => calculateSlippageFromQuote({
+            amountReturned: BigInt(priceQuote.amountReturned),
+            inputAmount: BigInt(amount),
+            toDecimals: meta.toDecimals,
+            fromDecimals: meta.fromDecimals,
+            targetPrice,
+            swapDirection: meta.swapDirection,
+            fallbackSlippage: adapterSlippage,
+          })
+        : null;
+
       const quote = await withTimeout(
         getQuote({
           protocol: adapter.name,
@@ -274,7 +370,8 @@ export async function getComparedQuotes({
           extra: {
             userAddress: userAddress,
             slippage: adapterSlippage.toString(),
-            onPriceComplete: () => { priceCompleteTime = Date.now(); }
+            onPriceComplete: () => { priceCompleteTime = Date.now(); },
+            getSlippage: getSlippageCallback,
           }
         }),
         QUOTE_TIMEOUT_MS,
@@ -307,7 +404,11 @@ export async function getComparedQuotes({
         return null;
       }
 
-      // For targetBps mode: check if quote meets minimum target
+      // Post-quote filtering for targetBps mode:
+      // This runs for ALL adapters (KyberSwap, ParaSwap, Odos) after fetching quotes.
+      // Quotes that don't meet targetPrice are rejected here. This is the primary enforcement.
+      // For KyberSwap/ParaSwap, slippage was already calculated via getSlippage callback above.
+      // For Odos, this is the only check since it uses baseline slippage.
       if (slippageMethod === 'targetBps' && targetPrice !== null && meta.toDecimals && meta.fromDecimals) {
         // Convert quote output to human-readable number to compare with target price
         // quotePrice = output tokens per input token
@@ -373,13 +474,10 @@ export async function getComparedQuotes({
           return null;
         }
 
-        // Calculate slippage as distance from target
-        // slippage = how much the quote exceeds target (buffer room)
-        const slippagePct = ((quotePrice - effectiveTargetPrice) / quotePrice) * 100;
-        adapterSlippage = Math.max(
-          SLIPPAGE_ADJUSTMENT.minSlippage,
-          Math.min(SLIPPAGE_ADJUSTMENT.maxSlippage, slippagePct)
-        );
+        // Calculate slippage as distance from target (quote-to-target buffer)
+        // For KyberSwap/ParaSwap this was already applied via getSlippage callback,
+        // but we recalculate here for logging and for Odos (which can't use the callback)
+        adapterSlippage = calculateSlippageFromPrices(quotePrice, effectiveTargetPrice);
 
         if (logComparison) {
           console.log(`[Quote] ${adapter.name}: effective price ${effectiveQuotePrice.toFixed(10)} (token1/token0), target ${targetPrice.toFixed(10)}, slippage ${adapterSlippage.toFixed(2)}%`);
