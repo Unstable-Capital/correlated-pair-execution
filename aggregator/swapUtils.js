@@ -1,7 +1,7 @@
 import { getQuote, swap } from './aggregatorFunctions.js';
 import { adapters } from './list.js';
 import { ethers } from 'ethers';
-import { logTrade, logFetchPrice, logFetchBuild, logFetchTimeout, logFetchFail } from '../services/logger.js';
+import { logTrade, logFetchPrice, logFetchBuild, logFetchTimeout, logFetchFail, logQuoteResult } from '../services/logger.js';
 import { erc20Abi, chainlinkAggregatorV3Abi } from '../config/abis/index.js';
 import { chainlinkEthUsdFeed } from '../config/addresses.js';
 import { getBaselineSlippage } from './slippageConfig.js';
@@ -219,6 +219,9 @@ export async function getComparedQuotes({
 
   // Calculate target price for targetBps mode
   let targetPrice = null;
+  // Determine swap direction from meta or action (needed for BPS calculation in fetchAdapterQuote)
+  const swapDirection = meta.swapDirection || actionToSwapDirection(action);
+
   if (slippageMethod === 'targetBps') {
     // Fix Medium: Warn if meanPrice is missing in targetBps mode
     if (meanPrice === null) {
@@ -229,9 +232,6 @@ export async function getComparedQuotes({
       if (executionSignalBpsDiff === null) {
         throw new Error('[Quote] executionSignalBpsDiff required for targetBps slippage method');
       }
-
-      // Determine swap direction from meta or action using shared utility
-      let swapDirection = meta.swapDirection || actionToSwapDirection(action);
 
       // Use shared calculateTargetPrice utility with full signal context
       const { targetPrice: calcTarget, effectiveBps, warning } = calculateTargetPrice({
@@ -437,7 +437,7 @@ export async function getComparedQuotes({
         let meetTarget = false;
         let effectiveQuotePrice; // In token1/token0 terms for logging
         let effectiveTargetPrice; // In output/input terms for comparison
-        const swapDirection = meta.swapDirection;
+        // swapDirection is already calculated in outer scope from meta.swapDirection || actionToSwapDirection(action)
 
         // Validate targetPrice before any potential division by it
         if (!Number.isFinite(targetPrice) || targetPrice <= 0) {
@@ -445,6 +445,9 @@ export async function getComparedQuotes({
           return null;
         }
 
+        // Calculate BPS from mean based on swap direction
+        // meanPrice is always in token1/token0 terms
+        let bpsFromMean;
         if (swapDirection === 'TOKEN1_TO_TOKEN0') {
           // Swapping token1 → token0
           // quotePrice = token0/token1 (output/input)
@@ -453,6 +456,10 @@ export async function getComparedQuotes({
           effectiveQuotePrice = 1 / quotePrice; // Convert to token1/token0 for logging
           effectiveTargetPrice = 1 / targetPrice; // Min token0/token1 we need
           meetTarget = quotePrice >= effectiveTargetPrice;
+          // BPS: deviation from mean in token1/token0 terms (same frame as target)
+          // Negative = price below mean (good for wanting low price)
+          // Positive = price above mean (bad for wanting low price)
+          bpsFromMean = meanPrice > 0 ? ((effectiveQuotePrice - meanPrice) / meanPrice) * 10000 : 0;
         } else if (swapDirection === 'TOKEN0_TO_TOKEN1') {
           // Swapping token0 → token1
           // quotePrice = token1/token0 (output/input), same as targetPrice format
@@ -460,12 +467,38 @@ export async function getComparedQuotes({
           effectiveQuotePrice = quotePrice;
           effectiveTargetPrice = targetPrice;
           meetTarget = quotePrice >= effectiveTargetPrice;
+          // BPS: direct comparison since both in token1/token0 terms
+          bpsFromMean = meanPrice > 0 ? ((quotePrice - meanPrice) / meanPrice) * 10000 : 0;
         } else {
           // No swap direction - use direct comparison
           effectiveQuotePrice = quotePrice;
           effectiveTargetPrice = targetPrice;
           meetTarget = quotePrice >= effectiveTargetPrice;
+          bpsFromMean = meanPrice > 0 ? ((quotePrice - meanPrice) / meanPrice) * 10000 : 0;
         }
+
+        // Compute direction-aware display values for target breakdown
+        // baseBps: signed threshold in token1/token0 terms
+        // adjustBps: signed adjustment for execution tolerance
+        const isMeanRevertSignalType = signal && ['TOKEN0_MEAN_REVERT', 'TOKEN1_MEAN_REVERT'].includes(signal);
+        const wantsHighPrice = signal && ['TOKEN1_BUY', 'TOKEN0_MEAN_REVERT'].includes(signal);
+
+        let displayBaseBps;
+        if (isMeanRevertSignalType) {
+          displayBaseBps = 0; // Mean revert baseline is the mean
+        } else if (wantsHighPrice) {
+          displayBaseBps = signalBps; // TOKEN1_BUY: signal at +signalBps
+        } else {
+          displayBaseBps = -signalBps; // TOKEN0_BUY: signal at -signalBps
+        }
+
+        // For "want high price" signals, worse = lower price, so adjustment = execDiff
+        // For "want low price" signals, worse = higher price, so adjustment = -execDiff
+        const displayAdjustBps = wantsHighPrice ? executionSignalBpsDiff : -executionSignalBpsDiff;
+
+        // Log quote result for cycle analysis
+        // wantsHighPrice: true = price should be >= target, false = price should be <= target
+        logQuoteResult(adapter.name, effectiveQuotePrice, bpsFromMean, displayBaseBps, displayAdjustBps, wantsHighPrice, meetTarget);
 
         if (!meetTarget) {
           if (logComparison) {

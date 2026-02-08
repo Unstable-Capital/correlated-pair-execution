@@ -76,7 +76,8 @@ export class Executor extends EventEmitter {
     // Production path is unaffected: all checks gate on this.paused or this.armedSignal,
     // both of which are false/null when manualSignal is not enabled.
     // ─────────────────────────────────────────────────────────────────────
-    this.armedSignal = null;         // { signal, armed } or null
+    this.armedSignal = null;         // { signal, armed } or null (signal can be null for computed)
+
     this.swapSubscription = null;    // { pool, provider } set by pairInitializer
 
     // LidoFetcher (optional, required if requireLido=true)
@@ -299,16 +300,20 @@ export class Executor extends EventEmitter {
 
   /**
    * Arm a signal to trigger on the next block (for manual signal mode).
-   * The pipeline will run with this forced signal when the next newBlock arrives.
-   * @param {string} signal - Signal to arm (TOKEN0_BUY, TOKEN1_BUY, etc.)
+   * The pipeline will run with this signal when the next newBlock arrives.
+   * @param {string|null} signal - Signal to arm, or null for computed signal
    */
-  armSignal(signal) {
+  armSignal(signal = null) {
     if (!this.paused) {
       console.warn('[Executor] armSignal only works in manual signal mode (paused)');
       return;
     }
     this.armedSignal = { signal, armed: true };
-    console.log(`[Executor] Armed signal: ${signal} - will trigger on next block`);
+    if (signal) {
+      console.log(`[Executor] Armed signal: ${signal} - will trigger on next block`);
+    } else {
+      console.log(`[Executor] Armed for computed signal - will trigger on next block`);
+    }
   }
 
   /**
@@ -321,7 +326,7 @@ export class Executor extends EventEmitter {
 
   /**
    * Get current threshold info without executing any action.
-   * Useful for REPL display of signal state.
+   * Useful for REPL display of signal state. Uses effective config (with overrides).
    * @returns {Object|null} Threshold info including computed signal
    */
   getThresholdInfo() {

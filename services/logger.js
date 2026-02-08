@@ -383,10 +383,12 @@ export function logFetchBuild(adapterName, durationMs, startedAt) {
  * @param {string} adapterName - Aggregator name
  * @param {number} quotePrice - Quote price for display (in token1/token0 terms)
  * @param {number} bpsFromMean - Pre-calculated BPS from mean (handles direction)
- * @param {number|null} targetBps - Target BPS (executionSignalBpsDiff), null if not in targetBps mode
+ * @param {number} displayBaseBps - Signed base BPS for display (signal threshold, direction-aware)
+ * @param {number|null} displayAdjustBps - Signed adjustment BPS for display (execution tolerance), null if not in targetBps mode
+ * @param {boolean} wantsHighPrice - True if price should be >= target, false if <= target
  * @param {boolean} meetsTarget - Whether quote meets the target
  */
-export function logQuoteResult(adapterName, quotePrice, bpsFromMean, targetBps, meetsTarget) {
+export function logQuoteResult(adapterName, quotePrice, bpsFromMean, displayBaseBps, displayAdjustBps, wantsHighPrice, meetsTarget) {
   if (!currentCycle) return;
   cycleEvents.push({
     type: 'FETCH_COMPLETE',
@@ -395,7 +397,9 @@ export function logQuoteResult(adapterName, quotePrice, bpsFromMean, targetBps, 
     elapsed: Date.now() - currentCycle.startTime,
     quotePrice,
     bpsFromMean,
-    targetBps,
+    displayBaseBps,
+    displayAdjustBps,
+    wantsHighPrice,
     meetsTarget,
   });
 }
@@ -525,11 +529,22 @@ export function printCycleAnalysis(cycleResult, printFn = null) {
     if (event.type === 'FETCH_COMPLETE') {
       const bpsSign = event.bpsFromMean >= 0 ? '+' : '';
       const bpsStr = `${bpsSign}${event.bpsFromMean.toFixed(2)}bps`;
-      const targetStr = event.targetBps != null
-        ? (event.meetsTarget ? 'meets target' : 'below target ❌')
-        : '';
       const priceStr = event.quotePrice.toFixed(10);
-      print(`${elapsed} ${duration} ${type} ${event.name}: ${priceStr} (${bpsStr}${targetStr ? ', ' + targetStr : ''})`);
+
+      // Build target breakdown string: "target >= Xbps = baseBps + adjustBps"
+      // wantsHighPrice: true = price >= target, false = price <= target
+      let targetStr = '';
+      if (event.displayAdjustBps != null) {
+        const baseBps = event.displayBaseBps ?? 0;
+        const adjustBps = event.displayAdjustBps;
+        const totalTarget = baseBps + adjustBps;
+        const compareOp = event.wantsHighPrice ? '>=' : '<=';
+        const adjustSign = adjustBps >= 0 ? '+' : '';
+        const resultStr = event.meetsTarget ? '✓' : '❌';
+        targetStr = `, target ${compareOp} ${totalTarget}bps = ${baseBps}bps ${adjustSign}${adjustBps}bps ${resultStr}`;
+      }
+
+      print(`${elapsed} ${duration} ${type} ${event.name}: ${priceStr} (${bpsStr}${targetStr})`);
     } else {
       print(`${elapsed} ${duration} ${type} ${event.name}`);
     }

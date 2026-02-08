@@ -424,55 +424,10 @@ Examples:
       return;
     }
 
-    // Handle 'set' subcommand (for threshold overrides)
-    if (subcommand === 'set') {
-      const param = args[1]?.toLowerCase();
-      const value = args[2];
-
-      if (!param || value === undefined) {
-        const overrides = pair.executor?.getThresholdOverrides?.();
-        if (overrides) {
-          print(`\n[REPL] Current overrides: signalBps=${overrides.signalBps ?? '(none)'}, executionSignalBpsDiff=${overrides.executionSignalBpsDiff ?? '(none)'}`);
-        } else {
-          print(`\n[REPL] No overrides set (using config values)`);
-        }
-        print(`\n       Usage: signal set <param> <value>`);
-        print(`       Params: signalBps, execDiff (executionSignalBpsDiff)`);
-        print(`       Example: signal set signalBps 3`);
-        print(`                signal set execDiff -5`);
-        return;
-      }
-
-      const numValue = parseFloat(value);
-      if (!Number.isFinite(numValue)) {
-        print(`\n[REPL] Invalid value: ${value} (must be a number)`);
-        return;
-      }
-
-      if (param === 'signalbps') {
-        pair.executor.setThresholdOverrides({ signalBps: numValue });
-        print(`\n[REPL] Set signalBps override: ${numValue}`);
-      } else if (param === 'execdiff' || param === 'executionsignalbpsdiff') {
-        pair.executor.setThresholdOverrides({ executionSignalBpsDiff: numValue });
-        print(`\n[REPL] Set executionSignalBpsDiff override: ${numValue}`);
-      } else {
-        print(`\n[REPL] Unknown param: ${param}`);
-        print(`       Valid params: signalBps, execDiff`);
-      }
-      return;
-    }
-
-    // Handle 'clear' subcommand (clear threshold overrides)
-    if (subcommand === 'clear') {
-      pair.executor.clearThresholdOverrides?.();
-      print(`\n[REPL] Threshold overrides cleared`);
-      return;
-    }
-
     if (subcommand !== 'run') {
       if (args.length > 0) {
         print(`\n[REPL] Unknown subcommand: ${args[0]}`);
-        print('       Usage: signal run [SIGNAL] | signal arm [SIGNAL] | signal set <param> <value> | signal clear');
+        print('       Usage: signal | signal run [SIGNAL] | signal arm [SIGNAL]');
       }
       return;
     }
@@ -542,26 +497,14 @@ Examples:
     print('─'.repeat(60));
 
     // Show threshold method and config at top
-    const overrides = pair.executor?.getThresholdOverrides?.();
-    const effectiveSignalBps = overrides?.signalBps ?? cfg.signalBps;
-    const effectiveExecDiff = overrides?.executionSignalBpsDiff ?? cfg.executionSignalBpsDiff;
-
     if (method === 'bps') {
-      let bpsDisplay = `signalBps=${effectiveSignalBps}`;
-      if (overrides?.signalBps != null) {
-        bpsDisplay += ` (override, was ${cfg.signalBps})`;
-      }
-      print(`  Threshold Method: BPS (${bpsDisplay})`);
+      print(`  Threshold Method: BPS (signalBps=${cfg.signalBps})`);
     } else {
       print(`  Threshold Method: Percentile (high=${cfg.highPercentile}%, low=${cfg.lowPercentile}%)`);
     }
 
     // Show executionSignalBpsDiff
-    let execDiffDisplay = `executionSignalBpsDiff=${effectiveExecDiff}`;
-    if (overrides?.executionSignalBpsDiff != null) {
-      execDiffDisplay += ` (override, was ${cfg.executionSignalBpsDiff})`;
-    }
-    print(`  Execution: ${execDiffDisplay}`);
+    print(`  Execution: executionSignalBpsDiff=${cfg.executionSignalBpsDiff}`);
     print('');
 
     if (!info) {
@@ -597,7 +540,7 @@ Examples:
         ? ((currentValue - thresholds.mu) / thresholds.mu) * 10000
         : 0;
       const bpsSign = currentBpsDiff >= 0 ? '+' : '';
-      print(`    BPS from Mean: ${bpsSign}${currentBpsDiff.toFixed(1)} bps`);
+      print(`    BPS from Mean: ${bpsSign}${currentBpsDiff.toFixed(2)} bps`);
     } else {
       // Show percentile in percentile mode
       if (currentValuePercentile != null) {

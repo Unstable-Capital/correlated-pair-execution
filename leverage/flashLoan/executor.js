@@ -171,7 +171,7 @@ export class FlashLoanExecutor {
       signal,
       action,
     });
-    const ranking = quoteResult.quotes.map(q => q.protocol);
+    const ranking = quoteResult.all.map(q => q.protocol);
     logQuoteFetchComplete(ranking, quoteResult.pendingCount);
 
     const swapParams = getContractSwapParams(quoteResult.best);
@@ -385,7 +385,7 @@ export class FlashLoanExecutor {
       signal,
       action,
     });
-    const ranking = quoteResult.quotes.map(q => q.protocol);
+    const ranking = quoteResult.all.map(q => q.protocol);
     logQuoteFetchComplete(ranking, quoteResult.pendingCount);
 
     const swapParams = getContractSwapParams(quoteResult.best);
@@ -604,7 +604,7 @@ export class FlashLoanExecutor {
       signal,
       action,
     });
-    const ranking = quoteResult.quotes.map(q => q.protocol);
+    const ranking = quoteResult.all.map(q => q.protocol);
     logQuoteFetchComplete(ranking, quoteResult.pendingCount);
 
     const swapParams = getContractSwapParams(quoteResult.best);
@@ -794,7 +794,7 @@ export class FlashLoanExecutor {
       signal,
       action,
     });
-    const ranking = quoteResult.quotes.map(q => q.protocol);
+    const ranking = quoteResult.all.map(q => q.protocol);
     logQuoteFetchComplete(ranking, quoteResult.pendingCount);
 
     const swapParams = getContractSwapParams(quoteResult.best);

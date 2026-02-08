@@ -76,7 +76,7 @@ export async function getOptimizedQuote({
   console.log(`[FlashLoan Quote] Getting optimized quote for ${amount} wei ${fromToken} → ${toToken} on ${chain}${slippageMethod === 'targetBps' ? ` (targetBps mode)` : ''}`);
 
   // Use shared quote comparison logic
-  const { quotes, gasPrice, nativeTokenPriceUsd } = await getComparedQuotes({
+  const { quotes, gasPrice, nativeTokenPriceUsd, pendingCount } = await getComparedQuotes({
     chain,
     fromToken,
     toToken,
@@ -153,6 +153,7 @@ export async function getOptimizedQuote({
   return {
     best: flashLoanQuotes[0],
     all: flashLoanQuotes,
+    pendingCount: pendingCount ?? 0,
     meta: {
       chain,
       fromToken,
