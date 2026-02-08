@@ -389,15 +389,14 @@ Examples:
 
     // Handle 'arm' subcommand (for manual signal mode)
     if (subcommand === 'arm') {
-      const signalToArm = args[1]?.toUpperCase();
-      if (!signalToArm) {
-        print(`\n[REPL] Usage: signal arm <SIGNAL>`);
-        print(`       Signals: ${VALID_SIGNALS.join(', ')}`);
-        return;
-      }
-      if (!VALID_SIGNALS.includes(signalToArm)) {
-        print(`\n[REPL] Invalid signal: ${signalToArm}`);
+      const signalArg = args[1]?.toUpperCase();
+      // Allow arm without signal (uses computed signal)
+      const signalToArm = signalArg && VALID_SIGNALS.includes(signalArg) ? signalArg : null;
+
+      if (signalArg && !signalToArm) {
+        print(`\n[REPL] Invalid signal: ${signalArg}`);
         print(`       Valid signals: ${VALID_SIGNALS.join(', ')}`);
+        print(`       Or omit signal to use computed signal`);
         return;
       }
       if (!pair.executor?.armSignal) {
@@ -417,14 +416,63 @@ Examples:
         }
       });
       pair.executor.armSignal(signalToArm);
-      print(`\n[REPL] Armed signal: ${signalToArm} - will trigger on next block`);
+      if (signalToArm) {
+        print(`\n[REPL] Armed signal: ${signalToArm} - will trigger on next block`);
+      } else {
+        print(`\n[REPL] Armed for computed signal - will trigger on next block`);
+      }
+      return;
+    }
+
+    // Handle 'set' subcommand (for threshold overrides)
+    if (subcommand === 'set') {
+      const param = args[1]?.toLowerCase();
+      const value = args[2];
+
+      if (!param || value === undefined) {
+        const overrides = pair.executor?.getThresholdOverrides?.();
+        if (overrides) {
+          print(`\n[REPL] Current overrides: signalBps=${overrides.signalBps ?? '(none)'}, executionSignalBpsDiff=${overrides.executionSignalBpsDiff ?? '(none)'}`);
+        } else {
+          print(`\n[REPL] No overrides set (using config values)`);
+        }
+        print(`\n       Usage: signal set <param> <value>`);
+        print(`       Params: signalBps, execDiff (executionSignalBpsDiff)`);
+        print(`       Example: signal set signalBps 3`);
+        print(`                signal set execDiff -5`);
+        return;
+      }
+
+      const numValue = parseFloat(value);
+      if (!Number.isFinite(numValue)) {
+        print(`\n[REPL] Invalid value: ${value} (must be a number)`);
+        return;
+      }
+
+      if (param === 'signalbps') {
+        pair.executor.setThresholdOverrides({ signalBps: numValue });
+        print(`\n[REPL] Set signalBps override: ${numValue}`);
+      } else if (param === 'execdiff' || param === 'executionsignalbpsdiff') {
+        pair.executor.setThresholdOverrides({ executionSignalBpsDiff: numValue });
+        print(`\n[REPL] Set executionSignalBpsDiff override: ${numValue}`);
+      } else {
+        print(`\n[REPL] Unknown param: ${param}`);
+        print(`       Valid params: signalBps, execDiff`);
+      }
+      return;
+    }
+
+    // Handle 'clear' subcommand (clear threshold overrides)
+    if (subcommand === 'clear') {
+      pair.executor.clearThresholdOverrides?.();
+      print(`\n[REPL] Threshold overrides cleared`);
       return;
     }
 
     if (subcommand !== 'run') {
       if (args.length > 0) {
         print(`\n[REPL] Unknown subcommand: ${args[0]}`);
-        print('       Usage: signal run [SIGNAL] | signal arm <SIGNAL>');
+        print('       Usage: signal run [SIGNAL] | signal arm [SIGNAL] | signal set <param> <value> | signal clear');
       }
       return;
     }
@@ -494,11 +542,26 @@ Examples:
     print('─'.repeat(60));
 
     // Show threshold method and config at top
+    const overrides = pair.executor?.getThresholdOverrides?.();
+    const effectiveSignalBps = overrides?.signalBps ?? cfg.signalBps;
+    const effectiveExecDiff = overrides?.executionSignalBpsDiff ?? cfg.executionSignalBpsDiff;
+
     if (method === 'bps') {
-      print(`  Threshold Method: BPS (signalBps=${cfg.signalBps})`);
+      let bpsDisplay = `signalBps=${effectiveSignalBps}`;
+      if (overrides?.signalBps != null) {
+        bpsDisplay += ` (override, was ${cfg.signalBps})`;
+      }
+      print(`  Threshold Method: BPS (${bpsDisplay})`);
     } else {
       print(`  Threshold Method: Percentile (high=${cfg.highPercentile}%, low=${cfg.lowPercentile}%)`);
     }
+
+    // Show executionSignalBpsDiff
+    let execDiffDisplay = `executionSignalBpsDiff=${effectiveExecDiff}`;
+    if (overrides?.executionSignalBpsDiff != null) {
+      execDiffDisplay += ` (override, was ${cfg.executionSignalBpsDiff})`;
+    }
+    print(`  Execution: ${execDiffDisplay}`);
     print('');
 
     if (!info) {
@@ -1675,7 +1738,7 @@ Examples:
         id: targetProvider.id,
         tradingLtv,
         targetLtv,
-        liquidityToTargetUsage: 0, // Would need to recalculate
+        totalLiquidity: 0, // Would need to recalculate
       };
     } else {
       // Get earning stats

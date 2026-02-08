@@ -18,14 +18,14 @@ const BEST_MARKETS = {
   bestBorrow: {
     token0: {
       id: "morpho:base:0x6aa81f51dfc955df598e18006deae56ce907ac02b0b5358705f1a28fcea23cc0:token1->token0",
-      liquidityToTargetUsage: 132460.59461316434,
+      totalLiquidity: 132460.59461316434,
       fullyLeveragedLiquidityRequired: 20195.773569975696,
       tradingLtv: 0.950525,
       targetLtv: 0.8843319487095402,
     },
     token1: {
       id: "aave:base:WETH:wstETH",
-      liquidityToTargetUsage: 76045302.0723258,
+      totalLiquidity: 76045302.0723258,
       fullyLeveragedLiquidityRequired: 8949.377006168026,
       tradingLtv: 0.749,
       targetLtv: 0.7389755989123651,

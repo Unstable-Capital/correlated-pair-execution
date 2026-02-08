@@ -179,8 +179,8 @@ export class LendingBehavior {
     throw new Error("repay must be implemented");
   }
 
-  calculateliquidityToTargetUsage() {
-    throw new Error("calculateliquidityToTargetUsage must be implemented");
+  calculateTotalLiquidity() {
+    throw new Error("calculateTotalLiquidity must be implemented");
   }
 
   getTargetLtv() {

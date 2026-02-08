@@ -45,12 +45,14 @@ export class AaveProvider extends BaseProvider {
     });
   }
 
-  calculateliquidityToTargetUsage(tokenKey, tokenUsdPrice) {
+  calculateTotalLiquidity(tokenKey, tokenUsdPrice) {
     const tokenInfo = this.tokenData[tokenKey];
-    const usageRatio = tokenInfo.optimalUsageRatio;
     const supply = tokenInfo.totalSupply;
     const borrow = tokenInfo.totalBorrow;
-    const available = supply * usageRatio - borrow;
+    // For liquidity to target (before interest rate kink), use:
+    // const usageRatio = tokenInfo.optimalUsageRatio;
+    // const available = supply * usageRatio - borrow;
+    const available = supply - borrow;
     const price = Number(tokenUsdPrice);
     return available * price;
   }

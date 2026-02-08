@@ -685,7 +685,12 @@ export class LendingProviderManager extends ILendingProviderManager {
       // When borrowing borrowToken, the collateral is the opposite token
       const collateralToken = borrowToken === "token0" ? "token1" : "token0";
       const candidates = [];
-      const collateralUsdPrice = Number(positionData[`${collateralToken}UsdPrice`]);
+      const borrowTokenUsdPrice = Number(positionData[`${borrowToken}UsdPrice`]);
+
+      // Validate borrow token price before calculations
+      if (!Number.isFinite(borrowTokenUsdPrice) || borrowTokenUsdPrice <= 0) {
+        throw new Error(`[Borrow Provider] Invalid ${borrowToken} USD price: ${borrowTokenUsdPrice}`);
+      }
 
       for (const provider of Object.values(this.providerMap)) {
         if (provider instanceof MorphoEarningProvider) {
@@ -700,23 +705,30 @@ export class LendingProviderManager extends ILendingProviderManager {
         const targetLtv = provider.getTargetLtv(collateralToken);
         const tradingLtv = provider.getTradingLtv(collateralToken);
 
-        const liquidityToTargetUsage = provider.calculateliquidityToTargetUsage(collateralToken, collateralUsdPrice);
+        // Validate targetLtv to prevent division by zero
+        if (!Number.isFinite(targetLtv) || targetLtv >= 1) {
+          console.warn(`[Borrow Provider] Invalid targetLtv=${targetLtv} for ${provider.id}, skipping`);
+          continue;
+        }
+
+        // Check borrow token's total liquidity (supply - borrow)
+        const totalLiquidity = provider.calculateTotalLiquidity(borrowToken, borrowTokenUsdPrice);
 
         const leverageRatio = 1 / (1 - targetLtv);
         const fullyLeveragedLiquidityRequired = netUsd * leverageRatio;
 
-        // Filter step 1: Only consider markets where available liquidity before reaching the kink in interest curve is greater than liquidity required
-        if (liquidityToTargetUsage > fullyLeveragedLiquidityRequired) {
-          console.log(`[Borrow Provider] Candidate for borrowing ${borrowToken} on provider ${provider.id}: liquidityToTargetUsage=${liquidityToTargetUsage}, fullyLeveragedLiquidityRequired=${fullyLeveragedLiquidityRequired}, targetLtv=${targetLtv}, tradingLtv=${tradingLtv}`);
+        // Filter step 1: Hard filter - total liquidity must exceed fully leveraged requirement
+        if (totalLiquidity > fullyLeveragedLiquidityRequired) {
+          console.log(`[Borrow Provider] Candidate for borrowing ${borrowToken} on provider ${provider.id}: totalLiquidity=${totalLiquidity}, fullyLeveragedLiquidityRequired=${fullyLeveragedLiquidityRequired}, targetLtv=${targetLtv}, tradingLtv=${tradingLtv}`);
           candidates.push({
             provider,
-            liquidityToTargetUsage,
+            totalLiquidity,
             fullyLeveragedLiquidityRequired,
             targetLtv,
             tradingLtv,
           });
         } else {
-          console.log(`[Borrow Provider] Rejected for borrowing ${borrowToken} on provider ${provider.id}: insufficient liquidity (liquidityToTargetUsage=${liquidityToTargetUsage}, fullyLeveragedLiquidityRequired=${fullyLeveragedLiquidityRequired})`);
+          console.log(`[Borrow Provider] Rejected for borrowing ${borrowToken} on provider ${provider.id}: insufficient liquidity (totalLiquidity=${totalLiquidity}, fullyLeveragedLiquidityRequired=${fullyLeveragedLiquidityRequired})`);
         }
       }
 
@@ -727,20 +739,20 @@ export class LendingProviderManager extends ILendingProviderManager {
       }
 
       candidates.forEach((c) => {
-        console.log(`[Borrow Provider] Post-filter candidate for borrowing ${borrowToken} on provider ${c.provider.id}: liquidityToTargetUsage=${c.liquidityToTargetUsage}, fullyLeveragedLiquidityRequired=${c.fullyLeveragedLiquidityRequired}, targetLtv=${c.targetLtv}, tradingLtv=${c.tradingLtv}`);
+        console.log(`[Borrow Provider] Post-filter candidate for borrowing ${borrowToken} on provider ${c.provider.id}: totalLiquidity=${c.totalLiquidity}, fullyLeveragedLiquidityRequired=${c.fullyLeveragedLiquidityRequired}, targetLtv=${c.targetLtv}, tradingLtv=${c.tradingLtv}`);
       });
 
-      // Filter step 2: Select the market(s) with the highest trading LTV
+      // Rank step 1: Select the market(s) with the highest trading LTV
       const maxLtv = Math.max(...candidates.map((c) => c.tradingLtv));
       const topByLtv = candidates.filter((c) => c.tradingLtv === maxLtv);
 
-      // Filter step 3: From these, select the one with the highest liquidity to target usage
-      const maxLiquidity = Math.max(...topByLtv.map((c) => c.liquidityToTargetUsage));
-      const bestCandidate = topByLtv.find((c) => c.liquidityToTargetUsage === maxLiquidity);
+      // Rank step 2: From these, select the one with the highest total liquidity
+      const maxLiquidity = Math.max(...topByLtv.map((c) => c.totalLiquidity));
+      const bestCandidate = topByLtv.find((c) => c.totalLiquidity === maxLiquidity);
 
       bestProviders[borrowToken] = {
         id: bestCandidate.provider.id,
-        liquidityToTargetUsage: bestCandidate.liquidityToTargetUsage,
+        totalLiquidity: bestCandidate.totalLiquidity,
         fullyLeveragedLiquidityRequired: bestCandidate.fullyLeveragedLiquidityRequired,
         tradingLtv: bestCandidate.tradingLtv,
         targetLtv: bestCandidate.targetLtv,

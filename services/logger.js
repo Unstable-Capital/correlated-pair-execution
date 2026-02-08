@@ -378,6 +378,29 @@ export function logFetchBuild(adapterName, durationMs, startedAt) {
 }
 
 /**
+ * Log aggregator quote result with price and BPS from mean.
+ * Called after quote validation in getComparedQuotes.
+ * @param {string} adapterName - Aggregator name
+ * @param {number} quotePrice - Quote price for display (in token1/token0 terms)
+ * @param {number} bpsFromMean - Pre-calculated BPS from mean (handles direction)
+ * @param {number|null} targetBps - Target BPS (executionSignalBpsDiff), null if not in targetBps mode
+ * @param {boolean} meetsTarget - Whether quote meets the target
+ */
+export function logQuoteResult(adapterName, quotePrice, bpsFromMean, targetBps, meetsTarget) {
+  if (!currentCycle) return;
+  cycleEvents.push({
+    type: 'FETCH_COMPLETE',
+    name: adapterName,
+    timestamp: Date.now(),
+    elapsed: Date.now() - currentCycle.startTime,
+    quotePrice,
+    bpsFromMean,
+    targetBps,
+    meetsTarget,
+  });
+}
+
+/**
  * Log an aggregator fetch timeout within the current cycle.
  * @param {string} adapterName - Aggregator name (e.g., 'kyberswap', 'paraswap', 'odos')
  * @param {number} durationMs - Time from fetch start to timeout
@@ -497,7 +520,19 @@ export function printCycleAnalysis(cycleResult, printFn = null) {
     const hasDuration = event.type === 'RPC' || event.type === 'FETCH_PRICE' || event.type === 'FETCH_BUILD' || event.type === 'FETCH_TIMEOUT' || event.type === 'FETCH_FAIL';
     const duration = hasDuration ? `${event.durationMs}ms`.padStart(10) : ''.padStart(10);
     const type = event.type.padEnd(14);
-    print(`${elapsed} ${duration} ${type} ${event.name}`);
+
+    // Special formatting for FETCH_COMPLETE events
+    if (event.type === 'FETCH_COMPLETE') {
+      const bpsSign = event.bpsFromMean >= 0 ? '+' : '';
+      const bpsStr = `${bpsSign}${event.bpsFromMean.toFixed(2)}bps`;
+      const targetStr = event.targetBps != null
+        ? (event.meetsTarget ? 'meets target' : 'below target ❌')
+        : '';
+      const priceStr = event.quotePrice.toFixed(10);
+      print(`${elapsed} ${duration} ${type} ${event.name}: ${priceStr} (${bpsStr}${targetStr ? ', ' + targetStr : ''})`);
+    } else {
+      print(`${elapsed} ${duration} ${type} ${event.name}`);
+    }
   }
 
   print('-'.repeat(100));

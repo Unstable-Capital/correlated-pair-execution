@@ -467,17 +467,20 @@ export class MorphoLendingProvider extends BaseProvider {
     };
   }
 
-  calculateliquidityToTargetUsage(tokenKey, tokenUsdPrice) {
-    // tokenKey is the collateral token for lending market selection
-    if (this.collateralSlot !== tokenKey) return null; // Morpho market is one way
+  calculateTotalLiquidity(tokenKey, tokenUsdPrice) {
+    // tokenKey is the borrow token - check if this market supports borrowing it
+    const loanSlot = this.collateralSlot === 'token0' ? 'token1' : 'token0';
+    if (loanSlot !== tokenKey) return null; // Morpho market is one way
     const supply = Number(
       ethers.formatUnits(this.marketMetrics.totalSupplyAssets, this.marketMetrics.loanDecimals)
     );
     const borrow = Number(
       ethers.formatUnits(this.marketMetrics.totalBorrowAssets, this.marketMetrics.loanDecimals)
     );
-    const targetLtv = 0.9; // This is hardcoded as it's true for all vaults
-    const available = supply * targetLtv - borrow;
+    // For liquidity to target (before interest rate kink), use:
+    // const targetUtilization = 0.9;
+    // const available = supply * targetUtilization - borrow;
+    const available = supply - borrow;
     const price = Number(tokenUsdPrice);
     return available * price;
   }
