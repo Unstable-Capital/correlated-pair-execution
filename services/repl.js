@@ -2035,7 +2035,7 @@ Examples:
 
     // Derive action from signal (simplified - assumes NEUTRAL position)
     // TOKEN0_BUY -> LONG_TOKEN0, TOKEN1_BUY -> LONG_TOKEN1
-    // TOKEN0_MEAN_REVERT -> LONG_TOKEN0, TOKEN1_MEAN_REVERT -> LONG_TOKEN1
+    // TOKEN0_MEAN_REVERT -> CLOSE_LONG_TOKEN0, TOKEN1_MEAN_REVERT -> CLOSE_LONG_TOKEN1
     const action = this._signalToAction(signalArg);
     const swapDirection = actionToSwapDirection(action);
 
@@ -2354,11 +2354,13 @@ Examples:
   _signalToAction(signal) {
     switch (signal) {
       case Signal.TOKEN0_BUY:
-      case Signal.TOKEN0_MEAN_REVERT:
         return 'LONG_TOKEN0';
       case Signal.TOKEN1_BUY:
-      case Signal.TOKEN1_MEAN_REVERT:
         return 'LONG_TOKEN1';
+      case Signal.TOKEN0_MEAN_REVERT:
+        return 'CLOSE_LONG_TOKEN0';
+      case Signal.TOKEN1_MEAN_REVERT:
+        return 'CLOSE_LONG_TOKEN1';
       default:
         return null;
     }
