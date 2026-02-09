@@ -1,5 +1,6 @@
 import { getQuote, swap } from './aggregatorFunctions.js';
 import { adapters } from './list.js';
+import { getQuote as getUniswapDirectQuote } from './adapters/uniswapDirect.js';
 import { ethers } from 'ethers';
 import { logTrade, logFetchPrice, logFetchBuild, logFetchTimeout, logFetchFail, logQuoteResult } from '../services/logger.js';
 import { erc20Abi, chainlinkAggregatorV3Abi } from '../config/abis/index.js';
@@ -545,6 +546,16 @@ export async function getComparedQuotes({
     }
   };
 
+  // Fire UniswapDirect quote in parallel (informational only, not counted in race)
+  const uniswapStartMs = Date.now();
+  const uniswapPromise = (meta.poolAddress && provider)
+    ? getUniswapDirectQuote(chain, fromToken, toToken, amount, { provider, poolAddress: meta.poolAddress })
+        .catch(err => {
+          if (logComparison) console.warn(`[Quote] UniswapDirect failed: ${err.message}`);
+          return null;
+        })
+    : null;
+
   // Create quote entries for race to threshold
   const quoteEntries = allowedAdapters.map(adapter => ({
     adapter,
@@ -602,6 +613,29 @@ export async function getComparedQuotes({
   // Log comparison
   if (logComparison) {
     logQuoteComparison(validQuotes, meta, { pendingCount: pendingIndices.length });
+  }
+
+  // Log UniswapDirect quote for comparison (fire-and-forget)
+  // Attaching .then() AFTER rankedQuotes is populated guarantees the callback
+  // sees ranked data (JS microtask semantics — .then() on a resolved promise
+  // fires in the next microtask, after the current synchronous block completes).
+  if (uniswapPromise) {
+    uniswapPromise.then(result => {
+      if (!result) return;
+      const uniQuote = {
+        protocol: 'UniswapDirect',
+        amountReturned: BigInt(result.amountReturned),
+        estimatedGas: BigInt(result.estimatedGas || '0'),
+        gasCostWei: BigInt(result.estimatedGas || '0') * gasPrice,
+        quotedSlippage: 0,
+        historicalSlippage: null,
+        fetchDurationMs: Date.now() - uniswapStartMs,
+      };
+      calculateSingleQuoteNetValue(uniQuote, meta, nativeTokenPriceUsd, toToken);
+      if (logComparison) {
+        logLateQuote(uniQuote, rankedQuotes, meta);
+      }
+    });
   }
 
   return {

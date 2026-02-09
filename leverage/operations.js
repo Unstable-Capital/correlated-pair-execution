@@ -55,6 +55,7 @@ export async function leverage({
   signalBps = 0,
   signalThresholdPrice = null,
   action = null,
+  poolAddress = null,
 }) {
   // Get token metadata from TokenService (static)
   const targetToken = tokenService.get(targetSlot);
@@ -189,6 +190,7 @@ export async function leverage({
             signalBps,
             signalThresholdPrice,
             action,
+            poolAddress,
           }
         );
       }
@@ -271,6 +273,7 @@ export async function leverage({
           signalBps,
           signalThresholdPrice,
           action,
+          poolAddress,
         }
       );
     } else {
@@ -355,6 +358,7 @@ export async function deleverage({
   signalBps = 0,
   signalThresholdPrice = null,
   action = null,
+  poolAddress = null,
 }) {
   // Get token metadata from TokenService (static)
   const collateralToken = tokenService.get(collateralSlot);
@@ -509,6 +513,7 @@ export async function deleverage({
             signalBps,
             signalThresholdPrice,
             action,
+            poolAddress,
           }
         );
       }
@@ -632,6 +637,7 @@ export async function deleverage({
           signalBps,
           signalThresholdPrice,
           action,
+          poolAddress,
         }
       );
     } else {

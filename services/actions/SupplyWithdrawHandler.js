@@ -141,6 +141,8 @@ export class SupplyWithdrawHandler extends ActionHandler {
             skipGasCostEstimation: true,
             // Pre-fetched gas data (runs in parallel with quote fetching)
             gasFetchPromise,
+            // Uniswap pool address for informational direct quote comparison
+            poolAddress: cfg?.poolAddress,
           }
         );
 

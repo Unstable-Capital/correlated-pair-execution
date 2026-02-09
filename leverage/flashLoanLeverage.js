@@ -143,6 +143,7 @@ function buildSwapMeta({
   signalThresholdPrice,
   signal,
   action,
+  poolAddress,
 }) {
   return {
     fromDecimals,
@@ -159,6 +160,7 @@ function buildSwapMeta({
     signalThresholdPrice,
     signal,
     action,
+    poolAddress,
     skipGasCostEstimation: true,
   };
 }
@@ -209,6 +211,8 @@ export async function flashLoanLeverage({
   estimateGas = false,
   // Pre-fetched gas data promise (from SignalExecutor, runs in parallel with quote fetching)
   gasFetchPromise = null,
+  // Uniswap pool address for informational direct quote comparison
+  poolAddress = null,
 }) {
   console.log(`[FlashLoan Leverage] Starting leverage for ${targetSlot}...`);
 
@@ -378,6 +382,7 @@ export async function flashLoanLeverage({
     signalThresholdPrice,
     signal,
     action: leverageAction,
+    poolAddress,
   });
 
   // Create executor and execute
@@ -458,6 +463,8 @@ export async function flashLoanDeleverage({
   forceFlashLoanProvider = null,
   // Pre-fetched gas data promise (from SignalExecutor, runs in parallel with quote fetching)
   gasFetchPromise = null,
+  // Uniswap pool address for informational direct quote comparison
+  poolAddress = null,
 }) {
   console.log(`[FlashLoan Deleverage] Starting deleverage for ${collateralSlot}...`);
 
@@ -589,6 +596,7 @@ export async function flashLoanDeleverage({
     signalThresholdPrice,
     signal,
     action: deleverageAction,
+    poolAddress,
   });
 
   // Create executor and execute
@@ -683,6 +691,7 @@ export async function flashLoanWithdrawAndLeverage({
   protocols = null,
   estimateGas = false,
   gasFetchPromise = null,
+  poolAddress = null,
 }) {
   console.log(`[FlashLoan WithdrawAndLeverage] Starting combined operation for ${targetSlot}...`);
 
@@ -823,6 +832,7 @@ export async function flashLoanWithdrawAndLeverage({
     signalThresholdPrice,
     signal,
     action: leverageAction,
+    poolAddress,
   });
 
   // Create executor and execute
@@ -924,6 +934,7 @@ export async function flashLoanDeleverageAndSupply({
   forceFlashLoanProvider = null,
   estimateGas = false,
   gasFetchPromise = null,
+  poolAddress = null,
 }) {
   console.log(`[FlashLoan DeleverageAndSupply] Starting combined operation for ${collateralSlot}...`);
 
@@ -1027,6 +1038,7 @@ export async function flashLoanDeleverageAndSupply({
     signalThresholdPrice,
     signal,
     action: deleverageAction,
+    poolAddress,
   });
 
   // Create executor and execute

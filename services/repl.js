@@ -37,6 +37,7 @@ import { CONFIG_FIELDS, getModifiableConfigs, validateConfigUpdate } from '../co
 import { ActionContext } from './actions/ActionContext.js';
 import { fetchPosition } from './utils.js';
 import { getComparedQuotes } from '../aggregator/swapUtils.js';
+import { getQuote as getUniswapDirectQuote } from '../aggregator/adapters/uniswapDirect.js';
 import { adapters } from '../aggregator/list.js';
 import { actionToSwapDirection, TradeDirection, calculateTargetPrice } from './swap/swapConstants.js';
 
@@ -329,7 +330,8 @@ Examples:
   > setmarket token0_borrow morpho:base:0x...  # Change borrow market for token0
   > recompute             # Recompute best markets after unwinding positions
   > pause                 # Pause automatic cycles for active pair
-  > quote TOKEN0_BUY      # Test quotes for TOKEN0_BUY signal
+  > quote TOKEN0_BUY      # Test quotes for TOKEN0_BUY signal (all + UniswapDirect)
+  > quote TOKEN0_BUY uniswap 0.5   # UniswapDirect only, 0.5 from-token
   > quote TOKEN0_BUY paraswap 0.5  # ParaSwap only, 0.5 from-token
 `);
   }
@@ -2008,11 +2010,14 @@ Examples:
     let adapterFilter = null;
     let testAmount = 0.1; // Default test amount (in from token units)
 
+    let uniswapOnly = false;
     for (let i = 1; i < args.length; i++) {
       const arg = args[i];
       const num = parseFloat(arg);
       if (!isNaN(num) && num > 0) {
         testAmount = num;
+      } else if (arg.toLowerCase() === 'uniswap' || arg.toLowerCase() === 'uniswapdirect') {
+        uniswapOnly = true;
       } else {
         // Check if it's an adapter name
         const matchedAdapter = adapters.find(a =>
@@ -2022,7 +2027,7 @@ Examples:
           adapterFilter = matchedAdapter.name;
         } else {
           print(`[REPL] Unknown adapter: ${arg}`);
-          print(`       Available: ${adapters.map(a => a.name).join(', ')}`);
+          print(`       Available: ${adapters.map(a => a.name).join(', ')}, UniswapDirect`);
           return;
         }
       }
@@ -2124,30 +2129,70 @@ Examples:
         fromSymbol,
         toSymbol,
         swapDirection,
+        poolAddress: cfg.poolAddress,
         skipGasCostEstimation: true, // Skip gas estimation for faster response
       };
 
-      // Call getComparedQuotes - this uses all the production slippage logic
-      const result = await getComparedQuotes({
-        chain: cfg.chain,
-        fromToken,
-        toToken,
-        amount,
-        userAddress: cfg.signer?.address,
-        provider,
-        protocols: adapterFilter ? [adapterFilter] : null,
-        slippage: null, // Let it use baseline
-        meta,
-        logComparison: false, // We'll log our own format
-        slippageMethod,
-        meanPrice,
-        executionSignalBpsDiff,
-        thresholdMethod,
-        signalBps,
-        signalThresholdPrice: thresholdInfo.thresholds?.thresholdLow ?? thresholdInfo.thresholds?.thresholdHigh,
-        action,
-        signal: signalArg,
-      });
+      // Fire UniswapDirect quote in parallel with aggregator quotes
+      const uniswapStartMs = Date.now();
+      const uniswapPromise = (cfg.poolAddress && provider && !adapterFilter)
+        ? getUniswapDirectQuote(cfg.chain, fromToken, toToken, amount, { provider, poolAddress: cfg.poolAddress })
+            .catch(err => {
+              print(`[REPL] UniswapDirect quote failed: ${err.message}`);
+              return null;
+            })
+        : Promise.resolve(null);
+
+      let result, uniswapRaw;
+      if (uniswapOnly) {
+        // UniswapDirect only — skip aggregator quotes
+        if (!cfg.poolAddress || !provider) {
+          print('[REPL] UniswapDirect requires poolAddress and provider');
+          endCycle();
+          return;
+        }
+        uniswapRaw = await getUniswapDirectQuote(cfg.chain, fromToken, toToken, amount, { provider, poolAddress: cfg.poolAddress });
+        result = { quotes: [], gasPrice: 0n };
+      } else {
+        // Call getComparedQuotes - this uses all the production slippage logic
+        [result, uniswapRaw] = await Promise.all([
+          getComparedQuotes({
+            chain: cfg.chain,
+            fromToken,
+            toToken,
+            amount,
+            userAddress: cfg.signer?.address,
+            provider,
+            protocols: adapterFilter ? [adapterFilter] : null,
+            slippage: null, // Let it use baseline
+            meta,
+            logComparison: false, // We'll log our own format
+            slippageMethod,
+            meanPrice,
+            executionSignalBpsDiff,
+            thresholdMethod,
+            signalBps,
+            signalThresholdPrice: thresholdInfo.thresholds?.thresholdLow ?? thresholdInfo.thresholds?.thresholdHigh,
+            action,
+            signal: signalArg,
+          }),
+          uniswapPromise,
+        ]);
+      }
+
+      // Merge UniswapDirect quote into results for display
+      if (uniswapRaw) {
+        const uniQuote = {
+          protocol: 'UniswapDirect',
+          amountReturned: BigInt(uniswapRaw.amountReturned),
+          estimatedGas: BigInt(uniswapRaw.estimatedGas || '0'),
+          gasCostWei: BigInt(uniswapRaw.estimatedGas || '0') * (result.gasPrice || 0n),
+          quotedSlippage: 0,
+          historicalSlippage: null,
+          fetchDurationMs: Date.now() - uniswapStartMs,
+        };
+        result.quotes.push(uniQuote);
+      }
 
       const cycleResult = endCycle();
 
@@ -2226,6 +2271,8 @@ Examples:
       // For Odos, slippage is locked in first call (no second call), so slip2 = slip1
       if (adapterName === 'Odos') {
         slip2 = slip1;
+      } else if (adapterName === 'UniswapDirect') {
+        slip2 = '-';
       }
 
       const output = quoteOutputNum.toFixed(6);
@@ -2285,11 +2332,12 @@ Examples:
     print(`  TOKEN0_MEAN_REVERT - Mean revert to ${t0Symbol}`);
     print(`  TOKEN1_MEAN_REVERT - Mean revert to ${t1Symbol}`);
     print('\nAdapters:');
-    print(`  ${adapters.map(a => a.name).join(', ')}`);
+    print(`  ${adapters.map(a => a.name).join(', ')}, UniswapDirect`);
     print('\nExamples:');
-    print('  > quote TOKEN0_BUY              # All adapters, 0.1 from-token');
+    print('  > quote TOKEN0_BUY              # All adapters + UniswapDirect, 0.1 from-token');
     print('  > quote TOKEN0_BUY paraswap     # ParaSwap only');
-    print('  > quote TOKEN0_BUY 0.5          # All adapters, 0.5 from-token');
+    print('  > quote TOKEN0_BUY uniswap      # UniswapDirect only (pool quote)');
+    print('  > quote TOKEN0_BUY 0.5          # All adapters + UniswapDirect, 0.5 from-token');
     print('  > quote TOKEN1_MEAN_REVERT kyberswap 0.2');
     print('\nCurrent Config:');
     print(`  slippageMethod: ${cfg.slippageMethod || 'adaptive'}`);

@@ -94,6 +94,8 @@ export class LeverageHandler extends ActionHandler {
       forceFlashLoanProvider: cfg.flashLoanProviders?.[debtSlot],
       // Pre-fetched gas data (runs in parallel with quote fetching)
       gasFetchPromise,
+      // Uniswap pool address for informational direct quote comparison
+      poolAddress: cfg.poolAddress,
     };
   }
 
@@ -167,6 +169,7 @@ export class LeverageHandler extends ActionHandler {
         thresholdMethod: cfg?.thresholdMethod,
         signalBps: cfg?.signalBps,
         action: `LONG_TOKEN${targetSlot === 'token0' ? '0' : '1'}`,
+        poolAddress: cfg?.poolAddress,
       });
     }
 
@@ -231,6 +234,7 @@ export class LeverageHandler extends ActionHandler {
         thresholdMethod: cfg?.thresholdMethod,
         signalBps: cfg?.signalBps,
         action: `CLOSE_LONG_TOKEN${collateralSlot === 'token0' ? '0' : '1'}`,
+        poolAddress: cfg?.poolAddress,
       });
     }
 
