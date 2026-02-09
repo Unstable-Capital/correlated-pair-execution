@@ -1,4 +1,3 @@
-// import * as inch from './adapters/1inch';
 // import * as cowswap from './adapters/cowswap';
 //import * as firebird from './adapters/firebird';
 import * as kyberswap from './adapters/kyberswap.js';
@@ -12,6 +11,7 @@ import * as paraswap from './adapters/paraswap.js';
 // import * as airswap from './adapters/airswap' cors
 import * as odos from './adapters/odos.js';
 // import * as matcha from './adapters/matcha.js'; // Requires ZERO_X_API_KEY - not yet tested
+// import * as inch from './adapters/1inch.js'; // Requires INCH_API_KEY (KYC required) - not yet tested
 // import * as yieldyak from './adapters/yieldyak';
 // import * as llamazip from './adapters/llamazip';
 // import * as krystal from './adapters/krystal'
@@ -23,6 +23,7 @@ export const adapters = [
 	kyberswap,
 	odos,
 	// matcha, // Requires ZERO_X_API_KEY - not yet tested
+	// inch, // Requires INCH_API_KEY (KYC required) - not yet tested
 ];
 
 /**
