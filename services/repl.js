@@ -30,11 +30,15 @@
  */
 
 import readline from 'readline';
-import { Signal } from './constants.js';
+import { ethers } from 'ethers';
+import { Signal, isMeanRevertSignal } from './constants.js';
 import { enableQuietMode, disableQuietMode, isQuietMode, consoleWrite, writeToStream, printRpcStats, resetRpcStats, startCycle, endCycle, printCycleAnalysis } from './logger.js';
 import { CONFIG_FIELDS, getModifiableConfigs, validateConfigUpdate } from '../config/configValidation.js';
 import { ActionContext } from './actions/ActionContext.js';
 import { fetchPosition } from './utils.js';
+import { getComparedQuotes } from '../aggregator/swapUtils.js';
+import { adapters } from '../aggregator/list.js';
+import { actionToSwapDirection, TradeDirection, calculateTargetPrice } from './swap/swapConstants.js';
 
 const VALID_SIGNALS = Object.values(Signal);
 
@@ -228,6 +232,11 @@ export class ReplTerminal {
           }
           break;
 
+        case 'quote':
+        case 'qt':
+          await this.handleQuote(args);
+          break;
+
         case 'stop':
         case 'exit':
         case 'quit':
@@ -295,6 +304,10 @@ Available commands:
   rpc              - Show RPC call timing stats (aggregated)
   rpc reset        - Reset RPC timing stats
   (Cycle timing analysis is printed automatically after 'signal run')
+  quote <SIGNAL> [adapter] [amount] - Test aggregator quote fetching
+                     Fetches quotes from aggregators using production settings
+                     Displays timing and slippage for each API call phase
+                     Aliases: qt
   stop             - Stop the system gracefully
                      Aliases: exit, quit, q
   help             - Show this help message
@@ -316,6 +329,8 @@ Examples:
   > setmarket token0_borrow morpho:base:0x...  # Change borrow market for token0
   > recompute             # Recompute best markets after unwinding positions
   > pause                 # Pause automatic cycles for active pair
+  > quote TOKEN0_BUY      # Test quotes for TOKEN0_BUY signal
+  > quote TOKEN0_BUY paraswap 0.5  # ParaSwap only, 0.5 from-token
 `);
   }
 
@@ -1947,6 +1962,357 @@ Examples:
     } else {
       print(`[REPL] Restored ${key}: ${oldValue} -> ${cfg[key]}`);
       this.logToActivePair(`[REPL] Config restored: ${key} = ${cfg[key]} (was: ${oldValue})`);
+    }
+  }
+
+  /**
+   * Handle quote command - test aggregator quote fetching.
+   *
+   * Usage:
+   *   quote <SIGNAL>               - Quote all adapters for the given signal
+   *   quote <SIGNAL> <adapter>     - Quote specific adapter
+   *   quote <SIGNAL> <amount>      - Quote with specific amount (in from-token units)
+   *   quote <SIGNAL> <adapter> <amount>
+   *
+   * @param {string[]} args - Command arguments
+   */
+  async handleQuote(args) {
+    const pair = this.getActivePair();
+    if (!pair) {
+      print('[REPL] No active pair');
+      return;
+    }
+
+    const cfg = pair.executor?.config || {};
+    const thresholdInfo = pair.executor?.getThresholdInfo?.();
+
+    if (!thresholdInfo?.thresholds?.mu) {
+      print('[REPL] Unable to get threshold info (insufficient data?)');
+      return;
+    }
+
+    // Parse arguments: quote <SIGNAL> [adapter] [amount]
+    if (args.length === 0) {
+      this._showQuoteHelp(cfg);
+      return;
+    }
+
+    const signalArg = args[0]?.toUpperCase();
+    if (!VALID_SIGNALS.includes(signalArg)) {
+      print(`[REPL] Invalid signal: ${args[0]}`);
+      print(`       Valid signals: ${VALID_SIGNALS.join(', ')}`);
+      return;
+    }
+
+    // Parse optional adapter and amount
+    let adapterFilter = null;
+    let testAmount = 0.1; // Default test amount (in from token units)
+
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i];
+      const num = parseFloat(arg);
+      if (!isNaN(num) && num > 0) {
+        testAmount = num;
+      } else {
+        // Check if it's an adapter name
+        const matchedAdapter = adapters.find(a =>
+          a.name.toLowerCase() === arg.toLowerCase()
+        );
+        if (matchedAdapter) {
+          adapterFilter = matchedAdapter.name;
+        } else {
+          print(`[REPL] Unknown adapter: ${arg}`);
+          print(`       Available: ${adapters.map(a => a.name).join(', ')}`);
+          return;
+        }
+      }
+    }
+
+    // Derive action from signal (simplified - assumes NEUTRAL position)
+    // TOKEN0_BUY -> LONG_TOKEN0, TOKEN1_BUY -> LONG_TOKEN1
+    // TOKEN0_MEAN_REVERT -> LONG_TOKEN0, TOKEN1_MEAN_REVERT -> LONG_TOKEN1
+    const action = this._signalToAction(signalArg);
+    const swapDirection = actionToSwapDirection(action);
+
+    if (!swapDirection) {
+      print(`[REPL] Could not determine swap direction for signal: ${signalArg}`);
+      return;
+    }
+
+    // Determine from/to tokens based on swap direction
+    const tokenService = cfg.tokenService;
+    const t0Symbol = tokenService?.getSymbol?.('token0') || 'token0';
+    const t1Symbol = tokenService?.getSymbol?.('token1') || 'token1';
+
+    let fromToken, toToken, fromSlot, toSlot;
+    if (swapDirection === TradeDirection.TOKEN1_TO_TOKEN0) {
+      fromSlot = 'token1';
+      toSlot = 'token0';
+      fromToken = tokenService.getAddress('token1');
+      toToken = tokenService.getAddress('token0');
+    } else {
+      fromSlot = 'token0';
+      toSlot = 'token1';
+      fromToken = tokenService.getAddress('token0');
+      toToken = tokenService.getAddress('token1');
+    }
+
+    const fromSymbol = tokenService.getSymbol(fromSlot);
+    const toSymbol = tokenService.getSymbol(toSlot);
+    const fromDecimals = tokenService.getDecimals(fromSlot);
+    const toDecimals = tokenService.getDecimals(toSlot);
+
+    // Calculate amount in wei
+    const amount = ethers.parseUnits(testAmount.toString(), fromDecimals).toString();
+
+    // Get threshold/target info
+    const meanPrice = thresholdInfo.thresholds.mu;
+    const isMeanRevert = isMeanRevertSignal(signalArg);
+    const signalBps = cfg.signalBps || 0;
+    const executionSignalBpsDiff = cfg.executionSignalBpsDiff ?? 0;
+    const thresholdMethod = cfg.thresholdMethod || 'bps';
+    const slippageMethod = cfg.slippageMethod || 'adaptive';
+
+    // Calculate target price using production logic
+    const { targetPrice, effectiveBps } = calculateTargetPrice({
+      meanPrice,
+      executionSignalBpsDiff,
+      swapDirection,
+      isMeanRevert,
+      thresholdMethod,
+      signalBps,
+      signalThresholdPrice: thresholdInfo.thresholds?.thresholdLow ?? thresholdInfo.thresholds?.thresholdHigh,
+    });
+
+    // Display header
+    print(`\n[Quote Test] ${signalArg} → ${action} (${swapDirection})`);
+    print('═'.repeat(100));
+    print(`  Input:    ${testAmount} ${fromSymbol} → ${toSymbol}`);
+    print(`  Mean:     ${meanPrice.toFixed(10)}`);
+
+    if (slippageMethod === 'targetBps') {
+      // Show target in token1/token0 terms (matches trading logic)
+      // For TOKEN1_TO_TOKEN0: target = mean * (1 - effectiveBps/10000), so target is -effectiveBps from mean
+      // For TOKEN0_TO_TOKEN1: target = mean * (1 + effectiveBps/10000), so target is +effectiveBps from mean
+      const targetBpsToken1Token0 = swapDirection === TradeDirection.TOKEN1_TO_TOKEN0
+        ? -effectiveBps  // negate because formula uses (1 - bpsFactor)
+        : effectiveBps;
+      const targetBpsSign = targetBpsToken1Token0 >= 0 ? '+' : '';
+
+      // In token1/token0 terms, the meet-target condition is:
+      // TOKEN1_TO_TOKEN0: quote t1/t0 <= target (lower = more token0 output)
+      // TOKEN0_TO_TOKEN1: quote t1/t0 >= target (higher = more token1 output)
+      const compareOp = swapDirection === TradeDirection.TOKEN1_TO_TOKEN0 ? '<=' : '>=';
+
+      print(`  Target:   ${compareOp} ${targetBpsSign}${targetBpsToken1Token0?.toFixed(2) ?? '?'}bps from mean = ${targetPrice?.toFixed(10) ?? 'N/A'}`);
+      print(`  Slippage: targetBps mode`);
+    } else {
+      print(`  Slippage: adaptive mode`);
+    }
+    print('─'.repeat(100));
+
+    // Start cycle for timing capture
+    startCycle('QUOTE_TEST');
+
+    try {
+      const provider = cfg.signer?.provider;
+
+      // Build meta for quote comparison
+      const meta = {
+        fromDecimals,
+        toDecimals,
+        fromSymbol,
+        toSymbol,
+        swapDirection,
+        skipGasCostEstimation: true, // Skip gas estimation for faster response
+      };
+
+      // Call getComparedQuotes - this uses all the production slippage logic
+      const result = await getComparedQuotes({
+        chain: cfg.chain,
+        fromToken,
+        toToken,
+        amount,
+        userAddress: cfg.signer?.address,
+        provider,
+        protocols: adapterFilter ? [adapterFilter] : null,
+        slippage: null, // Let it use baseline
+        meta,
+        logComparison: false, // We'll log our own format
+        slippageMethod,
+        meanPrice,
+        executionSignalBpsDiff,
+        thresholdMethod,
+        signalBps,
+        signalThresholdPrice: thresholdInfo.thresholds?.thresholdLow ?? thresholdInfo.thresholds?.thresholdHigh,
+        action,
+        signal: signalArg,
+      });
+
+      const cycleResult = endCycle();
+
+      // Display results
+      this._displayQuoteResults(result.quotes, meta, cycleResult, targetPrice, slippageMethod, meanPrice, amount);
+
+    } catch (error) {
+      endCycle();
+      print(`[REPL] Quote failed: ${error.message}`);
+    }
+  }
+
+  /**
+   * Display quote results with timing analysis.
+   * @private
+   */
+  _displayQuoteResults(quotes, meta, cycleResult, targetPrice, slippageMethod, meanPrice, inputAmount) {
+    const events = cycleResult?.events || [];
+
+    // Group events by adapter
+    const adapterEvents = new Map();
+    for (const event of events) {
+      if (!event.name) continue;
+      // Extract adapter name from event (e.g., "ParaSwap" from FETCH_PRICE event)
+      const adapterName = event.name;
+      if (!adapterEvents.has(adapterName)) {
+        adapterEvents.set(adapterName, { price: null, build: null });
+      }
+      if (event.type === 'FETCH_PRICE') {
+        adapterEvents.get(adapterName).price = event;
+      } else if (event.type === 'FETCH_BUILD') {
+        adapterEvents.get(adapterName).build = event;
+      }
+    }
+
+    // Sort quotes by descending output (amountReturned)
+    const sortedQuotes = [...quotes].sort((a, b) => {
+      const aVal = BigInt(a.amountReturned?.toString() || '0');
+      const bVal = BigInt(b.amountReturned?.toString() || '0');
+      if (bVal > aVal) return 1;
+      if (bVal < aVal) return -1;
+      return 0;
+    });
+
+    // Header
+    print(`\n  ${'Adapter'.padEnd(12)} ${'Price'.padStart(8)} ${'Build'.padStart(8)} ${'Slip1'.padStart(10)} ${'Slip2'.padStart(10)} ${'BpsMean'.padStart(9)} ${'BpsTarget'.padStart(10)} ${'Output'.padStart(14)} ${'Result'}`);
+    print('  ' + '─'.repeat(119));
+
+    // Display each quote with timing
+    for (const quote of sortedQuotes) {
+      const adapterName = quote.protocol;
+      const timing = adapterEvents.get(adapterName) || {};
+
+      const priceMs = timing.price?.durationMs ?? '-';
+      const buildMs = timing.build?.durationMs ?? '-';
+
+      // Slip1 = baseline slippage (used in first call for KyberSwap/ParaSwap, or locked for Odos)
+      // Convert percentage to bps (0.20% → 20.00bps)
+      const slip1Bps = quote.baselineSlippage != null ? (quote.baselineSlippage * 100).toFixed(2) : null;
+      const slip1 = slip1Bps != null ? slip1Bps + 'bps' : '-';
+
+      // Calculate quote price from input/output
+      const quoteOutputNum = Number(ethers.formatUnits(quote.amountReturned.toString(), meta.toDecimals));
+      const inputNum = Number(ethers.formatUnits(inputAmount, meta.fromDecimals));
+      const quotePrice = inputNum > 0 ? quoteOutputNum / inputNum : null;
+
+      // Slip2 = calculated slippage for second call (targetBps mode)
+      // This is the slippage calculated as buffer between quote price and target price
+      // For Odos, slip2 = slip1 (slippage locked in first call)
+      let slip2 = '-';
+      if (slippageMethod === 'targetBps' && quote.quotedSlippage != null) {
+        const slip2Bps = (quote.quotedSlippage * 100).toFixed(2);
+        slip2 = slip2Bps + 'bps';
+      }
+
+      // For Odos, slippage is locked in first call (no second call), so slip2 = slip1
+      if (adapterName === 'Odos') {
+        slip2 = slip1;
+      }
+
+      const output = quoteOutputNum.toFixed(6);
+
+      // Calculate quote price in token1/token0 terms (same frame as Target)
+      // For TOKEN1_TO_TOKEN0: quotePrice = token0/token1, so invert to get token1/token0
+      // For TOKEN0_TO_TOKEN1: quotePrice = token1/token0, already in correct frame
+      const quotePriceT1T0 = quotePrice
+        ? (meta.swapDirection === TradeDirection.TOKEN1_TO_TOKEN0 ? 1 / quotePrice : quotePrice)
+        : null;
+
+      // Calculate bps diff from mean (in token1/token0 terms)
+      // Positive = quote price above mean, Negative = quote price below mean
+      let bpsMean = '-';
+      let bpsMeanNum = null;
+      if (meanPrice && quotePriceT1T0) {
+        bpsMeanNum = ((quotePriceT1T0 - meanPrice) / meanPrice) * 10000;
+        bpsMean = (bpsMeanNum >= 0 ? '+' : '') + bpsMeanNum.toFixed(2);
+      }
+
+      // Calculate bps diff from target (BpsTarget = BpsMean - TargetBps)
+      let bpsTarget = '-';
+      if (targetPrice && quotePriceT1T0) {
+        const bpsTargetNum = ((quotePriceT1T0 - targetPrice) / targetPrice) * 10000;
+        bpsTarget = (bpsTargetNum >= 0 ? '+' : '') + bpsTargetNum.toFixed(2);
+      }
+
+      // Determine result status
+      let result = '✓';
+      if (quote.netValueUsd !== undefined) {
+        result = `$${quote.netValueUsd.toFixed(2)}`;
+      }
+
+      print(`  ${adapterName.padEnd(12)} ${String(priceMs === '-' ? priceMs : priceMs + 'ms').padStart(8)} ${String(buildMs === '-' ? buildMs : buildMs + 'ms').padStart(8)} ${slip1.padStart(10)} ${slip2.padStart(10)} ${bpsMean.padStart(9)} ${bpsTarget.padStart(10)} ${output.padStart(14)} ${result}`);
+    }
+
+    print('  ' + '─'.repeat(119));
+    print(`  Slip1 = baseline slippage, Slip2 = calculated slippage (quote-to-target buffer)`);
+    print(`  BpsMean/BpsTarget = bps from mean/target in token1/token0 terms (BpsTarget = BpsMean - Target)`);
+    print('');
+  }
+
+  /**
+   * Show help for quote command.
+   * @private
+   */
+  _showQuoteHelp(cfg) {
+    const t0Symbol = cfg.tokenService?.getSymbol?.('token0') || 'token0';
+    const t1Symbol = cfg.tokenService?.getSymbol?.('token1') || 'token1';
+
+    print(`\n[REPL] Quote - Test aggregator quote fetching`);
+    print('─'.repeat(80));
+    print('\nUsage: quote <SIGNAL> [adapter] [amount]');
+    print('\nSignals:');
+    print(`  TOKEN0_BUY         - Buy ${t0Symbol} (swap ${t1Symbol} → ${t0Symbol})`);
+    print(`  TOKEN1_BUY         - Buy ${t1Symbol} (swap ${t0Symbol} → ${t1Symbol})`);
+    print(`  TOKEN0_MEAN_REVERT - Mean revert to ${t0Symbol}`);
+    print(`  TOKEN1_MEAN_REVERT - Mean revert to ${t1Symbol}`);
+    print('\nAdapters:');
+    print(`  ${adapters.map(a => a.name).join(', ')}`);
+    print('\nExamples:');
+    print('  > quote TOKEN0_BUY              # All adapters, 0.1 from-token');
+    print('  > quote TOKEN0_BUY paraswap     # ParaSwap only');
+    print('  > quote TOKEN0_BUY 0.5          # All adapters, 0.5 from-token');
+    print('  > quote TOKEN1_MEAN_REVERT kyberswap 0.2');
+    print('\nCurrent Config:');
+    print(`  slippageMethod: ${cfg.slippageMethod || 'adaptive'}`);
+    print(`  signalBps: ${cfg.signalBps || 0}`);
+    print(`  executionSignalBpsDiff: ${cfg.executionSignalBpsDiff ?? 0}`);
+    print(`  thresholdMethod: ${cfg.thresholdMethod || 'percentile'}`);
+    print('');
+  }
+
+  /**
+   * Convert signal to action (simplified, assumes NEUTRAL position).
+   * @private
+   */
+  _signalToAction(signal) {
+    switch (signal) {
+      case Signal.TOKEN0_BUY:
+      case Signal.TOKEN0_MEAN_REVERT:
+        return 'LONG_TOKEN0';
+      case Signal.TOKEN1_BUY:
+      case Signal.TOKEN1_MEAN_REVERT:
+        return 'LONG_TOKEN1';
+      default:
+        return null;
     }
   }
 

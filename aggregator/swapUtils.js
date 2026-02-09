@@ -528,6 +528,7 @@ export async function getComparedQuotes({
         protocol: adapter.name,
         quote: quote,
         amountReturned: BigInt(quote.amountReturned),
+        baselineSlippage: baselineSlippage,
         quotedSlippage: adapterSlippage,
         historicalSlippage: historicalSlippage,
         estimatedGas,
