@@ -1,4 +1,3 @@
-// import * as matcha from './adapters/0x';
 // import * as inch from './adapters/1inch';
 // import * as cowswap from './adapters/cowswap';
 //import * as firebird from './adapters/firebird';
@@ -12,6 +11,7 @@ import * as paraswap from './adapters/paraswap.js';
 // import * as unidex from "./adapters/unidex" - disabled, their api is broken
 // import * as airswap from './adapters/airswap' cors
 import * as odos from './adapters/odos.js';
+// import * as matcha from './adapters/matcha.js'; // Requires ZERO_X_API_KEY - not yet tested
 // import * as yieldyak from './adapters/yieldyak';
 // import * as llamazip from './adapters/llamazip';
 // import * as krystal from './adapters/krystal'
@@ -19,12 +19,10 @@ import * as odos from './adapters/odos.js';
 // import * as matchaV2 from './adapters/0xV2';
 
 export const adapters = [
-	// matcha, cowswap,
 	paraswap,
 	kyberswap,
-	// inch, matchaGasless,
 	odos,
-	// matchaV2
+	// matcha, // Requires ZERO_X_API_KEY - not yet tested
 ];
 
 /**
