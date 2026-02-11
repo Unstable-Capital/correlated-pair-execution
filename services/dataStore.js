@@ -23,6 +23,7 @@ export class DataStore {
    * @param {string} config.lidoFilePath - Path to Lido history file
    * @param {number} [config.timeWindowDays] - Days of data to retain (time-based mode)
    * @param {number} [config.windowBlocks] - Number of blocks to retain (block-based mode)
+   * @param {number} [config.lidoWindowSecs] - Seconds of Lido data to retain (always time-based, since Lido is mainnet-only)
    */
   constructor(config) {
     if (!config.swapFilePath) {
@@ -39,11 +40,13 @@ export class DataStore {
     this.lidoFilePath = config.lidoFilePath;
     this.timeWindowDays = config.timeWindowDays;
     this.windowBlocks = config.windowBlocks;
+    // Lido is always on Ethereum mainnet, so trim by time regardless of swap trimming mode.
+    // Caller should derive this from the swap window with a 1.2x buffer.
+    this.lidoWindowSecs = config.lidoWindowSecs;
 
     this.swaps = [];
     this.lido = [];
     this.latestBlockNumber = null;      // For swap block-based trimming
-    this.latestLidoBlockNumber = null;  // For Lido block-based trimming
   }
 
   /**
@@ -58,13 +61,10 @@ export class DataStore {
     // Ensure Lido records are sorted by timestamp (required for pointer-based matching)
     this.lido.sort((a, b) => a.timestamp - b.timestamp);
 
-    // Track latest block for block-based trimming
+    // Track latest block for block-based trimming (swaps only)
     if (this.windowBlocks) {
       if (this.swaps.length > 0) {
         this.latestBlockNumber = Math.max(...this.swaps.map(s => s.blockNumber).filter(Boolean));
-      }
-      if (this.lido.length > 0) {
-        this.latestLidoBlockNumber = Math.max(...this.lido.map(r => r.blockNumber).filter(Boolean));
       }
     }
 
@@ -190,11 +190,6 @@ export class DataStore {
     const normalized = this.normalizeLido(record);
     this.lido.push(normalized);
 
-    // Update latest block for block-based trimming
-    if (this.windowBlocks && normalized.blockNumber) {
-      this.latestLidoBlockNumber = Math.max(this.latestLidoBlockNumber || 0, normalized.blockNumber);
-    }
-
     this.trimLido();
 
     await fs.promises.appendFile(
@@ -231,26 +226,18 @@ export class DataStore {
   }
 
   /**
-   * Trim Lido records based on configured window (block-based or time-based).
-   * No fallback: if windowBlocks is set but no block info yet, skip trimming.
+   * Trim Lido records by time. Lido is always on Ethereum mainnet, so block-based
+   * trimming using L2 windowBlocks would retain far more data than needed.
+   * Uses lidoWindowSecs if configured, otherwise falls back to timeWindowDays.
    */
   trimLido() {
-    if (this.windowBlocks) {
-      // Block-based trimming only — no fallback to time-based
-      if (!this.latestLidoBlockNumber) {
-        return; // No block info yet, skip trimming
-      }
-      const cutoffBlock = this.latestLidoBlockNumber - this.windowBlocks;
-      const firstInRange = this.lido.findIndex(r => r.blockNumber >= cutoffBlock);
-      if (firstInRange > 0) {
-        this.lido.splice(0, firstInRange);
-      }
-      return;
-    }
+    const windowSecs = this.lidoWindowSecs || (this.timeWindowDays ? this.timeWindowDays * 24 * 3600 : null);
+    if (!windowSecs) return;
 
-    // Time-based trimming (only if windowBlocks not configured)
-    if (this.timeWindowDays) {
-      this.trimByTime(this.lido);
+    const cutoff = Math.floor(Date.now() / 1000) - windowSecs;
+    const firstInRange = this.lido.findIndex(r => r.timestamp >= cutoff);
+    if (firstInRange > 0) {
+      this.lido.splice(0, firstInRange);
     }
   }
 

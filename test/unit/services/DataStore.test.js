@@ -376,15 +376,15 @@ if (test('trimSwaps removes swaps outside block window', () => {
   assert.strictEqual(ds.getSwaps()[0].blockNumber, 950);
 })) passed++; else failed++;
 
-if (test('trimLido uses block-based trimming when windowBlocks is set', () => {
-  const ds = new DataStore({ swapFilePath, lidoFilePath, windowBlocks: 100 });
+if (test('trimLido uses time-based trimming via lidoWindowSecs (even when windowBlocks set)', () => {
+  // lidoWindowSecs=200 means keep Lido records from the last 200 seconds
+  const ds = new DataStore({ swapFilePath, lidoFilePath, windowBlocks: 100, lidoWindowSecs: 200 });
   const now = Math.floor(Date.now() / 1000);
   ds.initialize([], [
-    { blockTime: now - 300, block: 800, totalPooledEther: 1000, totalShares: 900 },  // outside
-    { blockTime: now - 200, block: 950, totalPooledEther: 1000, totalShares: 900 },  // inside
-    { blockTime: now - 100, block: 1000, totalPooledEther: 1000, totalShares: 900 }, // inside
+    { blockTime: now - 300, block: 800, totalPooledEther: 1000, totalShares: 900 },  // outside (300s > 200s)
+    { blockTime: now - 150, block: 950, totalPooledEther: 1000, totalShares: 900 },  // inside (150s < 200s)
+    { blockTime: now - 100, block: 1000, totalPooledEther: 1000, totalShares: 900 }, // inside (100s < 200s)
   ]);
-  // latestLidoBlockNumber is 1000, windowBlocks is 100, so cutoff is 900
   assert.strictEqual(ds.getLido().length, 2);
   assert.strictEqual(ds.getLido()[0].blockNumber, 950);
 })) passed++; else failed++;
@@ -399,14 +399,15 @@ if (test('initialize tracks latestBlockNumber for swaps', () => {
   assert.strictEqual(ds.latestBlockNumber, 1000);
 })) passed++; else failed++;
 
-if (test('initialize tracks latestLidoBlockNumber', () => {
-  const ds = new DataStore({ swapFilePath, lidoFilePath, windowBlocks: 100 });
+if (test('trimLido falls back to timeWindowDays when lidoWindowSecs not set', () => {
+  const ds = new DataStore({ swapFilePath, lidoFilePath, timeWindowDays: 1 });
   const now = Math.floor(Date.now() / 1000);
   ds.initialize([], [
-    { blockTime: now - 100, block: 500, totalPooledEther: 1000, totalShares: 900 },
-    { blockTime: now - 50, block: 2000, totalPooledEther: 1000, totalShares: 900 },
+    { blockTime: now - 2 * 24 * 3600, block: 500, totalPooledEther: 1000, totalShares: 900 },  // 2 days old - outside
+    { blockTime: now - 50, block: 2000, totalPooledEther: 1000, totalShares: 900 },  // recent - inside
   ]);
-  assert.strictEqual(ds.latestLidoBlockNumber, 2000);
+  assert.strictEqual(ds.getLido().length, 1);
+  assert.strictEqual(ds.getLido()[0].blockNumber, 2000);
 })) passed++; else failed++;
 
 if (await testAsync('appendSwap updates latestBlockNumber', async () => {
@@ -416,11 +417,16 @@ if (await testAsync('appendSwap updates latestBlockNumber', async () => {
   assert.strictEqual(ds.latestBlockNumber, 5000);
 })) passed++; else failed++;
 
-if (await testAsync('appendLido updates latestLidoBlockNumber', async () => {
+if (await testAsync('appendLido trims by lidoWindowSecs', async () => {
   fs.writeFileSync(lidoFilePath, '', 'utf8');
-  const ds = new DataStore({ swapFilePath, lidoFilePath, windowBlocks: 100 });
-  await ds.appendLido({ blockTime: Math.floor(Date.now() / 1000), block: 6000, totalPooledEther: 1000, totalShares: 900 });
-  assert.strictEqual(ds.latestLidoBlockNumber, 6000);
+  const ds = new DataStore({ swapFilePath, lidoFilePath, windowBlocks: 100, lidoWindowSecs: 200 });
+  const now = Math.floor(Date.now() / 1000);
+  // Pre-populate with an old record
+  ds.lido.push(ds.normalizeLido({ timestamp: now - 300, block: 5000, totalPooledEther: 1000, totalShares: 900 }));
+  // Append a new record — should trigger trimming and remove the old one
+  await ds.appendLido({ timestamp: now, block: 6000, totalPooledEther: 1000, totalShares: 900 });
+  assert.strictEqual(ds.getLido().length, 1);
+  assert.strictEqual(ds.getLido()[0].blockNumber, 6000);
 })) passed++; else failed++;
 
 // Cleanup

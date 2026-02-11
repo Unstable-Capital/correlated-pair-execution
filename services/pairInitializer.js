@@ -683,21 +683,24 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       throw err;
     }
 
+    // Compute Lido time window (with 1.2x buffer) once — used for both historical fetch and DataStore trimming.
+    // Lido is always on Ethereum mainnet, so we derive a time-based window from the swap chain's block/time window.
+    let lidoWindowSecs = null;
+    if (cfg.strategyType === 'blockLastPrice' && cfg.windowBlocks) {
+      const numericChainId = chainIds[cfg.chain];
+      const blockTimeMs = avgBlockTimeMs[numericChainId];
+      if (!blockTimeMs) throw new Error(`No block time configured for chain ${cfg.chain} (chainId ${numericChainId}). Add it to avgBlockTimeMs in config/chains.js`);
+      lidoWindowSecs = Math.ceil(cfg.windowBlocks * blockTimeMs / 1000 * 1.2);
+      console.log(`[Main] Lido window: ${cfg.windowBlocks} blocks × ${blockTimeMs}ms × 1.2 = ${lidoWindowSecs}s (${(lidoWindowSecs / 86400).toFixed(1)} days)`);
+    } else if (cfg.timeWindowDays) {
+      lidoWindowSecs = Math.ceil(cfg.timeWindowDays * 24 * 3600 * 1.2);
+      console.log(`[Main] Lido window: ${cfg.timeWindowDays} days × 1.2 = ${lidoWindowSecs}s (${(lidoWindowSecs / 86400).toFixed(1)} days)`);
+    }
+
     let historicalLido = [];
     if (cfg.requireLido) {
       try {
-        // Derive Lido fetch window from the strategy's own window, with 1.2x buffer.
-        let lidoWindowDays;
-        if (cfg.strategyType === 'blockLastPrice') {
-          const numericChainId = chainIds[cfg.chain];
-          const blockTimeMs = avgBlockTimeMs[numericChainId];
-          if (!blockTimeMs) throw new Error(`No block time configured for chain ${cfg.chain} (chainId ${numericChainId}). Add it to avgBlockTimeMs in config/chains.js`);
-          lidoWindowDays = Math.ceil(cfg.windowBlocks * blockTimeMs / 1000 / 86400 * 1.2);
-          console.log(`[Main] Lido window: ${cfg.windowBlocks} blocks × ${blockTimeMs}ms × 1.2 = ${lidoWindowDays} days`);
-        } else {
-          lidoWindowDays = Math.ceil(cfg.timeWindowDays * 1.2);
-          console.log(`[Main] Lido window: ${cfg.timeWindowDays} days × 1.2 = ${lidoWindowDays} days`);
-        }
+        const lidoWindowDays = lidoWindowSecs ? Math.ceil(lidoWindowSecs / 86400) : cfg.timeWindowDays;
         const rawLido = await fetchHistoricalLido(LIDO_FILE, lidoWindowDays);
         historicalLido = rawLido.map(rec => ({
           blockNumber:      Number(rec.block),
@@ -715,17 +718,20 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       console.log(`[Main] Running in non-Lido mode`);
     }
 
-    // Create DataStore and initialize with historical data
-    // Only pass the relevant window config (no mixing block-based and time-based)
+    // Create DataStore and initialize with historical data.
+    // Pass only the window config relevant to the strategy to avoid ambiguity
+    // when both windowBlocks and timeWindowDays are present in the CSV.
     const dataStoreConfig = {
       swapFilePath: cfg.swapFilePath,
       lidoFilePath: LIDO_FILE,
     };
-    if (cfg.windowBlocks) {
+    if (cfg.strategyType === 'blockLastPrice' && cfg.windowBlocks) {
       dataStoreConfig.windowBlocks = cfg.windowBlocks;
-    }
-    if (cfg.timeWindowDays) {
+    } else if (cfg.timeWindowDays) {
       dataStoreConfig.timeWindowDays = cfg.timeWindowDays;
+    }
+    if (lidoWindowSecs) {
+      dataStoreConfig.lidoWindowSecs = lidoWindowSecs;
     }
     const dataStore = new DataStore(dataStoreConfig);
     dataStore.initialize(historicalSwaps, historicalLido);
