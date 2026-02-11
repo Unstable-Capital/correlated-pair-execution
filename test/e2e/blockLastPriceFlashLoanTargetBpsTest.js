@@ -480,8 +480,8 @@ async function main() {
 
     const aggregationStrategy = new BlockLastPriceStrategy({
       windowBlocks: CONFIG.windowBlocks,
+      chainId: 8453,
       requireLido: CONFIG.requireLido,
-      chain: CONFIG.chain,
     });
 
     const cleanFilePath = join(tempDir, 'clean.ndjson');

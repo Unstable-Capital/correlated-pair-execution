@@ -73,7 +73,7 @@ async function runTests() {
   });
   dataStore.initialize([], []);
 
-  const strategy = new BlockLastPriceStrategy({ windowBlocks: WINDOW_BLOCKS, requireLido: false });
+  const strategy = new BlockLastPriceStrategy({ windowBlocks: WINDOW_BLOCKS, chainId: 8453, requireLido: false });
 
   const cleanDataManager = new CleanDataManager({
     strategy,

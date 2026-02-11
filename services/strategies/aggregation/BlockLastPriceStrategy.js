@@ -15,7 +15,7 @@
 
 import EventEmitter from 'events';
 import { AggregationStrategy } from './AggregationStrategy.js';
-import { avgBlockTimeMs, DEFAULT_BLOCK_TIME_MS } from '../../../config/chains.js';
+import { avgBlockTimeMs } from '../../../config/chains.js';
 
 // Maximum debounce window in milliseconds
 const MAX_DEBOUNCE_MS = 100;
@@ -24,7 +24,7 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
   /**
    * @param {Object} config
    * @param {number} config.windowBlocks - Number of blocks to look back
-   * @param {number} [config.chainId] - Chain ID for block time configuration
+   * @param {number} config.chainId - Chain ID for block time configuration
    * @param {boolean} [config.requireLido] - Whether Lido data is required
    */
   constructor(config) {
@@ -32,11 +32,14 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
     if (!config.windowBlocks || config.windowBlocks <= 0) {
       throw new Error('BlockLastPriceStrategy requires a positive windowBlocks');
     }
+    if (!config.chainId || !avgBlockTimeMs[config.chainId]) {
+      throw new Error(`BlockLastPriceStrategy requires a valid chainId with configured block time (got ${config.chainId})`);
+    }
     this.windowBlocks = config.windowBlocks;
     this.chainId = config.chainId;
 
     // Calculate chain-aware timing
-    const blockTimeMs = avgBlockTimeMs[this.chainId] ?? DEFAULT_BLOCK_TIME_MS;
+    const blockTimeMs = avgBlockTimeMs[this.chainId];
 
     // Soft finalization: 50% of block time, capped at MAX_DEBOUNCE_MS
     this.softFinalizationDelayMs = Math.min(
@@ -382,42 +385,63 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
       bucket.sort((a, b) => (a.logIndex || 0) - (b.logIndex || 0));
     });
 
-    // Group Lido records by block number
-    const lidoBuckets = {};
-    if (this.requireLido && lido) {
-      lido.forEach(r => {
-        const key = r.blockNumber;
-        if (key === undefined) {
-          console.warn('[BlockLastPrice] Lido record missing blockNumber, skipping');
-          return;
-        }
-        (lidoBuckets[key] = lidoBuckets[key] || []).push(r);
-      });
-    }
-
-    // Determine block range from both swaps and Lido
+    // Determine block range from SWAPS ONLY.
+    // Lido records come from Ethereum mainnet and have a completely different block
+    // number space than the swap chain (e.g. Base). Mixing both ranges would create
+    // ~20M iterations and OOM. Instead, we match Lido to swap blocks by timestamp.
     const swapBlockKeys = Object.keys(swapBuckets).map(Number);
-    const lidoBlockKeys = Object.keys(lidoBuckets).map(Number);
-    const allBlockKeys = [...new Set([...swapBlockKeys, ...lidoBlockKeys])];
-    if (!allBlockKeys.length) return [];
+    if (!swapBlockKeys.length) return [];
 
-    const startBlock = Math.min(...allBlockKeys);
-    const endBlock = Math.max(...allBlockKeys);
+    const startBlock = Math.min(...swapBlockKeys);
+    const endBlock = Math.max(...swapBlockKeys);
+
+    // Lido records matched by timestamp via pointer (not block number — different chain).
+    // DataStore guarantees Lido is sorted by timestamp, so no sort needed here.
+    const sortedLido = (this.requireLido && lido && lido.length) ? lido : [];
+    let lidoIdx = 0;
+
+    // Verify Lido data covers the start of the swap window
+    if (this.requireLido) {
+      const firstSwapTimestamp = swapBuckets[startBlock]?.[0]?.timestamp;
+      if (!sortedLido.length) {
+        throw new Error('[BlockLastPrice] requireLido=true but no Lido records provided');
+      }
+      if (firstSwapTimestamp && sortedLido[0].timestamp > firstSwapTimestamp) {
+        throw new Error(
+          `[BlockLastPrice] Lido data does not cover swap window start. ` +
+          `First swap timestamp: ${firstSwapTimestamp}, earliest Lido: ${sortedLido[0].timestamp}. ` +
+          `Increase Lido fetch window.`
+        );
+      }
+    }
 
     // Build clean records
     const clean = [];
     let lastSwapRec = null;
     let lastLidoRec = null;
+    let currentBlockTimestamp = null;
 
     for (let blockNum = startBlock; blockNum <= endBlock; blockNum++) {
       // Aggregate swaps for this block
       const blockSwaps = swapBuckets[blockNum] || [];
       const swapRec = this.aggregate(blockNum, blockSwaps, lastSwapRec);
 
-      // Aggregate Lido for this block using aggregateLido()
+      // Track effective block timestamp from swaps
+      if (blockSwaps.length > 0) {
+        currentBlockTimestamp = blockSwaps[blockSwaps.length - 1].timestamp;
+      }
+
+      // Match Lido records by timestamp — advance pointer to consume all records
+      // with timestamp <= this block's effective timestamp
       let lidoRec = {};
       if (this.requireLido) {
-        const blockLido = lidoBuckets[blockNum] || [];
+        const blockLido = [];
+        if (currentBlockTimestamp !== null) {
+          while (lidoIdx < sortedLido.length && sortedLido[lidoIdx].timestamp <= currentBlockTimestamp) {
+            blockLido.push(sortedLido[lidoIdx]);
+            lidoIdx++;
+          }
+        }
         lidoRec = this.aggregateLido(blockNum, blockLido, lastLidoRec);
         if (blockLido.length) lastLidoRec = lidoRec;
       }

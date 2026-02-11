@@ -31,6 +31,3 @@ export const avgBlockTimeMs = {
   [chainId.sonic]: 1000,
   [chainId.unichain]: 1000,
 };
-
-// Default block time for unknown chains
-export const DEFAULT_BLOCK_TIME_MS = 2000;

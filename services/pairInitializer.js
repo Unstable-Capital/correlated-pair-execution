@@ -28,7 +28,7 @@ import { runWithLoggerContext, createFileStream } from "./logger.js";
 import { fetchPosition } from "./utils.js";
 import { checkFlashLoanLiquidityForToken, useFlashLoan, FlashLoanExecutor, preApproveFlashLoan } from "../leverage/flashLoan/index.js";
 import { getChainAddresses } from "@morpho-org/blue-sdk";
-import { chainId as chainIds } from "../config/chains.js";
+import { chainId as chainIds, avgBlockTimeMs } from "../config/chains.js";
 
 // Resolve __dirname for ES modules
 const __filename = fileURLToPath(import.meta.url);
@@ -686,8 +686,21 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
     let historicalLido = [];
     if (cfg.requireLido) {
       try {
-        const rawLido = await fetchHistoricalLido(LIDO_FILE, cfg.timeWindowDays);
+        // Derive Lido fetch window from the strategy's own window, with 1.2x buffer.
+        let lidoWindowDays;
+        if (cfg.strategyType === 'blockLastPrice') {
+          const numericChainId = chainIds[cfg.chain];
+          const blockTimeMs = avgBlockTimeMs[numericChainId];
+          if (!blockTimeMs) throw new Error(`No block time configured for chain ${cfg.chain} (chainId ${numericChainId}). Add it to avgBlockTimeMs in config/chains.js`);
+          lidoWindowDays = Math.ceil(cfg.windowBlocks * blockTimeMs / 1000 / 86400 * 1.2);
+          console.log(`[Main] Lido window: ${cfg.windowBlocks} blocks × ${blockTimeMs}ms × 1.2 = ${lidoWindowDays} days`);
+        } else {
+          lidoWindowDays = Math.ceil(cfg.timeWindowDays * 1.2);
+          console.log(`[Main] Lido window: ${cfg.timeWindowDays} days × 1.2 = ${lidoWindowDays} days`);
+        }
+        const rawLido = await fetchHistoricalLido(LIDO_FILE, lidoWindowDays);
         historicalLido = rawLido.map(rec => ({
+          blockNumber:      Number(rec.block),
           timestamp:        Number(rec.blockTime),
           totalPooledEther: Number(rec.totalPooledEther),
           totalShares:      Number(rec.totalShares),
@@ -722,6 +735,7 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
     if (cfg.strategyType === 'blockLastPrice') {
       aggregationStrategy = new BlockLastPriceStrategy({
         windowBlocks: cfg.windowBlocks,
+        chainId: chainIds[cfg.chain],
         requireLido: cfg.requireLido,
       });
       console.log(`[Main] Using BlockLastPriceStrategy with ${cfg.windowBlocks} block window`);

@@ -100,12 +100,13 @@ export class CleanDataManager {
     const lastCleanKey = strategy.getRecordKey(lastCleanRecord);
     const lastSwap = swaps[swaps.length - 1];
     const lastSwapKey = strategy.getUnitKey(lastSwap);
-    const lastLidoKey = this.requireLido ? strategy.getUnitKey({ timestamp: lido[lido.length - 1].timestamp, blockNumber: lido[lido.length - 1].blockNumber }) : null;
-
-    // Start from one unit before lastCleanKey (may still be unsettled)
+    // Start from one unit before lastCleanKey (may still be unsettled).
+    // NOTE: Lido keys are NOT included in range candidates because Lido records
+    // may use a different chain's block numbers (e.g. Ethereum mainnet vs Base),
+    // which would create a massive range and OOM. Lido is matched by timestamp
+    // via pointer (see below), not by block-number bucketing.
     const prevLastCleanKey = strategy.getPreviousUnitKey(lastCleanKey);
     const candidates = [prevLastCleanKey, lastSwapKey];
-    if (this.requireLido && lastLidoKey !== null) candidates.push(lastLidoKey);
 
     const startKey = Math.min(...candidates);
     const nowKey = strategy.getCurrentUnitKey();
@@ -140,31 +141,52 @@ export class CleanDataManager {
       swapBuckets.set(key, arr);
     }
 
-    const lidoBuckets = new Map();
-    if (this.requireLido) {
-      for (const r of lido) {
-        const key = strategy.getUnitKey({ timestamp: r.timestamp, blockNumber: r.blockNumber });
-        if (key < startKey || key > nowKey) continue;
-        const arr = lidoBuckets.get(key) || [];
-        arr.push(r);
-        lidoBuckets.set(key, arr);
+    // Lido records are matched by timestamp via pointer (not by block number bucketing),
+    // because Lido block numbers are from Ethereum mainnet, not the swap chain.
+    // DataStore guarantees Lido is sorted by timestamp, so no sort needed here.
+    const sortedLido = (this.requireLido && lido.length) ? lido : [];
+    let lidoIdx = 0;
+
+    // Binary search for first Lido record past prevTimestamp (O(log n) vs O(n) linear scan).
+    // Sorted order guaranteed by DataStore.
+    const prevTimestamp = lastSwapRec?.timestamp;
+    if (prevTimestamp && sortedLido.length) {
+      let lo = 0, hi = sortedLido.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (sortedLido[mid].timestamp <= prevTimestamp) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
       }
+      lidoIdx = lo;
     }
 
     // Generate all units in range
     const allKeys = strategy.generateUnitRange(startKey, nowKey);
 
     const linesToAppend = [];
+    let currentUnitTimestamp = prevTimestamp || null;
     for (const unitKey of allKeys) {
       // Aggregate swaps
       const swapsInUnit = swapBuckets.get(unitKey) || [];
       const swapRec = strategy.aggregate(unitKey, swapsInUnit, lastSwapRec);
-      if (swapsInUnit.length) lastSwapRec = swapRec;
+      if (swapsInUnit.length) {
+        lastSwapRec = swapRec;
+        currentUnitTimestamp = swapsInUnit[swapsInUnit.length - 1].timestamp;
+      }
 
-      // Aggregate Lido (if required)
+      // Match Lido records by timestamp (advance pointer)
       let lidoRec = {};
       if (this.requireLido) {
-        const lidosInUnit = lidoBuckets.get(unitKey) || [];
+        const lidosInUnit = [];
+        if (currentUnitTimestamp !== null) {
+          while (lidoIdx < sortedLido.length && sortedLido[lidoIdx].timestamp <= currentUnitTimestamp) {
+            lidosInUnit.push(sortedLido[lidoIdx]);
+            lidoIdx++;
+          }
+        }
         lidoRec = strategy.aggregateLido(unitKey, lidosInUnit, lastLidoRec);
         if (lidosInUnit.length) lastLidoRec = lidoRec;
       }

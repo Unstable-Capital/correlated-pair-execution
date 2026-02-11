@@ -55,6 +55,9 @@ export class DataStore {
     this.swaps = swaps.map(s => this.normalizeSwap(s));
     this.lido = lido.map(r => this.normalizeLido(r));
 
+    // Ensure Lido records are sorted by timestamp (required for pointer-based matching)
+    this.lido.sort((a, b) => a.timestamp - b.timestamp);
+
     // Track latest block for block-based trimming
     if (this.windowBlocks) {
       if (this.swaps.length > 0) {

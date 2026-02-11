@@ -123,7 +123,7 @@ async function runTests() {
   console.log('Test: Fixture-based BlockLastPriceStrategy');
   console.log('-'.repeat(60));
 
-  const strategy = new BlockLastPriceStrategy({ windowBlocks: 100, requireLido: false });
+  const strategy = new BlockLastPriceStrategy({ windowBlocks: 100, chainId: 8453, requireLido: false });
 
   if (test('buildCleanData uses last logIndex price per block', () => {
     const swaps = blockSwapFixtures.singleBlock;
@@ -170,7 +170,7 @@ async function runTests() {
   console.log('Test: Swap event subscription simulation');
   console.log('-'.repeat(60));
 
-  const strategy2 = new BlockLastPriceStrategy({ windowBlocks: 100, requireLido: false });
+  const strategy2 = new BlockLastPriceStrategy({ windowBlocks: 100, chainId: 8453, requireLido: false });
 
   if (await testAsync('onSwap buffers and emits dataReady on soft finalization', async () => {
     const events = [];
@@ -196,7 +196,7 @@ async function runTests() {
   console.log('Test: Block header subscription simulation');
   console.log('-'.repeat(60));
 
-  const strategy3 = new BlockLastPriceStrategy({ windowBlocks: 100, requireLido: false });
+  const strategy3 = new BlockLastPriceStrategy({ windowBlocks: 100, chainId: 8453, requireLido: false });
 
   if (await testAsync('onNewBlock triggers hard finalization of previous block', async () => {
     const events = [];
@@ -253,7 +253,7 @@ async function runTests() {
     timeWindowDays: 1,
   });
 
-  const strategy4 = new BlockLastPriceStrategy({ windowBlocks: 100, requireLido: false });
+  const strategy4 = new BlockLastPriceStrategy({ windowBlocks: 100, chainId: 8453, requireLido: false });
 
   const cleanDataManager = new CleanDataManager({
     strategy: strategy4,
@@ -316,7 +316,7 @@ async function runTests() {
       } else {
         console.log(`  Fetched ${swaps.length} swaps over ~${WINDOW_HOURS} hours`);
 
-        const liveStrategy = new BlockLastPriceStrategy({ windowBlocks, requireLido: false });
+        const liveStrategy = new BlockLastPriceStrategy({ windowBlocks, chainId: 8453, requireLido: false });
         const cleanData = liveStrategy.buildCleanData(swaps, []);
 
         if (test('buildCleanData works with live data', () => {

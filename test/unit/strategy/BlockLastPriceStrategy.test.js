@@ -18,6 +18,7 @@ describe('BlockLastPriceStrategy', () => {
   beforeEach(() => {
     strategy = new BlockLastPriceStrategy({
       windowBlocks: 100,
+      chainId: chainId.base,
       requireLido: false,
     });
   });
@@ -29,46 +30,42 @@ describe('BlockLastPriceStrategy', () => {
   describe('constructor', () => {
     it('throws if windowBlocks is missing', () => {
       assert.throws(() => {
-        new BlockLastPriceStrategy({ requireLido: false });
+        new BlockLastPriceStrategy({ chainId: chainId.base, requireLido: false });
       }, /windowBlocks/);
     });
 
     it('throws if windowBlocks is zero', () => {
       assert.throws(() => {
-        new BlockLastPriceStrategy({ windowBlocks: 0, requireLido: false });
+        new BlockLastPriceStrategy({ windowBlocks: 0, chainId: chainId.base, requireLido: false });
       }, /windowBlocks/);
     });
 
     it('throws if windowBlocks is negative', () => {
       assert.throws(() => {
-        new BlockLastPriceStrategy({ windowBlocks: -1, requireLido: false });
+        new BlockLastPriceStrategy({ windowBlocks: -1, chainId: chainId.base, requireLido: false });
       }, /windowBlocks/);
     });
 
+    it('throws if chainId is missing', () => {
+      assert.throws(() => {
+        new BlockLastPriceStrategy({ windowBlocks: 100, requireLido: false });
+      }, /chainId/);
+    });
+
+    it('throws if chainId has no configured block time', () => {
+      assert.throws(() => {
+        new BlockLastPriceStrategy({ windowBlocks: 100, chainId: 999999, requireLido: false });
+      }, /chainId/);
+    });
+
     it('creates strategy with valid windowBlocks', () => {
-      const s = new BlockLastPriceStrategy({ windowBlocks: 50, requireLido: false });
+      const s = new BlockLastPriceStrategy({ windowBlocks: 50, chainId: chainId.base, requireLido: false });
       assert.strictEqual(s.windowBlocks, 50);
       s.stop();
     });
   });
 
   describe('chain-aware timing', () => {
-    it('uses default block time when chainId is not provided', () => {
-      const s = new BlockLastPriceStrategy({ windowBlocks: 100 });
-      // Default is 2000ms, 50% = 1000ms, capped at 100ms
-      assert.strictEqual(s.softFinalizationDelayMs, 100);
-      assert.strictEqual(s.recommendedDebounceSecs, 0.1);
-      s.stop();
-    });
-
-    it('uses default block time for unknown chainId', () => {
-      const s = new BlockLastPriceStrategy({ windowBlocks: 100, chainId: 999999 });
-      // Default is 2000ms, 50% = 1000ms, capped at 100ms
-      assert.strictEqual(s.softFinalizationDelayMs, 100);
-      assert.strictEqual(s.recommendedDebounceSecs, 0.1);
-      s.stop();
-    });
-
     it('calculates timing for Ethereum (12s blocks, capped at 100ms)', () => {
       const s = new BlockLastPriceStrategy({ windowBlocks: 100, chainId: chainId.ethereum });
       // Ethereum is 12000ms, 50% = 6000ms, capped at 100ms
@@ -449,6 +446,7 @@ describe('BlockLastPriceStrategy with Lido', () => {
   beforeEach(() => {
     strategy = new BlockLastPriceStrategy({
       windowBlocks: 100,
+      chainId: chainId.base,
       requireLido: true,
     });
   });
