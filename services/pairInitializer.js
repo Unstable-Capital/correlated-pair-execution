@@ -29,6 +29,7 @@ import { fetchPosition } from "./utils.js";
 import { checkFlashLoanLiquidityForToken, useFlashLoan, FlashLoanExecutor, preApproveFlashLoan } from "../leverage/flashLoan/index.js";
 import { getChainAddresses } from "@morpho-org/blue-sdk";
 import { chainId as chainIds, avgBlockTimeMs } from "../config/chains.js";
+import { getUniswapDirectPoolFee } from "../aggregator/adapters/uniswapDirect.js";
 
 // Resolve __dirname for ES modules
 const __filename = fileURLToPath(import.meta.url);
@@ -650,6 +651,13 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       }
     }
     // ========== End Pre-Approvals ==========
+
+    // Warm Uniswap pool fee cache to avoid eth_call on first trading cycle
+    try {
+      await getUniswapDirectPoolFee(cfg.poolAddress, cfg.signer.provider);
+    } catch (err) {
+      console.warn(`[Main] Failed to warm UniswapDirect cache: ${err.message}`);
+    }
 
     let historicalSwaps;
     try {

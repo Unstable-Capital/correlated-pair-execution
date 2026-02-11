@@ -26,7 +26,7 @@ const QUOTER_V2_ABI = [
 // Cache pool fee to avoid repeated RPC calls (pool fee is immutable)
 const poolFeeCache = new Map();
 
-async function getPoolFee(poolAddress, provider) {
+export async function getUniswapDirectPoolFee(poolAddress, provider) {
   const key = poolAddress.toLowerCase();
   if (poolFeeCache.has(key)) return poolFeeCache.get(key);
 
@@ -59,7 +59,7 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
     throw new Error(`No QuoterV2 address configured for chain: ${chain}`);
   }
 
-  const fee = await getPoolFee(poolAddress, provider);
+  const fee = await getUniswapDirectPoolFee(poolAddress, provider);
 
   const quoter = new ethers.Contract(quoterAddr, QUOTER_V2_ABI, provider);
   const result = await quoter.quoteExactInputSingle.staticCall({
