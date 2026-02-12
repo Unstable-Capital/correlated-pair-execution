@@ -57,7 +57,7 @@ export class SupplyWithdrawHandler extends ActionHandler {
   }
 
   async _executeSupply(tokenSlot, context) {
-    const { tokenService, signer, lendingProviderManager, requireLido, approveToken, chain, cfg, gasFetchPromise } = context;
+    const { tokenService, signer, lendingProviderManager, requireLido, approveToken, chain, cfg, gasFetchPromise, nativeTokenPriceUsdPromise } = context;
     const { signalPrice, signal } = context;
 
     const token = tokenService.get(tokenSlot);
@@ -137,8 +137,9 @@ export class SupplyWithdrawHandler extends ActionHandler {
             thresholdMethod: cfg?.thresholdMethod,
             signalBps: cfg?.signalBps,
             action: `${tokenSlot.toUpperCase()}_SUPPLY`,
-            // Skip gas cost estimation RPC calls (saves 2-4s)
-            skipGasCostEstimation: true,
+            // Net-of-gas quote ranking (promises awaited in getComparedQuotes after quote fetching)
+            quoteNetGas: cfg?.quoteNetGas ?? false,
+            nativeTokenPriceUsdPromise,
             // Pre-fetched gas data (runs in parallel with quote fetching)
             gasFetchPromise,
             // Uniswap pool address for informational direct quote comparison

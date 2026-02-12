@@ -267,44 +267,12 @@ export async function getComparedQuotes({
     }
   }
 
-  // Get gas price and ETH price for gas cost estimation
-  // Skip if meta.skipGasCostEstimation is true (saves 2-4 RPC calls)
+  // Gas price and ETH/USD price for net-of-gas quote ranking.
+  // These start as defaults (gasPrice=0, nativeTokenPriceUsd=null) so quote fetching can
+  // start immediately. When meta.quoteNetGas is true, promises are resolved AFTER quotes
+  // return but BEFORE ranking — so RPC and quote fetching run in parallel.
   let gasPrice = BigInt(0);
   let nativeTokenPriceUsd = meta.nativeTokenPriceUsd || null;
-
-  if (!meta.skipGasCostEstimation) {
-    if (provider) {
-      try {
-        const feeData = await provider.getFeeData();
-        if (feeData.gasPrice) {
-          gasPrice = feeData.gasPrice;
-        } else if (feeData.maxFeePerGas && feeData.maxPriorityFeePerGas) {
-          const latestBlock = await provider.getBlock('latest');
-          gasPrice = latestBlock?.baseFeePerGas
-            ? latestBlock.baseFeePerGas + feeData.maxPriorityFeePerGas
-            : feeData.maxFeePerGas;
-        }
-      } catch {
-        // Keep gasPrice as 0
-      }
-    }
-
-    // Get ETH price from Chainlink if not provided
-    if (!nativeTokenPriceUsd && provider && chainlinkEthUsdFeed[chain]) {
-      try {
-        const priceFeed = new ethers.Contract(
-          chainlinkEthUsdFeed[chain],
-          chainlinkAggregatorV3Abi,
-          provider
-        );
-        const roundData = await priceFeed.latestRoundData();
-        // Chainlink USD feeds always use 8 decimals (protocol standard)
-        nativeTokenPriceUsd = Number(roundData.answer) / 1e8;
-      } catch {
-        // Keep as null
-      }
-    }
-  }
 
   // Calculate input USD
   let amountInUsd = null;
@@ -599,6 +567,40 @@ export async function getComparedQuotes({
 
   if (validQuotes.length === 0) {
     throw new Error('No valid quotes received from any adapter');
+  }
+
+  // Resolve gas price and ETH/USD price for net-of-gas ranking (deferred until after quote fetching).
+  // Promises were fired at EXECUTION_START, so they should be resolved by now (zero added latency).
+  // Inline RPC fallback is kept for callers that enable quoteNetGas without pre-fetching promises.
+  if (meta.quoteNetGas) {
+    if (meta.gasFetchPromise) {
+      try {
+        const feeData = await meta.gasFetchPromise;
+        gasPrice = feeData.gasPrice ?? feeData.maxFeePerGas ?? BigInt(0);
+      } catch { /* keep 0 */ }
+    } else if (provider) {
+      try {
+        const feeData = await provider.getFeeData();
+        gasPrice = feeData.gasPrice ?? feeData.maxFeePerGas ?? BigInt(0);
+      } catch { /* keep 0 */ }
+    }
+
+    if (!nativeTokenPriceUsd) {
+      if (meta.nativeTokenPriceUsdPromise) {
+        try { nativeTokenPriceUsd = await meta.nativeTokenPriceUsdPromise; } catch { /* keep null */ }
+      } else if (provider && chainlinkEthUsdFeed[chain]) {
+        try {
+          const priceFeed = new ethers.Contract(chainlinkEthUsdFeed[chain], chainlinkAggregatorV3Abi, provider);
+          const roundData = await priceFeed.latestRoundData();
+          nativeTokenPriceUsd = Number(roundData.answer) / 1e8;
+        } catch { /* keep null */ }
+      }
+    }
+
+    // Recompute gasCostWei now that gasPrice is resolved (was 0 during quote fetching)
+    if (gasPrice > BigInt(0)) {
+      validQuotes.forEach(q => { q.gasCostWei = q.estimatedGas * gasPrice; });
+    }
   }
 
   // Calculate net values for all ranked quotes

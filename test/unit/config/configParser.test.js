@@ -349,6 +349,7 @@ function createMockConfig(numPairs) {
     config.windowBlocks.push(null);
     config.manualSignal.push(false);
     config.skipOutlierRemoval.push(false);
+    config.quoteNetGas.push(false);
   }
 
   return config;

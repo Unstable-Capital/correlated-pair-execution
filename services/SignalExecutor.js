@@ -31,7 +31,7 @@ import { PositionStateMachine } from './positionStateMachine.js';
 import { ArithmeticMeanStrategy } from './strategies/mean/ArithmeticMeanStrategy.js';
 import { actionRegistry as defaultActionRegistry } from './actions/index.js';
 import { Action } from './constants.js';
-import { fetchPosition } from './utils.js';
+import { fetchPosition, fetchChainlinkEthUsd } from './utils.js';
 
 export class SignalExecutor {
   /**
@@ -443,9 +443,13 @@ export class SignalExecutor {
     // Mark execution start for cycle profiling
     logMilestone('EXECUTION_START', { action });
 
-    // Pre-fetch gas data in parallel with action execution
-    // This runs concurrently with quote fetching, saving ~3s on the critical path
+    // Pre-fetch gas data in parallel with quote fetching (fires one RPC: getFeeData)
+    // gasFetchPromise → used by handlers for tx fee overrides AND gas price for quote ranking
+    // nativeTokenPriceUsdPromise → Chainlink ETH/USD, only fired when quoteNetGas=true
     const gasFetchPromise = signer.provider.getFeeData();
+    const nativeTokenPriceUsdPromise = config.quoteNetGas
+      ? fetchChainlinkEthUsd(signer.provider, chain)
+      : null;
 
     // Track first tx for profiling
     let firstTxLogged = false;
@@ -468,8 +472,12 @@ export class SignalExecutor {
       successfulTxHashes,
 
       // Pre-fetched gas data promise (runs in parallel with quote fetching)
-      // Await this before sending transactions to avoid redundant RPC calls
+      // Used for tx fee overrides (buildGasFeeOverrides) and gas price for quote ranking
       gasFetchPromise,
+
+      // Pre-fetched Chainlink ETH/USD price for net-of-gas quote ranking
+      // null when quoteNetGas=false (preserves current gross-output ranking)
+      nativeTokenPriceUsdPromise,
 
       // Cycle profiling: call this before sending first transaction
       logFirstTx: () => {

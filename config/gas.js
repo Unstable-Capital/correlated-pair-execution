@@ -2,7 +2,13 @@
  * Gas configuration for transaction execution.
  *
  * When gas estimation is disabled (default), these fixed limits are used.
- * This saves 3-4 seconds per operation by skipping eth_estimateGas RPC calls.
+ * This saves ~400ms per operation by skipping eth_estimateGas RPC calls.
+ *
+ * Note: eth_estimateGas cannot run in parallel with getFeeData() because it
+ * requires the final contract call arguments, which depend on the quote result.
+ * The call sequence is: getFeeData() fires at EXECUTION_START → quote fetching
+ * completes → contract args assembled → eth_estimateGas (sequential). So enabling
+ * estimation adds latency directly to the critical path.
  *
  * Gas limits include safety buffers for varying swap routes and storage states.
  */

@@ -325,6 +325,8 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
     estimateGas: config.estimateGas[i],
     // Skip outlier removal in mean calculation
     skipOutlierRemoval: config.skipOutlierRemoval[i],
+    // Quote ranking: true = rank by net-of-gas USD value (uses Chainlink ETH/USD), false = rank by gross output
+    quoteNetGas: config.quoteNetGas[i],
     // Global flags (not per-pair)
     dryRun: config.dryRun ?? false,
   };

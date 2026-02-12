@@ -2130,7 +2130,7 @@ Examples:
         toSymbol,
         swapDirection,
         poolAddress: cfg.poolAddress,
-        skipGasCostEstimation: true, // Skip gas estimation for faster response
+        quoteNetGas: false, // REPL uses gross output ranking for faster response
       };
 
       // Fire UniswapDirect quote in parallel with aggregator quotes

@@ -144,6 +144,9 @@ function buildSwapMeta({
   signal,
   action,
   poolAddress,
+  gasFetchPromise,
+  nativeTokenPriceUsdPromise,
+  quoteNetGas,
 }) {
   return {
     fromDecimals,
@@ -161,7 +164,9 @@ function buildSwapMeta({
     signal,
     action,
     poolAddress,
-    skipGasCostEstimation: true,
+    gasFetchPromise,
+    nativeTokenPriceUsdPromise,
+    quoteNetGas,
   };
 }
 
@@ -213,6 +218,9 @@ export async function flashLoanLeverage({
   gasFetchPromise = null,
   // Uniswap pool address for informational direct quote comparison
   poolAddress = null,
+  // Pre-fetched Chainlink ETH/USD promise for net-of-gas quote ranking
+  nativeTokenPriceUsdPromise = null,
+  quoteNetGas = false,
 }) {
   console.log(`[FlashLoan Leverage] Starting leverage for ${targetSlot}...`);
 
@@ -364,7 +372,7 @@ export async function flashLoanLeverage({
     operationName: 'FlashLoan Leverage',
   });
 
-  // Build swap metadata
+  // Build swap metadata (promises are passed through, awaited in getComparedQuotes after quote fetching)
   const collateralInfo = tokenService.get(targetSlot);
   const debtInfo = tokenService.get(debtSlot);
   const swapMeta = buildSwapMeta({
@@ -383,6 +391,9 @@ export async function flashLoanLeverage({
     signal,
     action: leverageAction,
     poolAddress,
+    gasFetchPromise,
+    nativeTokenPriceUsdPromise,
+    quoteNetGas,
   });
 
   // Create executor and execute
@@ -465,6 +476,9 @@ export async function flashLoanDeleverage({
   gasFetchPromise = null,
   // Uniswap pool address for informational direct quote comparison
   poolAddress = null,
+  // Pre-fetched Chainlink ETH/USD promise for net-of-gas quote ranking
+  nativeTokenPriceUsdPromise = null,
+  quoteNetGas = false,
 }) {
   console.log(`[FlashLoan Deleverage] Starting deleverage for ${collateralSlot}...`);
 
@@ -580,7 +594,7 @@ export async function flashLoanDeleverage({
   const collateralPriceUsd = Number(collateralPos.usdPrice);
   const debtPriceUsd = Number(debtPos.usdPrice);
 
-  // Build swap metadata (deleverage: collateral → debt)
+  // Build swap metadata (promises are passed through, awaited in getComparedQuotes after quote fetching)
   const swapMeta = buildSwapMeta({
     fromDecimals: collateralDecimals,
     fromSymbol: collateralInfo.symbol,
@@ -597,6 +611,9 @@ export async function flashLoanDeleverage({
     signal,
     action: deleverageAction,
     poolAddress,
+    gasFetchPromise,
+    nativeTokenPriceUsdPromise,
+    quoteNetGas,
   });
 
   // Create executor and execute
@@ -692,6 +709,8 @@ export async function flashLoanWithdrawAndLeverage({
   estimateGas = false,
   gasFetchPromise = null,
   poolAddress = null,
+  nativeTokenPriceUsdPromise = null,
+  quoteNetGas = false,
 }) {
   console.log(`[FlashLoan WithdrawAndLeverage] Starting combined operation for ${targetSlot}...`);
 
@@ -814,7 +833,7 @@ export async function flashLoanWithdrawAndLeverage({
     operationName: 'FlashLoan WithdrawAndLeverage',
   });
 
-  // Build swap metadata (leverage: debt → collateral)
+  // Build swap metadata (promises are passed through, awaited in getComparedQuotes after quote fetching)
   const collateralInfo = tokenService.get(targetSlot);
   const debtInfo = tokenService.get(debtSlot);
   const swapMeta = buildSwapMeta({
@@ -833,6 +852,9 @@ export async function flashLoanWithdrawAndLeverage({
     signal,
     action: leverageAction,
     poolAddress,
+    gasFetchPromise,
+    nativeTokenPriceUsdPromise,
+    quoteNetGas,
   });
 
   // Create executor and execute
@@ -935,6 +957,8 @@ export async function flashLoanDeleverageAndSupply({
   estimateGas = false,
   gasFetchPromise = null,
   poolAddress = null,
+  nativeTokenPriceUsdPromise = null,
+  quoteNetGas = false,
 }) {
   console.log(`[FlashLoan DeleverageAndSupply] Starting combined operation for ${collateralSlot}...`);
 
@@ -1017,7 +1041,7 @@ export async function flashLoanDeleverageAndSupply({
     operationName: 'FlashLoan DeleverageAndSupply',
   });
 
-  // Build swap metadata (deleverage: collateral → debt)
+  // Build swap metadata (promises are passed through, awaited in getComparedQuotes after quote fetching)
   const collateralInfo = tokenService.get(collateralSlot);
   const debtInfo = tokenService.get(debtSlot);
   const collateralPriceUsd = Number(collateralPos.usdPrice);
@@ -1039,6 +1063,9 @@ export async function flashLoanDeleverageAndSupply({
     signal,
     action: deleverageAction,
     poolAddress,
+    gasFetchPromise,
+    nativeTokenPriceUsdPromise,
+    quoteNetGas,
   });
 
   // Create executor and execute

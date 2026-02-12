@@ -74,7 +74,7 @@ export class LeverageHandler extends ActionHandler {
    */
   _buildFlashLoanParams(slot, context) {
     const { tokenService, signer, lendingProviderManager, chain, cfg } = context;
-    const { signalPrice, signal, gasFetchPromise } = context;
+    const { signalPrice, signal, gasFetchPromise, nativeTokenPriceUsdPromise } = context;
     const debtSlot = slot === 'token0' ? 'token1' : 'token0';
 
     return {
@@ -94,6 +94,9 @@ export class LeverageHandler extends ActionHandler {
       forceFlashLoanProvider: cfg.flashLoanProviders?.[debtSlot],
       // Pre-fetched gas data (runs in parallel with quote fetching)
       gasFetchPromise,
+      // Pre-fetched Chainlink ETH/USD for net-of-gas quote ranking
+      nativeTokenPriceUsdPromise,
+      quoteNetGas: cfg.quoteNetGas,
       // Uniswap pool address for informational direct quote comparison
       poolAddress: cfg.poolAddress,
     };

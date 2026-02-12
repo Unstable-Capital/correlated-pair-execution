@@ -1,8 +1,10 @@
-import { JsonRpcProvider, Wallet } from 'ethers';
+import { ethers, JsonRpcProvider, Wallet } from 'ethers';
 import { rpcUrl } from '../config/urls.js';
 import { logTrade } from './logger.js';
 import { parseWalletsFromEnv } from './wallets.js';
 import { multicall } from './multicall.js';
+import { chainlinkAggregatorV3Abi } from '../config/abis/index.js';
+import { chainlinkEthUsdFeed } from '../config/addresses.js';
 
 /**
  * Fetch position data via a single multicall.
@@ -234,6 +236,26 @@ export function buildProvider(chain) {
     throw new Error(`[Swap] Missing RPC URL for chain ${chain}`);
   }
   return new JsonRpcProvider(rpc);
+}
+
+/**
+ * Fetch ETH/USD price from Chainlink price feed.
+ * Returns null on any failure (graceful degradation to gross-output ranking).
+ *
+ * @param {import('ethers').Provider} provider - Ethers provider
+ * @param {string} chain - Chain name (e.g. 'base', 'arbitrum')
+ * @returns {Promise<number|null>} ETH price in USD, or null
+ */
+export async function fetchChainlinkEthUsd(provider, chain) {
+  const feedAddress = chainlinkEthUsdFeed[chain];
+  if (!feedAddress || !provider) return null;
+  try {
+    const priceFeed = new ethers.Contract(feedAddress, chainlinkAggregatorV3Abi, provider);
+    const roundData = await priceFeed.latestRoundData();
+    return Number(roundData.answer) / 1e8;
+  } catch {
+    return null;
+  }
 }
 
 /**

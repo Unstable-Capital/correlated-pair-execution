@@ -102,8 +102,8 @@ export class SwapExecutor extends ISwapExecutor {
       signalThresholdPrice: slippageResult.signalThresholdPrice,
       action,
       signal,
-      // Skip gas cost estimation RPC calls - aggregators already factor gas into routing
-      skipGasCostEstimation: true,
+      // Net-of-gas quote ranking disabled (SwapExecutor is not in the production pipeline)
+      quoteNetGas: false,
     };
 
     // Execute the swap

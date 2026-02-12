@@ -31,7 +31,8 @@ export const ALL_CONFIG_KEYS = [
   'targetNumTrades','approveToken','rollingRateLimitPeriodSec',
   'rollingRateLimitNumRequest','logFile','flashLoan','estimateGas',
   'thresholdMethod','signalBps','slippageMethod','executionSignalBpsDiff',
-  'strategyType','windowBlocks','manualSignal','skipOutlierRemoval'
+  'strategyType','windowBlocks','manualSignal','skipOutlierRemoval',
+  'quoteNetGas'
 ];
 
 // Valid flash loan options
@@ -257,6 +258,24 @@ function csvToConfig(config, csvPath) {
       }
     }
 
+    // Parse quoteNetGas (optional - defaults to false, meaning skip gas cost estimation in quote ranking)
+    const quoteNetGasCol = colIdx['quoteNetGas'];
+    if (quoteNetGasCol !== undefined && quoteNetGasCol !== -1) {
+      const rawQuoteNetGas = r[quoteNetGasCol]?.trim();
+      if (!rawQuoteNetGas) {
+        config.quoteNetGas.push(false);
+      } else {
+        try {
+          config.quoteNetGas.push(parseBool(rawQuoteNetGas, 'quoteNetGas'));
+        } catch {
+          console.error(`[Main] Invalid boolean at row ${rowIdx + 2} for quoteNetGas`);
+          process.exit(1);
+        }
+      }
+    } else {
+      config.quoteNetGas.push(false);
+    }
+
     // Parse thresholdMethod (optional - defaults to 'percentile')
     const thresholdMethodCol = colIdx['thresholdMethod'];
     if (thresholdMethodCol !== undefined && thresholdMethodCol !== -1) {
@@ -385,6 +404,8 @@ export function parseConfig() {
     manualSignal: [],
     // Skip outlier removal in mean calculation (optional - defaults to false)
     skipOutlierRemoval: [],
+    // Net-of-gas quote ranking (optional - defaults to false)
+    quoteNetGas: [],
     // read config from CSV file (global)
     configCsv: false,
     configCsvPath: 'config.csv',
@@ -472,6 +493,12 @@ export function parseConfig() {
           config.estimateGas.push(parseBool(v, '--estimate-gas'));
         }
         break;
+      case '--quote-net-gas':
+        {
+          const v = args[++i];
+          config.quoteNetGas.push(parseBool(v, '--quote-net-gas'));
+        }
+        break;
       case '--wallet-index':
         config.walletIndex.push(Number(args[++i]));
         break;
@@ -544,6 +571,7 @@ Options:
   --log-file <true|false>                       Enable per-pair log file (repeat per pair)
   --flash-loan <token0|token1|both|none>        Flash loan mode for leverage/deleverage (repeat per pair)
   --estimate-gas <true|false>                   Use gas estimation RPC calls (repeat per pair, default: false - uses fixed limits)
+  --quote-net-gas <true|false>                  Rank quotes by net-of-gas USD value via Chainlink ETH/USD (default: false)
   --threshold-method <percentile|bps>           Signal threshold calculation method (repeat per pair, default: percentile)
   --signal-bps <number>                         BPS deviation from mean for signal thresholds (repeat per pair, required for threshold-method=bps)
   --slippage-method <adaptive|targetBps>        Swap slippage calculation method (repeat per pair, default: adaptive)
@@ -623,6 +651,10 @@ Examples:
     console.error('Error: estimate-gas must be identical across all pairs');
     process.exit(1);
   }
+
+  // Fill in defaults for quoteNetGas (defaults to false - skip gas cost estimation in quote ranking)
+  while (config.quoteNetGas.length < commonLength) { config.quoteNetGas.push(false); }
+  ensureAll(config.quoteNetGas, v => typeof v === 'boolean', 'Error: quote-net-gas must be true/false');
 
   // Fill in defaults for conditionally-required params (for CLI mode without explicit values)
   while (config.highPercentile.length < commonLength) { config.highPercentile.push(null); }
