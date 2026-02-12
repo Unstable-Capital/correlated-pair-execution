@@ -14,15 +14,24 @@ import { parseWalletsFromEnv } from "../services/wallets.js";
 import { subscribeBlocks } from "../services/subscribeBlocks.js";
 
 // ---- Required keys and CSV header mapping ----
+// Always-required keys (must be provided for every pair regardless of mode)
 export const REQUIRED_KEYS = [
-  'chain','token0','token1','poolAddress','timeWindowDays','highPercentile','lowPercentile','binSize','walletIndex',
-  'requireLido','safetyMarginPercent','roundingMarginPercent','targetNumTrades','approveToken','rollingRateLimitPeriodSec','rollingRateLimitNumRequest','logFile','flashLoan','estimateGas'
+  'chain','token0','token1','poolAddress','timeWindowDays','walletIndex',
+  'requireLido','safetyMarginPercent','roundingMarginPercent','targetNumTrades','approveToken',
+  'rollingRateLimitPeriodSec','rollingRateLimitNumRequest','logFile','flashLoan','estimateGas'
 ];
 
-// All config keys including optional ones (for CSV output)
+// All config keys in stable column order (for CSV compatibility).
+// Explicit list — not [...REQUIRED_KEYS, ...] — so column positions don't shift
+// when keys move between required and conditionally-required.
 export const ALL_CONFIG_KEYS = [
-  ...REQUIRED_KEYS,
-  'thresholdMethod', 'signalBps', 'slippageMethod', 'executionSignalBpsDiff', 'strategyType', 'windowBlocks', 'manualSignal', 'skipOutlierRemoval'
+  'chain','token0','token1','poolAddress','timeWindowDays',
+  'highPercentile','lowPercentile','binSize',
+  'walletIndex','requireLido','safetyMarginPercent','roundingMarginPercent',
+  'targetNumTrades','approveToken','rollingRateLimitPeriodSec',
+  'rollingRateLimitNumRequest','logFile','flashLoan','estimateGas',
+  'thresholdMethod','signalBps','slippageMethod','executionSignalBpsDiff',
+  'strategyType','windowBlocks','manualSignal','skipOutlierRemoval'
 ];
 
 // Valid flash loan options
@@ -66,6 +75,94 @@ function parseCsvLine(line) {
   return out.map(s => s.trim());
 }
 
+// ---- Per-pair enforcement helpers ----
+// Each helper validates conditionally-required params and warns on unused params for a single pair.
+
+/**
+ * Enforce strategy type parameter rules for pair i.
+ * minuteBin: requires binSize and timeWindowDays; warns if windowBlocks provided.
+ * blockLastPrice: requires windowBlocks; warns if binSize or timeWindowDays provided.
+ */
+function enforceStrategyParams(config, i) {
+  const strategy = config.strategyType[i];
+  if (strategy === 'minuteBin') {
+    if (config.binSize[i] == null || !Number.isFinite(config.binSize[i]) || config.binSize[i] <= 0) {
+      console.error(`Error: binSize is required and must be > 0 for pair ${i} (strategyType=minuteBin)`);
+      process.exit(1);
+    }
+    if (config.timeWindowDays[i] == null || !Number.isFinite(config.timeWindowDays[i]) || config.timeWindowDays[i] <= 0) {
+      console.error(`Error: timeWindowDays is required and must be > 0 for pair ${i} (strategyType=minuteBin)`);
+      process.exit(1);
+    }
+    if (config.windowBlocks[i] != null) {
+      console.warn(`[Config] Warning: windowBlocks is ignored for pair ${i} (strategyType=minuteBin)`);
+    }
+  } else if (strategy === 'blockLastPrice') {
+    if (config.windowBlocks[i] == null || !Number.isInteger(config.windowBlocks[i]) || config.windowBlocks[i] <= 0) {
+      console.error(`Error: windowBlocks is required and must be a positive integer for pair ${i} (strategyType=blockLastPrice)`);
+      process.exit(1);
+    }
+    if (config.binSize[i] != null) {
+      console.warn(`[Config] Warning: binSize is ignored for pair ${i} (strategyType=blockLastPrice)`);
+    }
+    if (config.timeWindowDays[i] != null) {
+      console.warn(`[Config] Warning: timeWindowDays is ignored for pair ${i} (strategyType=blockLastPrice)`);
+    }
+  }
+}
+
+/**
+ * Enforce threshold method parameter rules for pair i.
+ * percentile: requires highPercentile and lowPercentile; warns if signalBps provided.
+ * bps: requires signalBps; warns if highPercentile or lowPercentile provided.
+ */
+function enforceThresholdParams(config, i) {
+  const method = config.thresholdMethod[i];
+  if (method === 'percentile') {
+    if (config.highPercentile[i] == null || !Number.isFinite(config.highPercentile[i])) {
+      console.error(`Error: highPercentile is required for pair ${i} (thresholdMethod=percentile)`);
+      process.exit(1);
+    }
+    if (config.lowPercentile[i] == null || !Number.isFinite(config.lowPercentile[i])) {
+      console.error(`Error: lowPercentile is required for pair ${i} (thresholdMethod=percentile)`);
+      process.exit(1);
+    }
+    if (config.signalBps[i] != null) {
+      console.warn(`[Config] Warning: signalBps is ignored for pair ${i} (thresholdMethod=percentile)`);
+    }
+  } else if (method === 'bps') {
+    if (config.signalBps[i] == null || !Number.isFinite(config.signalBps[i]) || config.signalBps[i] <= 0) {
+      console.error(`Error: signalBps is required and must be > 0 for pair ${i} (thresholdMethod=bps)`);
+      process.exit(1);
+    }
+    if (config.highPercentile[i] != null) {
+      console.warn(`[Config] Warning: highPercentile is ignored for pair ${i} (thresholdMethod=bps)`);
+    }
+    if (config.lowPercentile[i] != null) {
+      console.warn(`[Config] Warning: lowPercentile is ignored for pair ${i} (thresholdMethod=bps)`);
+    }
+  }
+}
+
+/**
+ * Enforce slippage method parameter rules for pair i.
+ * adaptive: warns if executionSignalBpsDiff provided.
+ * targetBps: requires executionSignalBpsDiff (can be negative, zero, or positive).
+ */
+function enforceSlippageParams(config, i) {
+  const method = config.slippageMethod[i];
+  if (method === 'adaptive') {
+    if (config.executionSignalBpsDiff[i] != null) {
+      console.warn(`[Config] Warning: executionSignalBpsDiff is ignored for pair ${i} (slippageMethod=adaptive)`);
+    }
+  } else if (method === 'targetBps') {
+    if (config.executionSignalBpsDiff[i] == null || !Number.isFinite(config.executionSignalBpsDiff[i])) {
+      console.error(`Error: executionSignalBpsDiff is required for pair ${i} (slippageMethod=targetBps)`);
+      process.exit(1);
+    }
+  }
+}
+
 // Convert CSV file into the provided config arrays (parse only; validation is in parseConfig)
 function csvToConfig(config, csvPath) {
   const full = path.resolve(process.cwd(), csvPath || 'config.csv');
@@ -103,9 +200,28 @@ function csvToConfig(config, csvPath) {
     // timeWindowDays is optional when windowBlocks is set
     const rawTimeWindow = r[col('timeWindowDays')]?.trim();
     config.timeWindowDays.push(rawTimeWindow ? Number(rawTimeWindow) : null);
-    config.highPercentile.push(Number(r[col('highPercentile')]));
-    config.lowPercentile.push(Number(r[col('lowPercentile')]));
-    config.binSize.push(Number(r[col('binSize')]));
+    // highPercentile, lowPercentile, binSize are conditionally required (see enforceThresholdParams/enforceStrategyParams)
+    const highPercentileCol = colIdx['highPercentile'];
+    if (highPercentileCol !== undefined && highPercentileCol !== -1) {
+      const rawHighPercentile = r[highPercentileCol]?.trim();
+      config.highPercentile.push(rawHighPercentile ? Number(rawHighPercentile) : null);
+    } else {
+      config.highPercentile.push(null);
+    }
+    const lowPercentileCol = colIdx['lowPercentile'];
+    if (lowPercentileCol !== undefined && lowPercentileCol !== -1) {
+      const rawLowPercentile = r[lowPercentileCol]?.trim();
+      config.lowPercentile.push(rawLowPercentile ? Number(rawLowPercentile) : null);
+    } else {
+      config.lowPercentile.push(null);
+    }
+    const binSizeCol = colIdx['binSize'];
+    if (binSizeCol !== undefined && binSizeCol !== -1) {
+      const rawBinSize = r[binSizeCol]?.trim();
+      config.binSize.push(rawBinSize ? Number(rawBinSize) : null);
+    } else {
+      config.binSize.push(null);
+    }
     config.walletIndex.push(Number(r[col('walletIndex')]));
     try { config.requireLido.push(parseBool(r[col('requireLido')], 'requireLido')); } catch { console.error(`[Main] Invalid boolean at row ${rowIdx + 2} for require-lido`); process.exit(1); }
     config.safetyMarginPercent.push(Number(r[col('safetyMarginPercent')]));
@@ -413,9 +529,9 @@ Options:
   --token0 <address>                            First token address (repeat per pair)
   --token1 <address>                            Second token address (repeat per pair)
   --pool-address <address>                      Uniswap pool address (repeat per pair)
-  --time-window-days <days>                     Time window for signal calculation (repeat per pair)
-  --high-percentile <number>                    High percentile threshold (repeat per pair)
-  --low-percentile <number>                     Lower percentile threshold (repeat per pair)
+  --time-window-days <days>                     Time window for signal calculation (required for strategy-type=minuteBin)
+  --high-percentile <number>                    High percentile threshold (required for threshold-method=percentile)
+  --low-percentile <number>                     Lower percentile threshold (required for threshold-method=percentile)
   --safety-margin-percent <percent>             Safety buffer below liquidation LTV (repeat per pair)
   --rounding-margin-percent <percent>           Rounding buffer below collateral LTV (repeat per pair)
   --target-num-trades <int>                     Leverage cycles to derive target LTV (repeat per pair)
@@ -423,7 +539,7 @@ Options:
   --require-lido <true|false>                   Require Lido functionality (repeat per pair)
   --rolling-rate-limit-period-sec <sec>         RPC limiter window (repeat per pair; must all match)
   --rolling-rate-limit-num-request <n>          RPC limiter max requests (repeat per pair; must all match)
-  --bin-size <sec>                              Bin size in seconds (repeat per pair)
+  --bin-size <sec>                              Bin size in seconds (required for strategy-type=minuteBin)
   --wallet-index <int>                          Wallet index from WALLETS_JSON (repeat per pair)
   --log-file <true|false>                       Enable per-pair log file (repeat per pair)
   --flash-loan <token0|token1|both|none>        Flash loan mode for leverage/deleverage (repeat per pair)
@@ -484,10 +600,7 @@ Examples:
 
   // Numeric and boolean validations
   function ensureAll(arr, pred, msg) { if (!arr.every(pred)) { console.error(msg); process.exit(1); } }
-  // timeWindowDays validation is deferred - checked per-pair after windowBlocks is filled
-  ensureAll(config.highPercentile, v => Number.isFinite(v), 'Error: high-percentile must be numbers');
-  ensureAll(config.lowPercentile, v => Number.isFinite(v), 'Error: low-percentile must be numbers');
-  ensureAll(config.binSize, v => Number.isFinite(v) && v > 0, 'Error: bin-size must be positive numbers');
+  // highPercentile, lowPercentile, binSize validation is deferred to per-pair enforcement helpers
   ensureAll(config.walletIndex, v => Number.isInteger(v) && v >= 0, 'Error: wallet-index must be non-negative integers');
   ensureAll(config.safetyMarginPercent, v => Number.isFinite(v), 'Error: safety-margin must be numbers');
   ensureAll(config.roundingMarginPercent, v => Number.isFinite(v), 'Error: rounding-margin must be numbers');
@@ -511,97 +624,33 @@ Examples:
     process.exit(1);
   }
 
-  // Fill in defaults for optional threshold configuration (for CLI mode without explicit values)
-  while (config.thresholdMethod.length < commonLength) {
-    config.thresholdMethod.push('percentile');
-  }
-  while (config.signalBps.length < commonLength) {
-    config.signalBps.push(null);
-  }
+  // Fill in defaults for conditionally-required params (for CLI mode without explicit values)
+  while (config.highPercentile.length < commonLength) { config.highPercentile.push(null); }
+  while (config.lowPercentile.length < commonLength) { config.lowPercentile.push(null); }
+  while (config.binSize.length < commonLength) { config.binSize.push(null); }
 
-  // Fill in defaults for optional slippage configuration (for CLI mode without explicit values)
-  while (config.slippageMethod.length < commonLength) {
-    config.slippageMethod.push('adaptive');
-  }
-  while (config.executionSignalBpsDiff.length < commonLength) {
-    config.executionSignalBpsDiff.push(null);
-  }
+  // Fill in defaults for optional configuration (for CLI mode without explicit values)
+  while (config.thresholdMethod.length < commonLength) { config.thresholdMethod.push('percentile'); }
+  while (config.signalBps.length < commonLength) { config.signalBps.push(null); }
+  while (config.slippageMethod.length < commonLength) { config.slippageMethod.push('adaptive'); }
+  while (config.executionSignalBpsDiff.length < commonLength) { config.executionSignalBpsDiff.push(null); }
+  while (config.strategyType.length < commonLength) { config.strategyType.push('minuteBin'); }
+  while (config.windowBlocks.length < commonLength) { config.windowBlocks.push(null); }
+  while (config.manualSignal.length < commonLength) { config.manualSignal.push(false); }
+  while (config.skipOutlierRemoval.length < commonLength) { config.skipOutlierRemoval.push(false); }
 
-  // Validate threshold configuration
+  // Validate optional enum/boolean types
   ensureAll(config.thresholdMethod, v => VALID_THRESHOLD_METHODS.includes(v), 'Error: threshold-method must be percentile/bps');
-
-  // Validate thresholdMethod='bps' requirements
-  for (let i = 0; i < commonLength; i++) {
-    if (config.thresholdMethod[i] === 'bps') {
-      if (config.signalBps[i] == null || !Number.isFinite(config.signalBps[i]) || config.signalBps[i] <= 0) {
-        console.error(`Error: signalBps is required and must be > 0 for pair ${i} when using thresholdMethod=bps`);
-        process.exit(1);
-      }
-    }
-  }
-
-  // Validate slippage configuration
   ensureAll(config.slippageMethod, v => VALID_SLIPPAGE_METHODS.includes(v), 'Error: slippage-method must be adaptive/targetBps');
-
-  // Validate slippageMethod='targetBps' requirements
-  for (let i = 0; i < commonLength; i++) {
-    if (config.slippageMethod[i] === 'targetBps') {
-      // executionSignalBpsDiff can be negative (looser), zero (at signal), or positive (stricter)
-      if (config.executionSignalBpsDiff[i] == null || !Number.isFinite(config.executionSignalBpsDiff[i])) {
-        console.error(`Error: executionSignalBpsDiff is required for pair ${i} when using slippageMethod=targetBps`);
-        process.exit(1);
-      }
-    }
-  }
-
-  // Fill in defaults for optional strategy configuration (for CLI mode without explicit values)
-  while (config.strategyType.length < commonLength) {
-    config.strategyType.push('minuteBin');
-  }
-  while (config.windowBlocks.length < commonLength) {
-    config.windowBlocks.push(null);
-  }
-
-  // Fill in defaults for optional manual signal mode (for CLI mode without explicit values)
-  while (config.manualSignal.length < commonLength) {
-    config.manualSignal.push(false);
-  }
-
-  // Fill in defaults for optional skipOutlierRemoval (for CLI mode without explicit values)
-  while (config.skipOutlierRemoval.length < commonLength) {
-    config.skipOutlierRemoval.push(false);
-  }
-
-  // Validate manual signal configuration
+  ensureAll(config.strategyType, v => VALID_STRATEGY_TYPES.includes(v), 'Error: strategy-type must be minuteBin/blockLastPrice');
   ensureAll(config.manualSignal, v => typeof v === 'boolean', 'Error: manual-signal must be true/false');
   ensureAll(config.skipOutlierRemoval, v => typeof v === 'boolean', 'Error: skip-outlier-removal must be true/false');
 
-  // Validate strategy configuration
-  ensureAll(config.strategyType, v => VALID_STRATEGY_TYPES.includes(v), 'Error: strategy-type must be minuteBin/blockLastPrice');
-
-  // Validate blockLastPrice requirements and timeWindowDays
+  // Per-pair enforcement of conditionally-required params and warnings for unused params
   for (let i = 0; i < commonLength; i++) {
-    if (config.strategyType[i] === 'blockLastPrice') {
-      if (config.windowBlocks[i] == null || !Number.isInteger(config.windowBlocks[i]) || config.windowBlocks[i] <= 0) {
-        console.error(`Error: windowBlocks is required and must be a positive integer for pair ${i} when using blockLastPrice strategy`);
-        process.exit(1);
-      }
-    }
-
-    // Require either windowBlocks or timeWindowDays (not both needed, but at least one)
-    const hasWindowBlocks = config.windowBlocks[i] != null && Number.isInteger(config.windowBlocks[i]) && config.windowBlocks[i] > 0;
-    const hasTimeWindow = config.timeWindowDays[i] != null && Number.isFinite(config.timeWindowDays[i]) && config.timeWindowDays[i] > 0;
-
-    if (!hasWindowBlocks && !hasTimeWindow) {
-      console.error(`Error: Either windowBlocks or timeWindowDays is required for pair ${i}`);
-      process.exit(1);
-    }
-
-    // Validate timeWindowDays if provided
-    if (config.timeWindowDays[i] != null && (!Number.isFinite(config.timeWindowDays[i]) || config.timeWindowDays[i] <= 0)) {
-      console.error(`Error: timeWindowDays must be a positive number for pair ${i}`);
-      process.exit(1);
-    }
+    enforceStrategyParams(config, i);
+    enforceThresholdParams(config, i);
+    enforceSlippageParams(config, i);
   }
 
   // Enforce rolling rate limiter identical across pairs

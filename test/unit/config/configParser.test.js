@@ -38,8 +38,7 @@ console.log('--- Exported Constants Tests ---');
 
 if (test('REQUIRED_KEYS contains all expected required keys', () => {
   const expectedKeys = [
-    'chain', 'token0', 'token1', 'poolAddress', 'timeWindowDays',
-    'highPercentile', 'lowPercentile', 'binSize', 'walletIndex',
+    'chain', 'token0', 'token1', 'poolAddress', 'timeWindowDays', 'walletIndex',
     'requireLido', 'safetyMarginPercent', 'roundingMarginPercent',
     'targetNumTrades', 'approveToken', 'rollingRateLimitPeriodSec',
     'rollingRateLimitNumRequest', 'logFile', 'flashLoan', 'estimateGas'
@@ -50,7 +49,13 @@ if (test('REQUIRED_KEYS contains all expected required keys', () => {
 })) passed++; else failed++;
 
 if (test('REQUIRED_KEYS has expected length', () => {
-  assert.strictEqual(REQUIRED_KEYS.length, 19);
+  assert.strictEqual(REQUIRED_KEYS.length, 16);
+})) passed++; else failed++;
+
+if (test('REQUIRED_KEYS does not contain conditionally-required keys', () => {
+  assert.ok(!REQUIRED_KEYS.includes('highPercentile'), 'highPercentile should be conditionally required');
+  assert.ok(!REQUIRED_KEYS.includes('lowPercentile'), 'lowPercentile should be conditionally required');
+  assert.ok(!REQUIRED_KEYS.includes('binSize'), 'binSize should be conditionally required');
 })) passed++; else failed++;
 
 if (test('VALID_FLASH_LOAN_OPTIONS has correct values', () => {
@@ -279,8 +284,10 @@ if (test('REQUIRED_KEYS first element is chain', () => {
   assert.strictEqual(REQUIRED_KEYS[0], 'chain');
 })) passed++; else failed++;
 
-if (test('REQUIRED_KEYS last element is estimateGas', () => {
-  assert.strictEqual(REQUIRED_KEYS[REQUIRED_KEYS.length - 1], 'estimateGas');
+if (test('ALL_CONFIG_KEYS includes conditionally-required keys', () => {
+  assert.ok(ALL_CONFIG_KEYS.includes('highPercentile'), 'highPercentile in ALL_CONFIG_KEYS');
+  assert.ok(ALL_CONFIG_KEYS.includes('lowPercentile'), 'lowPercentile in ALL_CONFIG_KEYS');
+  assert.ok(ALL_CONFIG_KEYS.includes('binSize'), 'binSize in ALL_CONFIG_KEYS');
 })) passed++; else failed++;
 
 if (test('REQUIRED_KEYS has no duplicates', () => {
