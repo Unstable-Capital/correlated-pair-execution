@@ -35,7 +35,7 @@ import { Signal, isMeanRevertSignal } from './constants.js';
 import { enableQuietMode, disableQuietMode, isQuietMode, consoleWrite, writeToStream, printRpcStats, resetRpcStats, startCycle, endCycle, printCycleAnalysis } from './logger.js';
 import { CONFIG_FIELDS, getModifiableConfigs, validateConfigUpdate } from '../config/configValidation.js';
 import { ActionContext } from './actions/ActionContext.js';
-import { fetchPosition } from './utils.js';
+import { fetchPosition, fetchChainlinkEthUsd } from './utils.js';
 import { getComparedQuotes } from '../aggregator/swapUtils.js';
 import { getQuote as getUniswapDirectQuote } from '../aggregator/adapters/uniswapDirect.js';
 import { adapters } from '../aggregator/list.js';
@@ -2071,7 +2071,23 @@ Examples:
     const amount = ethers.parseUnits(testAmount.toString(), fromDecimals).toString();
 
     // Get threshold/target info
-    const meanPrice = thresholdInfo.thresholds.mu;
+    // In Lido mode, thresholds.mu is a ratio (lastMidPrice / lidoPrice), not the actual swap price.
+    // Convert to swap price space using currentLidoPrice (same as SignalExecutor._prepareMeanPrice).
+    const requireLido = cfg.requireLido ?? false;
+    let meanPrice = thresholdInfo.thresholds.mu;
+    if (requireLido) {
+      // Get Lido price: prefer cfg (set after first cycle), fall back to clean data
+      let currentLidoPrice = cfg.currentLidoPrice;
+      if (!currentLidoPrice) {
+        const cleanData = pair.executor?.getCleanData?.();
+        currentLidoPrice = cleanData?.at(-1)?.lidoPrice;
+      }
+      if (currentLidoPrice > 0) {
+        meanPrice = thresholdInfo.thresholds.mu * currentLidoPrice;
+      } else {
+        print('[REPL] Warning: Lido mode but currentLidoPrice not available - mean price may be inaccurate');
+      }
+    }
     const isMeanRevert = isMeanRevertSignal(signalArg);
     const signalBps = cfg.signalBps || 0;
     const executionSignalBpsDiff = cfg.executionSignalBpsDiff ?? 0;
@@ -2122,15 +2138,28 @@ Examples:
     try {
       const provider = cfg.signer?.provider;
 
+      // Get USD prices from cached position for gas cost bps calculation
+      const aggregatedPos = cfg.lendingProviderManager?.readAggregatedPosition?.({ userAddress: cfg.signer?.address });
+      const fromPriceUsd = aggregatedPos?.[fromSlot]?.usdPrice ? Number(aggregatedPos[fromSlot].usdPrice) : null;
+      const toPriceUsd = aggregatedPos?.[toSlot]?.usdPrice ? Number(aggregatedPos[toSlot].usdPrice) : null;
+
+      // Fire gas data promises in parallel with quote fetching
+      const gasFetchPromise = provider ? provider.getFeeData() : null;
+      const nativeTokenPriceUsdPromise = provider ? fetchChainlinkEthUsd(provider, cfg.chain) : null;
+
       // Build meta for quote comparison
       const meta = {
         fromDecimals,
         toDecimals,
         fromSymbol,
         toSymbol,
+        fromPriceUsd,
+        toPriceUsd,
         swapDirection,
         poolAddress: cfg.poolAddress,
-        quoteNetGas: false, // REPL uses gross output ranking for faster response
+        quoteNetGas: true,
+        gasFetchPromise,
+        nativeTokenPriceUsdPromise,
       };
 
       // Fire UniswapDirect quote in parallel with aggregator quotes
@@ -2197,7 +2226,7 @@ Examples:
       const cycleResult = endCycle();
 
       // Display results
-      this._displayQuoteResults(result.quotes, meta, cycleResult, targetPrice, slippageMethod, meanPrice, amount);
+      this._displayQuoteResults(result.quotes, meta, cycleResult, targetPrice, slippageMethod, meanPrice, amount, result.gasPrice, result.nativeTokenPriceUsd);
 
     } catch (error) {
       endCycle();
@@ -2209,7 +2238,7 @@ Examples:
    * Display quote results with timing analysis.
    * @private
    */
-  _displayQuoteResults(quotes, meta, cycleResult, targetPrice, slippageMethod, meanPrice, inputAmount) {
+  _displayQuoteResults(quotes, meta, cycleResult, targetPrice, slippageMethod, meanPrice, inputAmount, gasPrice = 0n, nativeTokenPriceUsd = null) {
     const events = cycleResult?.events || [];
 
     // Group events by adapter
@@ -2238,8 +2267,8 @@ Examples:
     });
 
     // Header
-    print(`\n  ${'Adapter'.padEnd(12)} ${'Price'.padStart(8)} ${'Build'.padStart(8)} ${'Slip1'.padStart(10)} ${'Slip2'.padStart(10)} ${'BpsMean'.padStart(9)} ${'BpsTarget'.padStart(10)} ${'Output'.padStart(14)} ${'Result'}`);
-    print('  ' + '─'.repeat(119));
+    print(`\n  ${'Adapter'.padEnd(12)} ${'Price'.padStart(8)} ${'Build'.padStart(8)} ${'Slip1'.padStart(10)} ${'Slip2'.padStart(10)} ${'BpsMean'.padStart(9)} ${'BpsTarget'.padStart(10)} ${'Gross'.padStart(14)} ${'Gas'.padStart(20)} ${'Net'.padStart(10)}`);
+    print('  ' + '─'.repeat(139));
 
     // Display each quote with timing
     for (const quote of sortedQuotes) {
@@ -2275,8 +2304,6 @@ Examples:
         slip2 = '-';
       }
 
-      const output = quoteOutputNum.toFixed(6);
-
       // Calculate quote price in token1/token0 terms (same frame as Target)
       // For TOKEN1_TO_TOKEN0: quotePrice = token0/token1, so invert to get token1/token0
       // For TOKEN0_TO_TOKEN1: quotePrice = token1/token0, already in correct frame
@@ -2300,18 +2327,38 @@ Examples:
         bpsTarget = (bpsTargetNum >= 0 ? '+' : '') + bpsTargetNum.toFixed(2);
       }
 
-      // Determine result status
-      let result = '✓';
-      if (quote.netValueUsd !== undefined) {
-        result = `$${quote.netValueUsd.toFixed(2)}`;
+      // Calculate gross output (token amount), gas cost, and net output (USD)
+      const grossCol = quoteOutputNum.toFixed(6);
+      let gasCol = '-';
+      let netCol = '-';
+      const grossUsd = meta.toPriceUsd ? quoteOutputNum * meta.toPriceUsd : null;
+      if (nativeTokenPriceUsd && grossUsd != null && quote.estimatedGas > 0n && gasPrice > 0n) {
+        const gasCostWei = quote.estimatedGas * gasPrice;
+        const gasCostEth = Number(gasCostWei) / 1e18;
+        const gasCostUsd = gasCostEth * nativeTokenPriceUsd;
+        const gasBps = grossUsd > 0 ? (gasCostUsd / grossUsd) * 10000 : 0;
+        const gasUsdStr = gasCostUsd < 0.01 ? gasCostUsd.toFixed(4) : gasCostUsd.toFixed(2);
+        gasCol = `$${gasUsdStr} (${gasBps.toFixed(2)}bps)`;
+        netCol = `$${(grossUsd - gasCostUsd).toFixed(2)}`;
+      } else if (grossUsd != null) {
+        netCol = `$${grossUsd.toFixed(2)}`;
       }
 
-      print(`  ${adapterName.padEnd(12)} ${String(priceMs === '-' ? priceMs : priceMs + 'ms').padStart(8)} ${String(buildMs === '-' ? buildMs : buildMs + 'ms').padStart(8)} ${slip1.padStart(10)} ${slip2.padStart(10)} ${bpsMean.padStart(9)} ${bpsTarget.padStart(10)} ${output.padStart(14)} ${result}`);
+      print(`  ${adapterName.padEnd(12)} ${String(priceMs === '-' ? priceMs : priceMs + 'ms').padStart(8)} ${String(buildMs === '-' ? buildMs : buildMs + 'ms').padStart(8)} ${slip1.padStart(10)} ${slip2.padStart(10)} ${bpsMean.padStart(9)} ${bpsTarget.padStart(10)} ${grossCol.padStart(14)} ${gasCol.padStart(20)} ${netCol.padStart(10)}`);
     }
 
-    print('  ' + '─'.repeat(119));
+    print('  ' + '─'.repeat(139));
     print(`  Slip1 = baseline slippage, Slip2 = calculated slippage (quote-to-target buffer)`);
     print(`  BpsMean/BpsTarget = bps from mean/target in token1/token0 terms (BpsTarget = BpsMean - Target)`);
+
+    // Show failed adapters
+    const failedEvents = events.filter(e => e.type === 'FETCH_FAIL');
+    if (failedEvents.length > 0) {
+      print('');
+      for (const e of failedEvents) {
+        print(`  ⚠ ${e.name} (${e.durationMs}ms)`);
+      }
+    }
     print('');
   }
 
