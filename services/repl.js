@@ -40,6 +40,7 @@ import { getComparedQuotes } from '../aggregator/swapUtils.js';
 import { getQuote as getUniswapDirectQuote } from '../aggregator/adapters/uniswapDirect.js';
 import { adapters } from '../aggregator/list.js';
 import { actionToSwapDirection, TradeDirection, calculateTargetPrice } from './swap/swapConstants.js';
+import { uniswapPoolAbi } from '../config/abis/index.js';
 
 const VALID_SIGNALS = Object.values(Signal);
 
@@ -2162,8 +2163,16 @@ Examples:
         nativeTokenPriceUsdPromise,
       };
 
-      // Fire UniswapDirect quote in parallel with aggregator quotes
+      // Fire slot0 mid price + UniswapDirect quote in parallel with aggregator quotes
       const uniswapStartMs = Date.now();
+      const slot0Promise = (cfg.poolAddress && provider)
+        ? new ethers.Contract(cfg.poolAddress, uniswapPoolAbi, provider).slot0()
+            .then(r => ({ data: r, durationMs: Date.now() - uniswapStartMs }))
+            .catch(err => {
+              print(`[REPL] slot0 failed: ${err.message}`);
+              return null;
+            })
+        : Promise.resolve(null);
       const uniswapPromise = (cfg.poolAddress && provider && !adapterFilter)
         ? getUniswapDirectQuote(cfg.chain, fromToken, toToken, amount, { provider, poolAddress: cfg.poolAddress })
             .catch(err => {
@@ -2172,7 +2181,7 @@ Examples:
             })
         : Promise.resolve(null);
 
-      let result, uniswapRaw;
+      let result, uniswapRaw, slot0Result;
       if (uniswapOnly) {
         // UniswapDirect only — skip aggregator quotes
         if (!cfg.poolAddress || !provider) {
@@ -2180,11 +2189,14 @@ Examples:
           endCycle();
           return;
         }
-        uniswapRaw = await getUniswapDirectQuote(cfg.chain, fromToken, toToken, amount, { provider, poolAddress: cfg.poolAddress });
+        [uniswapRaw, slot0Result] = await Promise.all([
+          getUniswapDirectQuote(cfg.chain, fromToken, toToken, amount, { provider, poolAddress: cfg.poolAddress }),
+          slot0Promise,
+        ]);
         result = { quotes: [], gasPrice: 0n };
       } else {
         // Call getComparedQuotes - this uses all the production slippage logic
-        [result, uniswapRaw] = await Promise.all([
+        [result, uniswapRaw, slot0Result] = await Promise.all([
           getComparedQuotes({
             chain: cfg.chain,
             fromToken,
@@ -2206,7 +2218,18 @@ Examples:
             signal: signalArg,
           }),
           uniswapPromise,
+          slot0Promise,
         ]);
+      }
+
+      // Calculate pool mid price from slot0 sqrtPriceX96 (token1/token0 terms)
+      let poolMidPrice = null;
+      let slot0DurationMs = null;
+      if (slot0Result) {
+        const sqrtPriceX96 = slot0Result.data.sqrtPriceX96 ?? slot0Result.data[0];
+        const sqrtRatio = Number(sqrtPriceX96) / Math.pow(2, 96);
+        poolMidPrice = Math.pow(sqrtRatio, 2);
+        slot0DurationMs = slot0Result.durationMs;
       }
 
       // Merge UniswapDirect quote into results for display
@@ -2226,7 +2249,7 @@ Examples:
       const cycleResult = endCycle();
 
       // Display results
-      this._displayQuoteResults(result.quotes, meta, cycleResult, targetPrice, slippageMethod, meanPrice, amount, result.gasPrice, result.nativeTokenPriceUsd);
+      this._displayQuoteResults(result.quotes, meta, cycleResult, targetPrice, slippageMethod, meanPrice, amount, result.gasPrice, result.nativeTokenPriceUsd, poolMidPrice, slot0DurationMs);
 
     } catch (error) {
       endCycle();
@@ -2238,7 +2261,7 @@ Examples:
    * Display quote results with timing analysis.
    * @private
    */
-  _displayQuoteResults(quotes, meta, cycleResult, targetPrice, slippageMethod, meanPrice, inputAmount, gasPrice = 0n, nativeTokenPriceUsd = null) {
+  _displayQuoteResults(quotes, meta, cycleResult, targetPrice, slippageMethod, meanPrice, inputAmount, gasPrice = 0n, nativeTokenPriceUsd = null, poolMidPrice = null, slot0DurationMs = null) {
     const events = cycleResult?.events || [];
 
     // Group events by adapter
@@ -2275,7 +2298,8 @@ Examples:
       const adapterName = quote.protocol;
       const timing = adapterEvents.get(adapterName) || {};
 
-      const priceMs = timing.price?.durationMs ?? '-';
+      // UniswapDirect doesn't go through the cycle event system — use fetchDurationMs
+      const priceMs = adapterName === 'UniswapDirect' ? (quote.fetchDurationMs ?? '-') : (timing.price?.durationMs ?? '-');
       const buildMs = timing.build?.durationMs ?? '-';
 
       // Slip1 = baseline slippage (used in first call for KyberSwap/ParaSwap, or locked for Odos)
@@ -2345,6 +2369,19 @@ Examples:
       }
 
       print(`  ${adapterName.padEnd(12)} ${String(priceMs === '-' ? priceMs : priceMs + 'ms').padStart(8)} ${String(buildMs === '-' ? buildMs : buildMs + 'ms').padStart(8)} ${slip1.padStart(10)} ${slip2.padStart(10)} ${bpsMean.padStart(9)} ${bpsTarget.padStart(10)} ${grossCol.padStart(14)} ${gasCol.padStart(20)} ${netCol.padStart(10)}`);
+    }
+
+    // Display PoolMid row (not a real quote — just on-chain mid price from slot0)
+    if (poolMidPrice && meanPrice) {
+      const midPriceMs = slot0DurationMs ?? '-';
+      const midBpsMeanNum = ((poolMidPrice - meanPrice) / meanPrice) * 10000;
+      const midBpsMean = (midBpsMeanNum >= 0 ? '+' : '') + midBpsMeanNum.toFixed(2);
+      let midBpsTarget = '-';
+      if (targetPrice) {
+        const midBpsTargetNum = ((poolMidPrice - targetPrice) / targetPrice) * 10000;
+        midBpsTarget = (midBpsTargetNum >= 0 ? '+' : '') + midBpsTargetNum.toFixed(2);
+      }
+      print(`  ${'PoolMid'.padEnd(12)} ${String(midPriceMs === '-' ? midPriceMs : midPriceMs + 'ms').padStart(8)} ${'-'.padStart(8)} ${'-'.padStart(10)} ${'-'.padStart(10)} ${midBpsMean.padStart(9)} ${midBpsTarget.padStart(10)} ${'-'.padStart(14)} ${'-'.padStart(20)} ${'-'.padStart(10)}`);
     }
 
     print('  ' + '─'.repeat(139));
