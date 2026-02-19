@@ -332,6 +332,108 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
   }
 
   /**
+   * Override computeThresholds to use WASM when available.
+   * Falls back to base class JS path for percentile mode or when WASM not loaded.
+   */
+  computeThresholds(cleanData, params) {
+    if (!this._wasm || params.thresholdMethod !== 'bps') {
+      return super.computeThresholds(cleanData, params);
+    }
+
+    // Fast extraction into reusable Float64Array buffer
+    const { count, values: buf } = this._extractValuesFast(cleanData, params.requireLido);
+    if (count < 2) {
+      console.log(`[MeanStrategy] Insufficient history. Found ${count} valid records.`);
+      return {
+        mu: null, thresholdHigh: null, thresholdLow: null,
+        currentValue: null, currentValuePercentile: null, lastMidPrice: null,
+      };
+    }
+
+    const currentValue = buf[count - 1];
+    const values = buf.subarray(0, count);
+    const lastMidPrice = cleanData[cleanData.length - 1]?.lastMidPrice || null;
+
+    // WASM dispatch
+    let result;
+    if (this.skipOutlierRemoval) {
+      const raw = this._wasm.compute_stats_fast(values, params.signalBps);
+      result = {
+        mu: raw[0], sigma: raw[1],
+        thresholdHigh: raw[2], thresholdLow: raw[3],
+        filteredCount: raw[4], outlierCount: raw[5], zThreshold: raw[6],
+      };
+      console.log(
+        `[ArithmeticMeanStrategy] BPS thresholds (signalBps=${params.signalBps}): ` +
+        `µ=${result.mu.toFixed(6)}, low=${result.thresholdLow.toFixed(6)}, high=${result.thresholdHigh.toFixed(6)}, n=${result.filteredCount} [WASM]`
+      );
+    } else {
+      const raw = this._wasm.compute_stats_mad(
+        values, params.signalBps,
+        this.madScale, this.initialZ, this.zIncrement, this.maxZ, this.maxRemovalRatio,
+      );
+      result = {
+        mu: raw[0], sigma: raw[1],
+        thresholdHigh: raw[2], thresholdLow: raw[3],
+        filteredCount: raw[4], outlierCount: raw[5], zThreshold: raw[6],
+      };
+      console.log(
+        `[ArithmeticMeanStrategy] BPS thresholds (signalBps=${params.signalBps}): ` +
+        `µ=${result.mu.toFixed(6)}, low=${result.thresholdLow.toFixed(6)}, high=${result.thresholdHigh.toFixed(6)}, n=${result.filteredCount} [WASM-MAD]`
+      );
+    }
+
+    // Calculate percentile of current value
+    let currentValuePercentile = 50;
+    if (result.sigma > 0) {
+      const currentValueZ = (currentValue - result.mu) / result.sigma;
+      const pct = this._normalCdf(currentValueZ) * 100;
+      currentValuePercentile = Math.min(Math.max(pct, 0), 100);
+    } else {
+      console.warn('[MeanStrategy] sigma is zero, defaulting percentile to 50');
+    }
+
+    return {
+      mu: result.mu,
+      thresholdHigh: result.thresholdHigh,
+      thresholdLow: result.thresholdLow,
+      currentValue,
+      currentValuePercentile,
+      lastMidPrice,
+    };
+  }
+
+  /**
+   * Fast value extraction into a reusable Float64Array buffer.
+   * Avoids .filter().map() intermediate array allocations.
+   * @param {Array<Object>} cleanData - Aggregated clean data records
+   * @param {boolean} requireLido - Whether to use Lido ratio mode
+   * @returns {{values: Float64Array, count: number}}
+   */
+  _extractValuesFast(cleanData, requireLido) {
+    const n = cleanData.length;
+    if (!this._valuesBuffer || this._valuesBuffer.length < n) {
+      this._valuesBuffer = new Float64Array(Math.ceil(n * 1.2));
+    }
+    let count = 0;
+    if (requireLido) {
+      for (let i = 0; i < n; i++) {
+        const r = cleanData[i];
+        if (r.lastMidPrice > 0 && r.lidoPrice > 0) {
+          this._valuesBuffer[count++] = r.lastMidPrice / r.lidoPrice;
+        }
+      }
+    } else {
+      for (let i = 0; i < n; i++) {
+        if (cleanData[i].lastMidPrice > 0) {
+          this._valuesBuffer[count++] = cleanData[i].lastMidPrice;
+        }
+      }
+    }
+    return { values: this._valuesBuffer, count };
+  }
+
+  /**
    * Get the filtered values for debugging/analysis.
    * @param {Array<number>} values - Price values
    * @returns {{filtered: Array<number>, outliers: Array<{value: number, z: number}>}}

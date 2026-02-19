@@ -12,3 +12,10 @@
 
 node_modules/
 20*/
+
+# Foundry
+lib/
+
+# WASM build artifacts
+wasm/compute-stats/target/
+wasm/compute-stats/pkg/

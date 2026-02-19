@@ -779,6 +779,17 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
     const meanStrategy = new ArithmeticMeanStrategy({
       skipOutlierRemoval: cfg.skipOutlierRemoval ?? false,
     });
+
+    // Initialize WASM compute module for fast threshold computation
+    try {
+      const { initWasm } = await import('./strategies/mean/wasmCompute.js');
+      const wasm = await initWasm();
+      meanStrategy._wasm = wasm;
+      console.log(`[Main] WASM compute module ready for pair ${i}`);
+    } catch (err) {
+      console.warn(`[Main] WASM compute not available, using JS fallback: ${err.message}`);
+    }
+
     const signalExecutor = createSignalExecutor({ meanStrategy });
     console.log(`[Main] SignalExecutor created for pair ${i} (skipOutlierRemoval=${cfg.skipOutlierRemoval ?? false})`);
 

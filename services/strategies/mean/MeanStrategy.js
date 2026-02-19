@@ -73,12 +73,8 @@ export class MeanStrategy {
     if (values.length < 2) {
       console.log(`[MeanStrategy] Insufficient history. Found ${values.length} valid records.`);
       return {
-        mu: null,
-        thresholdHigh: null,
-        thresholdLow: null,
-        currentValue: null,
-        currentValuePercentile: null,
-        lastMidPrice: null,
+        mu: null, thresholdHigh: null, thresholdLow: null,
+        currentValue: null, currentValuePercentile: null, lastMidPrice: null,
       };
     }
 

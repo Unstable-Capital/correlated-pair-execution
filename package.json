@@ -8,7 +8,8 @@
     "test:unit": "node --test test/unit/**/*.test.js",
     "test:integration": "node --test test/integration/**/*.test.js",
     "test:fork": "node --test test/fork/**/*.test.js",
-    "test:all": "node --test test/**/*.test.js"
+    "test:all": "node --test test/**/*.test.js",
+    "build:wasm": "cd wasm/compute-stats && wasm-pack build --target nodejs --release"
   },
   "keywords": [],
   "author": "",
