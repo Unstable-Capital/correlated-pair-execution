@@ -42,6 +42,8 @@ export class CleanDataManager {
     this.cleanData = [];
     // Map from unitKey to array index for O(1) lookups
     this.blockIndex = new Map();
+    // Track in-flight async write so shutdown/tests can await it
+    this._pendingWrite = null;
   }
 
   /**
@@ -209,9 +211,11 @@ export class CleanDataManager {
     // Trim old data
     this.trimOld();
 
-    // Append updated records to file
+    // Append updated records to file (async, non-blocking — in-memory data is already current)
     if (linesToAppend.length) {
-      fs.appendFileSync(this.cleanFilePath, linesToAppend.join(''), { encoding: 'utf8' });
+      this._pendingWrite = fs.promises.appendFile(this.cleanFilePath, linesToAppend.join(''), 'utf8')
+        .catch(err => console.error('[CleanDataManager] Async file append failed:', err))
+        .finally(() => { this._pendingWrite = null; });
     }
 
     console.log(`[CleanDataManager] Updated clean data, last unit @${nowKey}, n=${this.cleanData.length}`);
