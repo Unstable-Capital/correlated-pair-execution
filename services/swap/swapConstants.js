@@ -35,13 +35,19 @@ export function actionToSwapDirection(action) {
 
   // LONG_TOKEN0: borrow token1, swap token1 → token0
   // CLOSE_LONG_TOKEN1: withdraw token1, swap token1 → token0
-  if (action === 'LONG_TOKEN0' || action === 'CLOSE_LONG_TOKEN1') {
+  // WITHDRAW_AND_LONG_TOKEN0: withdraw supply + swap token1 → token0 (flash loan combined)
+  // CLOSE_LONG_TOKEN1_AND_SUPPLY: swap token1 → token0 + supply (flash loan combined)
+  if (action === 'LONG_TOKEN0' || action === 'CLOSE_LONG_TOKEN1' ||
+      action === 'WITHDRAW_AND_LONG_TOKEN0' || action === 'CLOSE_LONG_TOKEN1_AND_SUPPLY') {
     return TradeDirection.TOKEN1_TO_TOKEN0;
   }
 
   // LONG_TOKEN1: borrow token0, swap token0 → token1
   // CLOSE_LONG_TOKEN0: withdraw token0, swap token0 → token1
-  if (action === 'LONG_TOKEN1' || action === 'CLOSE_LONG_TOKEN0') {
+  // WITHDRAW_AND_LONG_TOKEN1: withdraw supply + swap token0 → token1 (flash loan combined)
+  // CLOSE_LONG_TOKEN0_AND_SUPPLY: swap token0 → token1 + supply (flash loan combined)
+  if (action === 'LONG_TOKEN1' || action === 'CLOSE_LONG_TOKEN0' ||
+      action === 'WITHDRAW_AND_LONG_TOKEN1' || action === 'CLOSE_LONG_TOKEN0_AND_SUPPLY') {
     return TradeDirection.TOKEN0_TO_TOKEN1;
   }
 

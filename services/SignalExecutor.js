@@ -74,6 +74,7 @@ export class SignalExecutor {
     // Track successful tx hashes - defined outside try for access in catch block
     // Handlers push to this array when txs succeed
     const successfulTxHashes = [];
+    let positionRefreshAttempted = false;
 
     try {
       // Step 1: Compute thresholds from price data (no position needed)
@@ -138,7 +139,7 @@ export class SignalExecutor {
         );
         // Refresh position after successful action
         // Invalidate lower caches and fetch fresh data
-        let positionRefreshAttempted = false; // Track to avoid double-fetch in catch
+        positionRefreshAttempted = true; // Track to avoid double-fetch in catch
         if (successfulTxHashes.length > 0) {
           this._invalidateLowerCaches(config);
           positionRefreshAttempted = true;
@@ -577,13 +578,28 @@ export class SignalExecutor {
         relativePosition = rangeLow > 0 ? (distanceFromMean / rangeLow) * 100 : 0;
       }
 
+      // Compute mean mid price (handles Lido ratio → actual price conversion)
+      // In Lido mode, mu is a ratio (midPrice/lidoPrice) — convert to actual Uniswap price.
+      // In non-Lido mode, mu is already the mean mid price.
+      let meanMidPrice = thresholds.mu;
+      if (requireLido) {
+        const currentLidoPrice = this._getCurrentLidoPrice(cleanData);
+        if (Number.isFinite(currentLidoPrice) && currentLidoPrice > 0) {
+          meanMidPrice = thresholds.mu * currentLidoPrice;
+        } else {
+          meanMidPrice = null; // mu is a ratio — not usable as a price without lidoPrice
+        }
+      }
+
       return {
         thresholds: {
           mu: thresholds.mu,
+          sigma: thresholds.sigma,
           thresholdHigh: thresholds.thresholdHigh,
           thresholdLow: thresholds.thresholdLow,
           lastMidPrice: thresholds.lastMidPrice,
         },
+        meanMidPrice, // mean in actual Uniswap price space (Lido-adjusted if applicable)
         currentValue: thresholds.currentValue,
         currentValuePercentile: thresholds.currentValuePercentile,
         computedSignal,

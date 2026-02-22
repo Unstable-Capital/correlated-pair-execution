@@ -26,6 +26,7 @@ import path from "path";
 import fs from "fs";
 import { parseConfig, configToCsv } from "./config/configParser.js";
 import { initializePair, formatStartTimestamp } from "./services/pairInitializer.js";
+import { initializeDCPair } from "./services/dataCollection/initializeDCPair.js";
 import { installConsoleIntercept } from "./services/logger.js";
 import { initRateLimiter } from "./services/rateLimiter.js";
 import { LidoFetcher } from "./services/lidoFetcher.js";
@@ -134,11 +135,20 @@ async function main() {
 
   // Track which pairs initialized successfully
   const initResults = await Promise.allSettled(
-    Array.from({ length: pairCount }, (_, i) =>
-      initializePair(config, i, runRootDir, sharedLidoFetcher, ({ executor, logStream, label }) => {
+    Array.from({ length: pairCount }, (_, i) => {
+      const mode = config.mode?.[i] ?? 'trade';
+      const registerFn = ({ executor, logStream, label }) => {
         repl.registerPair(executor, logStream, label);
-      })
-    )
+      };
+
+      if (mode === 'dataCollection') {
+        const registerDCFn = ({ executor, label }) => {
+          repl.registerDCExecutor(executor, label);
+        };
+        return initializeDCPair(config, i, runRootDir, sharedLidoFetcher, registerDCFn);
+      }
+      return initializePair(config, i, runRootDir, sharedLidoFetcher, registerFn);
+    })
   );
 
   // Check for initialization failures
@@ -165,8 +175,12 @@ async function main() {
     }, durationSeconds * 1000);
   }
 
-  // Start interactive REPL terminal
-  repl.start();
+  // Start interactive REPL terminal (if there are trade pairs or DC executors registered)
+  if (repl.pairs.length > 0 || repl.dcExecutors.length > 0) {
+    repl.start();
+  } else {
+    console.log('[Main] No pairs registered, REPL disabled.');
+  }
 }
 
 // Graceful shutdown handler
@@ -192,15 +206,26 @@ async function shutdown() {
         if (pair.executor?.stop) {
           try {
             const stopResult = pair.executor.stop();
-            // Await if stop() returns a promise
-            if (stopResult instanceof Promise) {
-              await stopResult;
-            }
+            if (stopResult instanceof Promise) await stopResult;
           } catch (err) {
             console.error('[Main] Error stopping executor:', err);
           }
         }
       }
+
+      // Stop DC executors
+      for (const dc of repl.dcExecutors) {
+        try {
+          if (dc.executor?.stop) {
+            const stopResult = dc.executor.stop();
+            if (stopResult instanceof Promise) await stopResult;
+          }
+          if (dc.executor?.flush) await dc.executor.flush();
+        } catch (err) {
+          console.error('[Main] Error stopping DC executor:', err);
+        }
+      }
+
       repl.stop();
     }
 

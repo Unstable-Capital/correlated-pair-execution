@@ -318,11 +318,12 @@ export function endCycle() {
  */
 export function logMilestone(name, metadata = {}) {
   if (!currentCycle) return;
+  const now = Date.now();
   cycleEvents.push({
     type: 'MILESTONE',
     name,
-    timestamp: Date.now(),
-    elapsed: Date.now() - currentCycle.startTime,
+    timestamp: now,
+    elapsed: now - currentCycle.startTime,
     ...metadata,
   });
 }
@@ -520,6 +521,9 @@ export function printCycleAnalysis(cycleResult, printFn = null) {
 
   // Print events in chronological order
   for (const event of sortedEvents) {
+    // Skip 0ms FETCH_BUILD events (quote-only mode, no build phase)
+    if (event.type === 'FETCH_BUILD' && event.durationMs === 0) continue;
+
     const elapsed = `${event.elapsed}ms`.padStart(10);
     const hasDuration = event.type === 'RPC' || event.type === 'FETCH_PRICE' || event.type === 'FETCH_BUILD' || event.type === 'FETCH_TIMEOUT' || event.type === 'FETCH_FAIL';
     const duration = hasDuration ? `${event.durationMs}ms`.padStart(10) : ''.padStart(10);

@@ -198,6 +198,8 @@ export async function getComparedQuotes({
   slippage = null,
   meta = {},
   logComparison = true,
+  // Minimum quotes before returning (null = use MIN_QUOTES_THRESHOLD default)
+  minQuotes = null,
   // Parameters for targetBps mode
   slippageMethod = 'adaptive',
   meanPrice = null,
@@ -533,10 +535,11 @@ export async function getComparedQuotes({
   // State for tracking ranked quotes (shared with late arrival callback)
   const rankedQuotes = [];
 
-  // Race to threshold - return early when MIN_QUOTES_THRESHOLD successful quotes received
+  // Race to threshold - return early when minQuotes successful quotes received
+  const effectiveMinQuotes = minQuotes ?? MIN_QUOTES_THRESHOLD;
   const { ranked, pendingIndices } = await raceToThreshold(
     quoteEntries,
-    Math.min(MIN_QUOTES_THRESHOLD, allowedAdapters.length),
+    Math.min(effectiveMinQuotes, allowedAdapters.length),
     {
       onLateResult: ({ adapter, result }) => {
         // Fire-and-forget: process late quote and log comparison

@@ -88,6 +88,22 @@ if (test('unknown action returns null', () => {
   assert.strictEqual(actionToSwapDirection('UNKNOWN_ACTION'), null);
 })) passed++; else failed++;
 
+if (test('WITHDRAW_AND_LONG_TOKEN0 maps to TOKEN1_TO_TOKEN0', () => {
+  assert.strictEqual(actionToSwapDirection('WITHDRAW_AND_LONG_TOKEN0'), TradeDirection.TOKEN1_TO_TOKEN0);
+})) passed++; else failed++;
+
+if (test('WITHDRAW_AND_LONG_TOKEN1 maps to TOKEN0_TO_TOKEN1', () => {
+  assert.strictEqual(actionToSwapDirection('WITHDRAW_AND_LONG_TOKEN1'), TradeDirection.TOKEN0_TO_TOKEN1);
+})) passed++; else failed++;
+
+if (test('CLOSE_LONG_TOKEN0_AND_SUPPLY maps to TOKEN0_TO_TOKEN1', () => {
+  assert.strictEqual(actionToSwapDirection('CLOSE_LONG_TOKEN0_AND_SUPPLY'), TradeDirection.TOKEN0_TO_TOKEN1);
+})) passed++; else failed++;
+
+if (test('CLOSE_LONG_TOKEN1_AND_SUPPLY maps to TOKEN1_TO_TOKEN0', () => {
+  assert.strictEqual(actionToSwapDirection('CLOSE_LONG_TOKEN1_AND_SUPPLY'), TradeDirection.TOKEN1_TO_TOKEN0);
+})) passed++; else failed++;
+
 // ========== isBuyingToken0 Tests ==========
 console.log('\n--- isBuyingToken0 Tests ---');
 

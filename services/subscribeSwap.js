@@ -57,22 +57,28 @@ export async function subscribeSwaps(onSwap, poolAddress, chain, options = {}) {
         return;
       }
 
+      // ethers v6: event is a ContractEventPayload — blockNumber/transactionHash
+      // live on event.log (the underlying EventLog), not directly on the payload.
+      const log = event.log ?? event;
+      let blockNumber = log.blockNumber;
+      const transactionHash = log.transactionHash ?? null;
+
       // Resolve block timestamp from cache (fed by subscribeBlocks newHeads interception).
       // Falls back to getBlock RPC on cache miss/timeout or if no cache is available.
-      const blockNumber = event.blockNumber;
       let timestamp;
-      if (blockTimestampCache) {
+      if (blockTimestampCache && blockNumber != null) {
         timestamp = await blockTimestampCache.get(blockNumber);
       }
       if (timestamp == null) {
         const block = await retry(() => event.getBlock(), {
-          label: `[SubscribeSwap] getBlock tx=${event.transactionHash ?? 'unknown'}`
+          label: `[SubscribeSwap] getBlock tx=${transactionHash ?? 'unknown'}`
         }).catch(err => {
           console.error('[SubscribeSwap] Failed to get block after retries; skipping event:', err);
           return null;
         });
         if (!block) return;
         timestamp = block.timestamp;
+        if (blockNumber == null) blockNumber = block.number;
       }
 
       // Build a normalized swap object, converting BigInts/BigNumbers → strings
@@ -84,7 +90,7 @@ export async function subscribeSwaps(onSwap, poolAddress, chain, options = {}) {
         sqrtPriceX96: sqrtPriceX96.toString(),
         liquidity:    liquidity.toString(),
         tick:         tick.toString(),
-        transactionHash: event.transactionHash ?? null,
+        transactionHash,
         blockNumber,
         timestamp,
         ...(event.dummy && { dummy: true }),

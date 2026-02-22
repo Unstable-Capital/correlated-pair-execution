@@ -32,7 +32,8 @@ export const ALL_CONFIG_KEYS = [
   'rollingRateLimitNumRequest','logFile','flashLoan','estimateGas',
   'thresholdMethod','signalBps','slippageMethod','executionSignalBpsDiff',
   'strategyType','windowBlocks','manualSignal','skipOutlierRemoval',
-  'quoteNetGas'
+  'quoteNetGas',
+  'mode','dcBpsValues','dcWindowBlocks','dcOutputFile','dcQuoteAmount','dcFetchQuotes'
 ];
 
 // Valid flash loan options
@@ -46,6 +47,9 @@ export const VALID_THRESHOLD_METHODS = ['percentile', 'bps'];
 
 // Valid strategy type options
 export const VALID_STRATEGY_TYPES = ['minuteBin', 'blockLastPrice'];
+
+// Valid mode options
+export const VALID_MODES = ['trade', 'dataCollection'];
 
 // ---- CSV utilities / parsers ----
 function parseBool(value, fieldName) {
@@ -160,6 +164,63 @@ function enforceSlippageParams(config, i) {
     if (config.executionSignalBpsDiff[i] == null || !Number.isFinite(config.executionSignalBpsDiff[i])) {
       console.error(`Error: executionSignalBpsDiff is required for pair ${i} (slippageMethod=targetBps)`);
       process.exit(1);
+    }
+  }
+}
+
+/**
+ * Enforce mode parameter rules for pair i.
+ * dataCollection: requires dcBpsValues, dcOutputFile; forces thresholdMethod=bps, strategyType=blockLastPrice.
+ * trade: warns if dc* fields are set.
+ */
+function enforceModeParams(config, i) {
+  const mode = config.mode[i];
+  if (mode === 'dataCollection') {
+    if (!config.dcBpsValues[i]) {
+      console.error(`Error: dcBpsValues is required for pair ${i} (mode=dataCollection)`);
+      process.exit(1);
+    }
+    // Validate dcBpsValues is a valid comma-separated list of positive numbers
+    const bpsValues = config.dcBpsValues[i].split(',').map(s => Number(s.trim()));
+    if (bpsValues.some(v => !Number.isFinite(v) || v <= 0)) {
+      console.error(`Error: dcBpsValues must be comma-separated positive numbers for pair ${i} (got: ${config.dcBpsValues[i]})`);
+      process.exit(1);
+    }
+    if (!config.dcOutputFile[i]) {
+      console.error(`Error: dcOutputFile is required for pair ${i} (mode=dataCollection)`);
+      process.exit(1);
+    }
+    if (config.thresholdMethod[i] !== 'bps') {
+      console.warn(`[Config] Warning: forcing thresholdMethod=bps for pair ${i} (mode=dataCollection)`);
+      config.thresholdMethod[i] = 'bps';
+    }
+    if (config.strategyType[i] !== 'blockLastPrice') {
+      console.error(`Error: strategyType must be blockLastPrice for pair ${i} (mode=dataCollection, V1 supports windowBlocks only)`);
+      process.exit(1);
+    }
+    // dcWindowBlocks is required for DC mode; windowBlocks should not be set
+    if (config.windowBlocks[i]) {
+      console.warn(`[Config] Warning: windowBlocks is ignored for pair ${i} (mode=dataCollection) — use dcWindowBlocks instead`);
+    }
+    if (!config.dcWindowBlocks[i]) {
+      console.error(`Error: dcWindowBlocks is required for pair ${i} (mode=dataCollection)`);
+      process.exit(1);
+    }
+    // Validate dcWindowBlocks
+    const windowValues = config.dcWindowBlocks[i].split(',').map(s => Number(s.trim()));
+    if (windowValues.some(v => !Number.isInteger(v) || v <= 0)) {
+      console.error(`Error: dcWindowBlocks must be comma-separated positive integers for pair ${i} (got: ${config.dcWindowBlocks[i]})`);
+      process.exit(1);
+    }
+    // Derive windowBlocks from max(dcWindowBlocks) for DataStore/historical fetch
+    config.windowBlocks[i] = Math.max(...windowValues);
+  } else {
+    // mode=trade — warn if DC fields are set
+    const dcFields = ['dcBpsValues', 'dcWindowBlocks', 'dcOutputFile', 'dcQuoteAmount'];
+    for (const field of dcFields) {
+      if (config[field][i]) {
+        console.warn(`[Config] Warning: ${field} is ignored for pair ${i} (mode=trade)`);
+      }
     }
   }
 }
@@ -359,6 +420,64 @@ function csvToConfig(config, csvPath) {
     } else {
       config.skipOutlierRemoval.push(false);
     }
+
+    // Parse mode (optional - defaults to 'trade')
+    const modeCol = colIdx['mode'];
+    if (modeCol !== undefined && modeCol !== -1) {
+      const rawMode = r[modeCol]?.trim() || 'trade';
+      if (!VALID_MODES.includes(rawMode)) {
+        console.error(`[Main] Invalid mode '${rawMode}' at row ${rowIdx + 2}: must be trade/dataCollection`);
+        process.exit(1);
+      }
+      config.mode.push(rawMode);
+    } else {
+      config.mode.push('trade');
+    }
+
+    // Parse dcBpsValues (optional - comma-separated BPS values, e.g. "50,100,150")
+    const dcBpsValuesCol = colIdx['dcBpsValues'];
+    if (dcBpsValuesCol !== undefined && dcBpsValuesCol !== -1) {
+      const raw = r[dcBpsValuesCol]?.trim();
+      config.dcBpsValues.push(raw || null);
+    } else {
+      config.dcBpsValues.push(null);
+    }
+
+    // Parse dcWindowBlocks (optional - comma-separated block counts, e.g. "300000,600000")
+    const dcWindowBlocksCol = colIdx['dcWindowBlocks'];
+    if (dcWindowBlocksCol !== undefined && dcWindowBlocksCol !== -1) {
+      const raw = r[dcWindowBlocksCol]?.trim();
+      config.dcWindowBlocks.push(raw || null);
+    } else {
+      config.dcWindowBlocks.push(null);
+    }
+
+    // Parse dcOutputFile (optional - NDJSON output path)
+    const dcOutputFileCol = colIdx['dcOutputFile'];
+    if (dcOutputFileCol !== undefined && dcOutputFileCol !== -1) {
+      const raw = r[dcOutputFileCol]?.trim();
+      config.dcOutputFile.push(raw || null);
+    } else {
+      config.dcOutputFile.push(null);
+    }
+
+    // Parse dcQuoteAmount (optional - quote amount in wei/smallest token units, e.g. "100000000000000000" for 0.1 ETH)
+    const dcQuoteAmountCol = colIdx['dcQuoteAmount'];
+    if (dcQuoteAmountCol !== undefined && dcQuoteAmountCol !== -1) {
+      const raw = r[dcQuoteAmountCol]?.trim();
+      config.dcQuoteAmount.push(raw || null);
+    } else {
+      config.dcQuoteAmount.push(null);
+    }
+
+    // Parse dcFetchQuotes (optional - whether to fetch aggregator quotes, defaults to true)
+    const dcFetchQuotesCol = colIdx['dcFetchQuotes'];
+    if (dcFetchQuotesCol !== undefined && dcFetchQuotesCol !== -1) {
+      const raw = r[dcFetchQuotesCol]?.trim().toLowerCase();
+      config.dcFetchQuotes.push(raw === 'false' ? false : true);
+    } else {
+      config.dcFetchQuotes.push(true);
+    }
   }
 }
 
@@ -375,7 +494,10 @@ export function configToCsv(resolved) {
   for (let i = 0; i < n; i++) {
     const row = ALL_CONFIG_KEYS.map(k => {
       const val = resolved[k]?.[i];
-      return val != null ? String(val) : '';
+      if (val == null) return '';
+      const str = String(val);
+      // Quote values containing commas to avoid malformed CSV
+      return str.includes(',') ? `"${str}"` : str;
     });
     lines.push(row.join(','));
   }
@@ -406,6 +528,9 @@ export function parseConfig() {
     skipOutlierRemoval: [],
     // Net-of-gas quote ranking (optional - defaults to false)
     quoteNetGas: [],
+    // Data collection mode (optional - defaults to trade)
+    mode: [],
+    dcBpsValues: [], dcWindowBlocks: [], dcOutputFile: [], dcQuoteAmount: [], dcFetchQuotes: [],
     // read config from CSV file (global)
     configCsv: false,
     configCsvPath: 'config.csv',
@@ -517,7 +642,7 @@ export function parseConfig() {
         break;
       case '--slippage-method':
         {
-          const v = args[++i].toLowerCase().trim();
+          const v = args[++i].trim();
           if (!VALID_SLIPPAGE_METHODS.includes(v)) {
             console.error(`[Main] Invalid --slippage-method value: must be adaptive/targetBps`);
             process.exit(1);
@@ -530,7 +655,7 @@ export function parseConfig() {
         break;
       case '--strategy-type':
         {
-          const v = args[++i].toLowerCase().trim();
+          const v = args[++i].trim();
           if (!VALID_STRATEGY_TYPES.includes(v)) {
             console.error(`[Main] Invalid --strategy-type value: must be minuteBin/blockLastPrice`);
             process.exit(1);
@@ -670,6 +795,12 @@ Examples:
   while (config.windowBlocks.length < commonLength) { config.windowBlocks.push(null); }
   while (config.manualSignal.length < commonLength) { config.manualSignal.push(false); }
   while (config.skipOutlierRemoval.length < commonLength) { config.skipOutlierRemoval.push(false); }
+  while (config.mode.length < commonLength) { config.mode.push('trade'); }
+  while (config.dcBpsValues.length < commonLength) { config.dcBpsValues.push(null); }
+  while (config.dcWindowBlocks.length < commonLength) { config.dcWindowBlocks.push(null); }
+  while (config.dcOutputFile.length < commonLength) { config.dcOutputFile.push(null); }
+  while (config.dcQuoteAmount.length < commonLength) { config.dcQuoteAmount.push(null); }
+  while (config.dcFetchQuotes.length < commonLength) { config.dcFetchQuotes.push(true); }
 
   // Validate optional enum/boolean types
   ensureAll(config.thresholdMethod, v => VALID_THRESHOLD_METHODS.includes(v), 'Error: threshold-method must be percentile/bps');
@@ -677,9 +808,11 @@ Examples:
   ensureAll(config.strategyType, v => VALID_STRATEGY_TYPES.includes(v), 'Error: strategy-type must be minuteBin/blockLastPrice');
   ensureAll(config.manualSignal, v => typeof v === 'boolean', 'Error: manual-signal must be true/false');
   ensureAll(config.skipOutlierRemoval, v => typeof v === 'boolean', 'Error: skip-outlier-removal must be true/false');
+  ensureAll(config.mode, v => VALID_MODES.includes(v), 'Error: mode must be trade/dataCollection');
 
   // Per-pair enforcement of conditionally-required params and warnings for unused params
   for (let i = 0; i < commonLength; i++) {
+    enforceModeParams(config, i);
     enforceStrategyParams(config, i);
     enforceThresholdParams(config, i);
     enforceSlippageParams(config, i);
@@ -813,9 +946,10 @@ Examples:
     process.exit(1);
   }
 
-  // Ensure no duplicate (chain, index) combinations
+  // Ensure no duplicate (chain, index) combinations (trade pairs only — DC pairs don't use wallets)
   const seenCombo = new Set();
   for (let i = 0; i < config.chain.length; i++) {
+    if (config.mode[i] === 'dataCollection') continue;
     const key = `${config.chain[i]}|${config.walletIndex[i]}`;
     if (seenCombo.has(key)) {
       console.error(`[Main] Duplicate (chain, walletIndex) not allowed: ${key}`);

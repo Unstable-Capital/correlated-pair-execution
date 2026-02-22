@@ -1,9 +1,22 @@
 // Serialized (via `q.running`), debouncing (via `q.lastTsSec`) queue
-const serialQueues = new Map(); // name -> queueObject { lastTsSec: number, running: boolean }
-let config = { minGapSecs: 60 };
+const serialQueues = new Map(); // name -> queueObject { lastTsSec, running, minGapSecs }
+let defaultMinGapSecs = 60;
 
-export function initSerialQueue({ minGapSecs = 30 } = {}) {
-  config = { minGapSecs: Math.max(0, Number(minGapSecs) || 0) };
+export function initSerialQueue({ minGapSecs = 30, name } = {}) {
+  const gap = Math.max(0, Number(minGapSecs) || 0);
+  if (name) {
+    // Per-queue debounce
+    let q = serialQueues.get(name);
+    if (!q) {
+      q = { lastTsSec: 0, running: false, minGapSecs: gap };
+      serialQueues.set(name, q);
+    } else {
+      q.minGapSecs = gap;
+    }
+  } else {
+    // Legacy: set default for queues that don't have their own minGapSecs
+    defaultMinGapSecs = gap;
+  }
 }
 
 // Only runs when: (a) beyond debounce window and (b) no run is in progress.
@@ -11,12 +24,14 @@ export function initSerialQueue({ minGapSecs = 30 } = {}) {
 export function scheduleSerialDebounced(name, timestampSec, fn) {
   let q = serialQueues.get(name);
   if (!q) {
-    q = { lastTsSec: 0, running: false };
+    q = { lastTsSec: 0, running: false, minGapSecs: defaultMinGapSecs };
     serialQueues.set(name, q);
   }
 
-  if (timestampSec - q.lastTsSec <= config.minGapSecs) {
-    console.log(`[Serial Queue] Ignore request at ts ${timestampSec}, because within debounce window of ${config.minGapSecs} seconds`);
+  const minGapSecs = q.minGapSecs ?? defaultMinGapSecs;
+
+  if (timestampSec - q.lastTsSec <= minGapSecs) {
+    console.log(`[Serial Queue] Ignore request at ts ${timestampSec}, because within debounce window of ${minGapSecs} seconds`);
     return Promise.resolve(undefined);
   }
 
@@ -38,5 +53,3 @@ export function scheduleSerialDebounced(name, timestampSec, fn) {
   // Return promise, so error (rejected promise) still throws to caller
   return run();
 }
-
-

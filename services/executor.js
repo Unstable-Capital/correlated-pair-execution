@@ -77,6 +77,7 @@ export class Executor extends EventEmitter {
     // both of which are false/null when manualSignal is not enabled.
     // ─────────────────────────────────────────────────────────────────────
     this.armedSignal = null;         // { signal, armed } or null (signal can be null for computed)
+    this.injectedSignal = null;      // { bpsDiff, sqrtPriceX96, tick, targetMidPrice, armed } or null
 
     this.swapSubscription = null;    // { pool, provider } set by pairInitializer
 
@@ -131,6 +132,18 @@ export class Executor extends EventEmitter {
                 printCycleAnalysis(cycleResult);
               }
               this.emit('armedSignalComplete', result);
+            });
+          } else if (this.injectedSignal && !this.injectedSignal.armed) {
+            // Injected signal: run pipeline with COMPUTED signal (no forcing)
+            this.injectedSignal = null;
+            const nowSecs = Math.floor(Date.now() / 1000);
+            scheduleSerialDebounced(this.queueName, nowSecs, async () => {
+              const result = await this.runPipeline();
+              const cycleResult = endCycle();
+              if (cycleResult) {
+                printCycleAnalysis(cycleResult);
+              }
+              this.emit('injectedSignalComplete', result);
             });
           }
           return;
@@ -212,6 +225,47 @@ export class Executor extends EventEmitter {
           }
         }
         // ── End manual signal mode ───────────────────────────────────
+
+        // ── Injected signal mode: inject swap at BPS offset from mean ──
+        // Similar to armed signal, but injects at a COMPUTED price and lets
+        // the pipeline determine the signal naturally (no forced signal).
+        else if (this.injectedSignal?.armed) {
+          startCycle('INJECTED_SIGNAL');
+
+          if (!this.swapSubscription) {
+            console.warn('[Executor] Cannot inject swap: swapSubscription not set');
+            return;
+          }
+          const { pool } = this.swapSubscription;
+          const lastSwap = this.dataStore.getSwaps().at(-1);
+
+          if (lastSwap) {
+            this.injectedSignal.armed = false; // One-shot: mark as triggered
+
+            const fakeEvent = {
+              blockNumber,
+              transactionHash: null,
+              dummy: true,
+            };
+
+            console.log(
+              `[Executor] Injecting swap at ${this.injectedSignal.bpsDiff > 0 ? '+' : ''}${this.injectedSignal.bpsDiff} BPS ` +
+              `from mean for block ${blockNumber}, target midPrice=${this.injectedSignal.targetMidPrice.toFixed(8)}`
+            );
+            pool.emit(
+              "Swap",
+              lastSwap.sender,
+              lastSwap.recipient,
+              0n,
+              0n,
+              this.injectedSignal.sqrtPriceX96,   // computed price at BPS offset
+              lastSwap.liquidity != null ? BigInt(lastSwap.liquidity) : 0n,
+              this.injectedSignal.tick,
+              fakeEvent
+            );
+          }
+        }
+        // ── End injected signal mode ───────────────────────────────
       } catch (error) {
         console.error(`[Executor] newBlock failed @${blockNumber}:`, error);
         // Non-breaking: continue
@@ -322,6 +376,91 @@ export class Executor extends EventEmitter {
    */
   getArmedSignal() {
     return this.armedSignal?.signal ?? null;
+  }
+
+  /**
+   * Inject a synthetic swap at a specific BPS offset from the mean.
+   * The pipeline computes the signal naturally from the injected price (no forcing).
+   * Requires manual signal mode (paused).
+   *
+   * For non-Lido mode: targetMidPrice = mu * (1 + bpsDiff/10000)
+   * For Lido mode:     targetRatio = mu * (1 + bpsDiff/10000)
+   *                    targetMidPrice = targetRatio * currentLidoPrice
+   *
+   * @param {number} bpsDiff - BPS offset from mean (positive = above, negative = below)
+   * @returns {Object|null} Injection info, or null if failed
+   */
+  injectSignal(bpsDiff) {
+    if (!this.paused) {
+      console.warn('[Executor] injectSignal only works in manual signal mode (paused)');
+      return null;
+    }
+
+    // Compute current thresholds to get mu
+    this.cleanDataManager.updateClean();
+    const cleanData = this.cleanDataManager.getCleanData();
+    if (!cleanData || cleanData.length < 2) {
+      console.error('[Executor] injectSignal: insufficient clean data');
+      return null;
+    }
+
+    const thresholdInfo = this.signalExecutor.getThresholdInfo(cleanData, this.config, this.requireLido);
+    if (!thresholdInfo) {
+      console.error('[Executor] injectSignal: unable to compute thresholds');
+      return null;
+    }
+
+    // meanMidPrice is already Lido-adjusted (mu * lidoPrice) by getThresholdInfo
+    const { meanMidPrice } = thresholdInfo;
+    if (!meanMidPrice || meanMidPrice <= 0) {
+      console.error('[Executor] injectSignal: mean mid price not available');
+      return null;
+    }
+
+    const targetMidPrice = meanMidPrice * (1 + bpsDiff / 10000);
+    console.log(
+      `[Executor] injectSignal: bps=${bpsDiff}, meanMidPrice=${meanMidPrice.toFixed(8)}, ` +
+      `target_midPrice=${targetMidPrice.toFixed(8)}`
+    );
+
+    // Convert midPrice → sqrtPriceX96
+    // midPrice = (sqrtPriceX96 / 2^96)^2 → sqrtPriceX96 = sqrt(midPrice) * 2^96
+    const sqrtPriceX96 = BigInt(Math.round(Math.sqrt(targetMidPrice) * (2 ** 96)));
+
+    // Approximate tick: tick = floor(log(midPrice) / log(1.0001))
+    const tick = Math.floor(Math.log(targetMidPrice) / Math.log(1.0001));
+
+    // Compute expected signal at target price (what the pipeline will compute after inject)
+    // targetValue in threshold space: mu * (1 + bpsDiff/10000)
+    // Works for both Lido (ratio space) and non-Lido (price space) since mu is always in threshold space
+    const { mu, thresholdHigh, thresholdLow } = thresholdInfo.thresholds;
+    const targetValue = mu * (1 + bpsDiff / 10000);
+    let expectedSignal;
+    if (targetValue >= thresholdHigh) expectedSignal = 'TOKEN1_BUY';
+    else if (targetValue >= mu) expectedSignal = 'TOKEN0_MEAN_REVERT';
+    else if (targetValue > thresholdLow) expectedSignal = 'TOKEN1_MEAN_REVERT';
+    else expectedSignal = 'TOKEN0_BUY';
+
+    this.injectedSignal = {
+      bpsDiff,
+      sqrtPriceX96,
+      tick,
+      targetMidPrice,
+      armed: true,
+    };
+
+    const sign = bpsDiff >= 0 ? '+' : '';
+    console.log(
+      `[Executor] Signal inject armed: ${sign}${bpsDiff} BPS from mean → ` +
+      `midPrice=${targetMidPrice.toFixed(8)}, expected signal=${expectedSignal}, will trigger on next block`
+    );
+
+    return {
+      bpsDiff,
+      targetMidPrice,
+      meanMidPrice,
+      expectedSignal,
+    };
   }
 
   /**

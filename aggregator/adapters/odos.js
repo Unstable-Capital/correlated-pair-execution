@@ -1,6 +1,7 @@
 import { sendTx } from '../utils/sendTx.js';
 import { getTxs } from '../utils/getTxs.js';
 import { extractSettledAmount } from '../utils/extractSettledAmount.js';
+import { zeroAddress } from 'viem';
 import axios from 'axios';
 
 // https://api.odos.xyz/info/chains
@@ -90,6 +91,16 @@ export async function getQuote(chain, from, to, amount, extra) {
 	const quote = quoteResponse.data;
 
 	extra.onPriceComplete?.();
+
+	// Skip assemble (BUILD phase) when using zeroAddress — quote-only flow for data collection
+	if (!extra.userAddress || extra.userAddress === zeroAddress) {
+		return {
+			amountReturned: quote.outAmounts[0],
+			estimatedGas: quote.gasEstimate,
+			rawQuote: null,
+			tokenApprovalAddress: routers[chain]
+		};
+	}
 
 	const swapDataResponse = await axios.post('https://api.odos.xyz/sor/assemble', {
 		userAddr: extra.userAddress, // the checksummed address used to generate the quote

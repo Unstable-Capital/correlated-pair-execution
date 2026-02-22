@@ -395,6 +395,7 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
 
     return {
       mu: result.mu,
+      sigma: result.sigma,
       thresholdHigh: result.thresholdHigh,
       thresholdLow: result.thresholdLow,
       currentValue,
