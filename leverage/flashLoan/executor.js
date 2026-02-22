@@ -20,6 +20,41 @@ import { buildGasFeeOverrides } from '../../services/utils.js';
 // Only used when gas estimation is enabled
 const GAS_BUFFER_PERCENT = 50;
 
+/**
+ * Post-quote LTV safety check: project on-chain LTV using quote output and oracle prices.
+ * Throws if projected LTV would exceed maxBorrowLtv, preventing a guaranteed revert.
+ *
+ * Uses oracle prices from swapMeta (from=debt, to=collateral for leverage operations).
+ *
+ * @param {Object} params
+ * @param {string} params.quoteAmountReturned - Expected collateral from swap (wei string)
+ * @param {string} params.collateralContribWei - Additional collateral contribution (wei string)
+ * @param {string} params.flashLoanAmount - Flash loan / new debt amount (wei string)
+ * @param {Object} params.swapMeta - Swap metadata with LTV check fields
+ */
+function checkProjectedLtv({ quoteAmountReturned, collateralContribWei, flashLoanAmount, swapMeta }) {
+  if (swapMeta.maxBorrowLtv == null) return;
+
+  const expectedCollateralWei = BigInt(quoteAmountReturned) + BigInt(collateralContribWei);
+  const expectedDebtWei = BigInt(flashLoanAmount);
+
+  // swapMeta: from=debt, to=collateral (for leverage operations)
+  const collateralUsd = Number(ethers.formatUnits(expectedCollateralWei, swapMeta.toDecimals)) * swapMeta.toPriceUsd;
+  const debtUsd = Number(ethers.formatUnits(expectedDebtWei, swapMeta.fromDecimals)) * swapMeta.fromPriceUsd;
+
+  const totalCollateralUsd = collateralUsd + swapMeta.existingCollateralUsd;
+  const totalDebtUsd = debtUsd + swapMeta.existingDebtUsd;
+  const projectedLtv = totalDebtUsd / totalCollateralUsd;
+
+  console.log(`[FlashLoan Executor] Projected LTV: ${(projectedLtv * 100).toFixed(2)}% (max: ${(swapMeta.maxBorrowLtv * 100).toFixed(2)}%)`);
+
+  if (projectedLtv > swapMeta.maxBorrowLtv) {
+    throw new Error(
+      `[FlashLoan Executor] Projected LTV ${(projectedLtv * 100).toFixed(2)}% exceeds max ${(swapMeta.maxBorrowLtv * 100).toFixed(2)}%. Aborting.`
+    );
+  }
+}
+
 // Enums matching contract
 export const FlashLoanProvider = {
   BALANCER: 0,
@@ -180,6 +215,14 @@ export class FlashLoanExecutor {
     console.log(`  Min output: ${swapParams.minOutputAmount}`);
     console.log(`  Swap target: ${swapParams.swapTarget}`);
     console.log(`  Approval target: ${swapParams.approvalTarget}`);
+
+    // Post-quote LTV safety check: abort if projected LTV exceeds protocol max
+    checkProjectedLtv({
+      quoteAmountReturned: quoteResult.best.amountReturned,
+      collateralContribWei: collateralContribAmount,
+      flashLoanAmount,
+      swapMeta,
+    });
 
     // Validate slippage configuration: minOutput should not exceed expected output
     if (BigInt(swapParams.minOutputAmount) > BigInt(quoteResult.best.amountReturned)) {
@@ -611,6 +654,20 @@ export class FlashLoanExecutor {
     console.log(`[FlashLoan Executor] Using ${quoteResult.best.protocol} for swap`);
     console.log(`  Expected output: ${quoteResult.best.amountReturned}`);
     console.log(`  Min output: ${swapParams.minOutputAmount}`);
+
+    // Post-quote LTV safety check: abort if projected LTV exceeds protocol max
+    {
+      let collateralContribWei = BigInt(walletCollateralContribution);
+      if (!supplyIsDebtContribution && expectedWithdrawAmount !== '0') {
+        collateralContribWei += BigInt(expectedWithdrawAmount);
+      }
+      checkProjectedLtv({
+        quoteAmountReturned: quoteResult.best.amountReturned,
+        collateralContribWei: collateralContribWei.toString(),
+        flashLoanAmount,
+        swapMeta,
+      });
+    }
 
     // Validate slippage configuration
     if (BigInt(swapParams.minOutputAmount) > BigInt(quoteResult.best.amountReturned)) {

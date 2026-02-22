@@ -666,6 +666,38 @@ export class LendingProviderManager extends ILendingProviderManager {
   }
 
   /**
+   * Get the raw protocol borrow LTV (on-chain hard limit) for each debt slot.
+   * This is the value the lending protocol enforces at borrow time.
+   * Keyed by borrowed token (same convention as tradingLtv/targetLtv).
+   *
+   * - Aave: borrowLtv is on the collateral token, in basis points (e.g. 8000 = 80%)
+   * - Morpho: LLTV is in 1e18 (same value for borrow and liquidation)
+   *
+   * @returns {{ token0: number|null, token1: number|null }}
+   */
+  getActiveMarketProtocolBorrowLtv() {
+    const result = {};
+    for (const debtSlot of ['token0', 'token1']) {
+      const collateralSlot = debtSlot === 'token0' ? 'token1' : 'token0';
+      const marketInfo = this.bestMarkets.bestBorrow?.[debtSlot];
+      if (!marketInfo?.id) { result[debtSlot] = null; continue; }
+      const provider = this.providerMap[marketInfo.id];
+      if (!provider) { result[debtSlot] = null; continue; }
+
+      if (provider.tokenData?.[collateralSlot]?.borrowLtv != null) {
+        // Aave: borrowLtv is basis points on the collateral token
+        result[debtSlot] = Number(provider.tokenData[collateralSlot].borrowLtv) / 10000;
+      } else if (provider.marketParams?.lltv) {
+        // Morpho: LLTV in 1e18
+        result[debtSlot] = Number(provider.marketParams.lltv) / 1e18;
+      } else {
+        result[debtSlot] = null;
+      }
+    }
+    return result;
+  }
+
+  /**
    * Find best borrow providers for each token.
    *
    * Returns { token0: {...}, token1: {...} } where the key is the BORROWED token.

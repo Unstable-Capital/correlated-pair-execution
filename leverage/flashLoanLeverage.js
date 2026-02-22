@@ -126,6 +126,53 @@ async function getFlashLoanProvider({
 }
 
 /**
+ * Compute Oracle-DEX spread adjusted trading LTV.
+ * Accounts for the difference between oracle price and DEX mid-price.
+ *
+ * Spread is bidirectional:
+ * - Positive spread (adverse): DEX gives less collateral per debt than oracle expects → lower LTV
+ * - Negative spread (favorable): DEX gives more collateral per debt than oracle expects → higher LTV
+ *
+ * @param {Object} params
+ * @param {number} params.tradingLtv - Raw trading LTV from lending provider
+ * @param {number|null} params.signalPrice - DEX mid-price in token1/token0 terms
+ * @param {string} params.targetSlot - 'token0' or 'token1' (collateral side)
+ * @param {number} params.collateralPriceUsd - Oracle USD price of collateral
+ * @param {number} params.debtPriceUsd - Oracle USD price of debt
+ * @param {string} params.operationName - For log prefix
+ * @returns {number} Adjusted trading LTV
+ */
+function computeSpreadAdjustedLtv({ tradingLtv, signalPrice, targetSlot, collateralPriceUsd, debtPriceUsd, operationName }) {
+  if (signalPrice == null) return tradingLtv;
+
+  // Oracle-implied swap rate: collateral tokens per debt token
+  const oracleSwapRate = debtPriceUsd / collateralPriceUsd;
+
+  // DEX swap rate: collateral tokens per debt token (from mid-price)
+  // signalPrice is token1/token0. Direction depends on which token is collateral.
+  const dexSwapRate = targetSlot === 'token0'
+    ? 1 / signalPrice    // collateral=token0, debt=token1: token0/token1 = 1/signalPrice
+    : signalPrice;        // collateral=token1, debt=token0: token1/token0 = signalPrice
+
+  // Spread: positive = adverse (DEX gives less collateral), negative = favorable
+  const oracleDexSpread = (oracleSwapRate / dexSwapRate) - 1;
+
+  // Only apply adverse adjustments (reduce LTV when DEX gives less than oracle).
+  // Favorable spread (DEX gives more) doesn't warrant increasing LTV above tradingLtv —
+  // tradingLtv already incorporates roundingMargin, and the spread could flip by tx time.
+  const adjustedTradingLtv = oracleDexSpread > 0
+    ? tradingLtv * (1 - oracleDexSpread)
+    : tradingLtv;
+
+  if (Math.abs(oracleDexSpread) > 0.05) {
+    console.warn(`[${operationName}] WARNING: Oracle-DEX spread ${(oracleDexSpread * 100).toFixed(2)}% exceeds 5%`);
+  }
+  console.log(`[${operationName}] Oracle-DEX spread: ${(oracleDexSpread * 100).toFixed(4)}%, Adjusted tradingLtv: ${(adjustedTradingLtv * 100).toFixed(2)}% (raw: ${(tradingLtv * 100).toFixed(2)}%)`);
+
+  return adjustedTradingLtv;
+}
+
+/**
  * Build swap metadata for aggregator
  */
 function buildSwapMeta({
@@ -147,6 +194,10 @@ function buildSwapMeta({
   gasFetchPromise,
   nativeTokenPriceUsdPromise,
   quoteNetGas,
+  // LTV safety check data (for executor post-quote validation)
+  maxBorrowLtv = null,
+  existingCollateralUsd = 0,
+  existingDebtUsd = 0,
 }) {
   return {
     fromDecimals,
@@ -167,6 +218,9 @@ function buildSwapMeta({
     gasFetchPromise,
     nativeTokenPriceUsdPromise,
     quoteNetGas,
+    maxBorrowLtv,
+    existingCollateralUsd,
+    existingDebtUsd,
   };
 }
 
@@ -279,6 +333,12 @@ export async function flashLoanLeverage({
   const collateralPriceUsd = Number(collateralPos.usdPrice);
   const debtPriceUsd = Number(debtPos.usdPrice);
 
+  // Oracle-DEX spread adjustment for tradingLtv
+  const adjustedTradingLtv = computeSpreadAdjustedLtv({
+    tradingLtv, signalPrice, targetSlot, collateralPriceUsd, debtPriceUsd,
+    operationName: 'FlashLoan Leverage',
+  });
+
   let flashLoanAmount;
   let leverageResult;
 
@@ -302,7 +362,7 @@ export async function flashLoanLeverage({
       walletCollateral: collateralWalletNum,
       walletDebt: debtWalletNum,
       oraclePrice: morphoOracle.price,
-      tradingLtv,
+      tradingLtv: adjustedTradingLtv,
     });
 
     flashLoanAmount = leverageResult.flashLoanAmount;
@@ -329,7 +389,7 @@ export async function flashLoanLeverage({
       walletDebt: debtWalletNum,
       collateralPriceUsd,
       debtPriceUsd,
-      tradingLtv,
+      tradingLtv: adjustedTradingLtv,
     });
 
     flashLoanAmount = leverageResult.flashLoanAmount;
@@ -372,6 +432,12 @@ export async function flashLoanLeverage({
     operationName: 'FlashLoan Leverage',
   });
 
+  // LTV safety check data: use protocol's raw borrow LTV as ceiling (not tradingLtv or targetLtv)
+  const protocolBorrowLtvs = lendingProviderManager.getActiveMarketProtocolBorrowLtv();
+  const maxBorrowLtv = protocolBorrowLtvs[debtSlot];
+  const existingCollateralUsd = Number(collateralPos.collateral ?? 0) * collateralPriceUsd;
+  const existingDebtUsd = Number(debtPos.debt ?? 0) * debtPriceUsd;
+
   // Build swap metadata (promises are passed through, awaited in getComparedQuotes after quote fetching)
   const collateralInfo = tokenService.get(targetSlot);
   const debtInfo = tokenService.get(debtSlot);
@@ -394,6 +460,9 @@ export async function flashLoanLeverage({
     gasFetchPromise,
     nativeTokenPriceUsdPromise,
     quoteNetGas,
+    maxBorrowLtv,
+    existingCollateralUsd,
+    existingDebtUsd,
   });
 
   // Create executor and execute
@@ -696,6 +765,7 @@ export async function flashLoanWithdrawAndLeverage({
   signingWallet,
   chain,
   flashLoanExecutorAddress,
+  signalPrice = null,
   slippageMethod = 'adaptive',
   meanPrice = null,
   executionSignalBpsDiff = null,
@@ -772,6 +842,12 @@ export async function flashLoanWithdrawAndLeverage({
   const collateralPriceUsd = Number(collateralPos.usdPrice);
   const debtPriceUsd = Number(debtPos.usdPrice);
 
+  // Oracle-DEX spread adjustment for tradingLtv
+  const adjustedTradingLtv = computeSpreadAdjustedLtv({
+    tradingLtv, signalPrice, targetSlot, collateralPriceUsd, debtPriceUsd,
+    operationName: 'FlashLoan WithdrawAndLeverage',
+  });
+
   // Calculate flash loan amount (supply value contributes to NAV)
   // The supply will be withdrawn and contribute to either debt or collateral side
   const collateralAmountNum = Number(collateralPos?.collateral ?? 0);
@@ -797,7 +873,7 @@ export async function flashLoanWithdrawAndLeverage({
       walletCollateral: adjustedWalletCollateral,
       walletDebt: adjustedWalletDebt,
       oraclePrice: morphoOracle.price,
-      tradingLtv,
+      tradingLtv: adjustedTradingLtv,
     });
     flashLoanAmount = leverageResult.flashLoanAmount;
   } else {
@@ -808,7 +884,7 @@ export async function flashLoanWithdrawAndLeverage({
       walletDebt: adjustedWalletDebt,
       collateralPriceUsd,
       debtPriceUsd,
-      tradingLtv,
+      tradingLtv: adjustedTradingLtv,
     });
     flashLoanAmount = leverageResult.flashLoanAmount;
   }
@@ -833,6 +909,12 @@ export async function flashLoanWithdrawAndLeverage({
     operationName: 'FlashLoan WithdrawAndLeverage',
   });
 
+  // LTV safety check data: use protocol's raw borrow LTV as ceiling
+  const protocolBorrowLtvs = lendingProviderManager.getActiveMarketProtocolBorrowLtv();
+  const maxBorrowLtv = protocolBorrowLtvs[debtSlot];
+  const existingCollateralUsd = Number(collateralPos.collateral ?? 0) * collateralPriceUsd;
+  const existingDebtUsd = Number(debtPos.debt ?? 0) * debtPriceUsd;
+
   // Build swap metadata (promises are passed through, awaited in getComparedQuotes after quote fetching)
   const collateralInfo = tokenService.get(targetSlot);
   const debtInfo = tokenService.get(debtSlot);
@@ -855,6 +937,9 @@ export async function flashLoanWithdrawAndLeverage({
     gasFetchPromise,
     nativeTokenPriceUsdPromise,
     quoteNetGas,
+    maxBorrowLtv,
+    existingCollateralUsd,
+    existingDebtUsd,
   });
 
   // Create executor and execute
