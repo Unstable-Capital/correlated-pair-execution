@@ -33,7 +33,8 @@ export const ALL_CONFIG_KEYS = [
   'thresholdMethod','signalBps','slippageMethod','executionSignalBpsDiff',
   'strategyType','windowBlocks','manualSignal','skipOutlierRemoval',
   'quoteNetGas',
-  'mode','dcBpsValues','dcWindowBlocks','dcOutputFile','dcQuoteAmount','dcFetchQuotes'
+  'mode','dcBpsValues','dcWindowBlocks','dcOutputFile','dcQuoteAmountsToken0','dcQuoteAmountsToken1','dcFetchQuotes',
+  'dcQuoteBlocksDefault','dcQuoteBlocksOverrides'
 ];
 
 // Valid flash loan options
@@ -214,9 +215,84 @@ function enforceModeParams(config, i) {
     }
     // Derive windowBlocks from max(dcWindowBlocks) for DataStore/historical fetch
     config.windowBlocks[i] = Math.max(...windowValues);
+
+    // Validate dcQuoteAmountsToken0 / dcQuoteAmountsToken1 (human-readable decimal amounts, e.g. "0.0001,0.5")
+    for (const field of ['dcQuoteAmountsToken0', 'dcQuoteAmountsToken1']) {
+      if (config[field][i]) {
+        const parts = config[field][i].split(',').map(s => s.trim());
+        for (const part of parts) {
+          const num = Number(part);
+          if (!part || !Number.isFinite(num) || num <= 0) {
+            console.error(`Error: ${field} must be comma-separated positive numeric amounts for pair ${i} (got: ${config[field][i]})`);
+            process.exit(1);
+          }
+        }
+      }
+    }
+    // If dcFetchQuotes=true but both amount arrays are empty → error
+    if (config.dcFetchQuotes[i] !== false) {
+      const hasToken0 = config.dcQuoteAmountsToken0[i] && config.dcQuoteAmountsToken0[i].split(',').some(s => s.trim());
+      const hasToken1 = config.dcQuoteAmountsToken1[i] && config.dcQuoteAmountsToken1[i].split(',').some(s => s.trim());
+      if (!hasToken0 && !hasToken1) {
+        console.error(`Error: dcFetchQuotes=true but no quote amounts specified for pair ${i} — set dcQuoteAmountsToken0 and/or dcQuoteAmountsToken1`);
+        process.exit(1);
+      }
+    }
+
+    // Validate dcQuoteBlocksDefault
+    if (config.dcQuoteBlocksDefault[i]) {
+      const v = Number(config.dcQuoteBlocksDefault[i]);
+      if (!Number.isInteger(v) || v <= 0) {
+        console.error(`Error: dcQuoteBlocksDefault must be a positive integer for pair ${i} (got: ${config.dcQuoteBlocksDefault[i]})`);
+        process.exit(1);
+      }
+    }
+
+    // Validate dcQuoteBlocksOverrides
+    if (config.dcQuoteBlocksOverrides[i]) {
+      const bpsValuesArr = config.dcBpsValues[i].split(',').map(s => Number(s.trim()));
+      const validCombos = new Set();
+      for (const w of windowValues) {
+        for (const b of bpsValuesArr) {
+          validCombos.add(`${w}:${b}`);
+        }
+      }
+      for (const entry of config.dcQuoteBlocksOverrides[i].split(',')) {
+        const trimmed = entry.trim();
+        // Parse windowBlocks:bps=numBlocks — split on structural chars, validate numbers individually
+        const eqParts = trimmed.split('=');
+        if (eqParts.length !== 2) {
+          console.error(`Error: dcQuoteBlocksOverrides entry '${trimmed}' must match pattern windowBlocks:bps=numBlocks for pair ${i}`);
+          process.exit(1);
+        }
+        const [comboKey, numBlocksStr] = eqParts;
+        const colonParts = comboKey.split(':');
+        if (colonParts.length !== 2) {
+          console.error(`Error: dcQuoteBlocksOverrides entry '${trimmed}' must match pattern windowBlocks:bps=numBlocks for pair ${i}`);
+          process.exit(1);
+        }
+        const [wStr, bpsStr] = colonParts;
+        const wVal = Number(wStr);
+        const bpsVal = Number(bpsStr);
+        if (!Number.isFinite(wVal) || wVal <= 0 || !Number.isFinite(bpsVal) || bpsVal <= 0) {
+          console.error(`Error: dcQuoteBlocksOverrides entry '${trimmed}' has invalid windowBlocks or bps for pair ${i}`);
+          process.exit(1);
+        }
+        // Cross-product check uses the same string representation as validCombos
+        if (!validCombos.has(`${wVal}:${bpsVal}`)) {
+          console.error(`Error: dcQuoteBlocksOverrides references unknown combo '${comboKey}' for pair ${i} — must be in dcWindowBlocks×dcBpsValues cross-product`);
+          process.exit(1);
+        }
+        const numBlocks = Number(numBlocksStr);
+        if (!Number.isInteger(numBlocks) || numBlocks <= 0) {
+          console.error(`Error: dcQuoteBlocksOverrides numBlocks must be a positive integer for pair ${i} (got: ${trimmed})`);
+          process.exit(1);
+        }
+      }
+    }
   } else {
     // mode=trade — warn if DC fields are set
-    const dcFields = ['dcBpsValues', 'dcWindowBlocks', 'dcOutputFile', 'dcQuoteAmount'];
+    const dcFields = ['dcBpsValues', 'dcWindowBlocks', 'dcOutputFile', 'dcQuoteAmountsToken0', 'dcQuoteAmountsToken1'];
     for (const field of dcFields) {
       if (config[field][i]) {
         console.warn(`[Config] Warning: ${field} is ignored for pair ${i} (mode=trade)`);
@@ -461,13 +537,29 @@ function csvToConfig(config, csvPath) {
       config.dcOutputFile.push(null);
     }
 
-    // Parse dcQuoteAmount (optional - quote amount in wei/smallest token units, e.g. "100000000000000000" for 0.1 ETH)
-    const dcQuoteAmountCol = colIdx['dcQuoteAmount'];
-    if (dcQuoteAmountCol !== undefined && dcQuoteAmountCol !== -1) {
-      const raw = r[dcQuoteAmountCol]?.trim();
-      config.dcQuoteAmount.push(raw || null);
+    // Deprecation: warn if old dcQuoteAmount column exists
+    if (colIdx['dcQuoteAmount'] !== undefined) {
+      if (rowIdx === 0) {
+        console.warn('[Config] dcQuoteAmount is deprecated — use dcQuoteAmountsToken0 and dcQuoteAmountsToken1');
+      }
+    }
+
+    // Parse dcQuoteAmountsToken0 (optional - comma-separated wei amounts when token0 is INPUT)
+    const dcQuoteAmountsToken0Col = colIdx['dcQuoteAmountsToken0'];
+    if (dcQuoteAmountsToken0Col !== undefined && dcQuoteAmountsToken0Col !== -1) {
+      const raw = r[dcQuoteAmountsToken0Col]?.trim();
+      config.dcQuoteAmountsToken0.push(raw || null);
     } else {
-      config.dcQuoteAmount.push(null);
+      config.dcQuoteAmountsToken0.push(null);
+    }
+
+    // Parse dcQuoteAmountsToken1 (optional - comma-separated wei amounts when token1 is INPUT)
+    const dcQuoteAmountsToken1Col = colIdx['dcQuoteAmountsToken1'];
+    if (dcQuoteAmountsToken1Col !== undefined && dcQuoteAmountsToken1Col !== -1) {
+      const raw = r[dcQuoteAmountsToken1Col]?.trim();
+      config.dcQuoteAmountsToken1.push(raw || null);
+    } else {
+      config.dcQuoteAmountsToken1.push(null);
     }
 
     // Parse dcFetchQuotes (optional - whether to fetch aggregator quotes, defaults to true)
@@ -477,6 +569,25 @@ function csvToConfig(config, csvPath) {
       config.dcFetchQuotes.push(raw === 'false' ? false : true);
     } else {
       config.dcFetchQuotes.push(true);
+    }
+
+    // Parse dcQuoteBlocksDefault (optional - positive integer, default blocks to quote per signal)
+    // Use ?? null (not || null) to preserve "0" for proper validation in enforceModeParams
+    const dcQuoteBlocksDefaultCol = colIdx['dcQuoteBlocksDefault'];
+    if (dcQuoteBlocksDefaultCol !== undefined && dcQuoteBlocksDefaultCol !== -1) {
+      const raw = r[dcQuoteBlocksDefaultCol]?.trim();
+      config.dcQuoteBlocksDefault.push(raw?.length ? raw : null);
+    } else {
+      config.dcQuoteBlocksDefault.push(null);
+    }
+
+    // Parse dcQuoteBlocksOverrides (optional - compact map "windowBlocks:bps=numBlocks,...")
+    const dcQuoteBlocksOverridesCol = colIdx['dcQuoteBlocksOverrides'];
+    if (dcQuoteBlocksOverridesCol !== undefined && dcQuoteBlocksOverridesCol !== -1) {
+      const raw = r[dcQuoteBlocksOverridesCol]?.trim();
+      config.dcQuoteBlocksOverrides.push(raw?.length ? raw : null);
+    } else {
+      config.dcQuoteBlocksOverrides.push(null);
     }
   }
 }
@@ -530,7 +641,9 @@ export function parseConfig() {
     quoteNetGas: [],
     // Data collection mode (optional - defaults to trade)
     mode: [],
-    dcBpsValues: [], dcWindowBlocks: [], dcOutputFile: [], dcQuoteAmount: [], dcFetchQuotes: [],
+    dcBpsValues: [], dcWindowBlocks: [], dcOutputFile: [],
+    dcQuoteAmountsToken0: [], dcQuoteAmountsToken1: [], dcFetchQuotes: [],
+    dcQuoteBlocksDefault: [], dcQuoteBlocksOverrides: [],
     // read config from CSV file (global)
     configCsv: false,
     configCsvPath: 'config.csv',
@@ -799,8 +912,11 @@ Examples:
   while (config.dcBpsValues.length < commonLength) { config.dcBpsValues.push(null); }
   while (config.dcWindowBlocks.length < commonLength) { config.dcWindowBlocks.push(null); }
   while (config.dcOutputFile.length < commonLength) { config.dcOutputFile.push(null); }
-  while (config.dcQuoteAmount.length < commonLength) { config.dcQuoteAmount.push(null); }
+  while (config.dcQuoteAmountsToken0.length < commonLength) { config.dcQuoteAmountsToken0.push(null); }
+  while (config.dcQuoteAmountsToken1.length < commonLength) { config.dcQuoteAmountsToken1.push(null); }
   while (config.dcFetchQuotes.length < commonLength) { config.dcFetchQuotes.push(true); }
+  while (config.dcQuoteBlocksDefault.length < commonLength) { config.dcQuoteBlocksDefault.push(null); }
+  while (config.dcQuoteBlocksOverrides.length < commonLength) { config.dcQuoteBlocksOverrides.push(null); }
 
   // Validate optional enum/boolean types
   ensureAll(config.thresholdMethod, v => VALID_THRESHOLD_METHODS.includes(v), 'Error: threshold-method must be percentile/bps');

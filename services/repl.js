@@ -1194,7 +1194,11 @@ Examples:
         const dc = this.dcExecutors[i];
         const e = dc.executor;
         const combos = e.dcWindowBlocks.length * e.dcBpsValues.length;
-        print(`  dc${i}: ${dc.label} | cycles=${e.cycleCount} | records=${e.totalRecordsLogged} | ${e.dcWindowBlocks.length}x${e.dcBpsValues.length}=${combos} combos | paused=${e.isPaused() ? 'YES' : 'NO'}`);
+        const dispT0 = e.dcDisplayAmountsToken0?.join(',') || 'none';
+        const dispT1 = e.dcDisplayAmountsToken1?.join(',') || 'none';
+        const qBlocks = e.dcQuoteBlocksDefault ?? 1;
+        const pendingQ = e._pendingQuoteBlocks?.length ?? 0;
+        print(`  dc${i}: ${dc.label} | cycles=${e.cycleCount} | records=${e.totalRecordsLogged} | ${e.dcWindowBlocks.length}x${e.dcBpsValues.length}=${combos} combos | amountsT0=[${dispT0}] amountsT1=[${dispT1}] | quoteBlocks=${qBlocks} pending=${pendingQ} | paused=${e.isPaused() ? 'YES' : 'NO'}`);
       }
     }
 
@@ -2709,19 +2713,13 @@ Examples:
     }
     print('─'.repeat(120));
 
-    // Display quote groups if any
-    if (result.quoteGroups?.length > 0) {
-      for (const group of result.quoteGroups) {
-        const combosDesc = group.triggeredBy.map(c => `w=${c.windowBlocks} bps=${c.signalBps}`).join(', ');
-        print(`  Quotes (${group.swapDirection}, ${combosDesc}):`);
-        if (group.quotes) {
-          for (const q of group.quotes) {
-            const dur = q.fetchDurationMs != null ? ` (${q.fetchDurationMs}ms)` : '';
-            print(`    ${q.adapter.padEnd(12)} ${q.grossOutput}${dur}`);
-          }
-        } else if (group.quoteError) {
-          print(`    Error: ${group.quoteError}`);
-        }
+    // Quote fetches are fire-and-forget — they log to NDJSON when complete.
+    // Display a summary of what was scheduled.
+    if (result.triggeredCombos?.length > 0) {
+      // Collect unique directions from triggered combos
+      const dirs = new Set(result.triggeredCombos.filter(c => c.swapDirection).map(c => c.swapDirection));
+      if (dirs.size > 0) {
+        print(`  Quotes: fire-and-forget (${dirs.size} direction(s) → NDJSON)`);
       }
     }
 

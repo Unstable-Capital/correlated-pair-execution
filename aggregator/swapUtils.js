@@ -285,6 +285,8 @@ export async function getComparedQuotes({
 
   // Helper to fetch and process a single adapter quote
   const fetchAdapterQuote = async (adapter) => {
+    // Annotate cycle events with context label (e.g. "ParaSwap [blk=1000 T0→T1 0.0001]")
+    const logName = meta.quoteLabel ? `${adapter.name} [${meta.quoteLabel}]` : adapter.name;
     const quoteStart = Date.now();
     try {
       // For adaptive mode, use historical success rate adjustment
@@ -355,23 +357,23 @@ export async function getComparedQuotes({
       if (!quote) {
         // If price phase completed before timeout, log it
         if (priceCompleteTime) {
-          logFetchPrice(adapter.name, priceCompleteTime - quoteStart, quoteStart);
+          logFetchPrice(logName, priceCompleteTime - quoteStart, quoteStart);
         }
-        logFetchTimeout(adapter.name, totalDuration, quoteStart);
+        logFetchTimeout(logName, totalDuration, quoteStart);
         return null;
       }
       const priceDuration = priceCompleteTime ? priceCompleteTime - quoteStart : null;
       const buildDuration = priceCompleteTime ? quoteEnd - priceCompleteTime : null;
       // Log with start times for correct elapsed time in timeline
-      if (priceDuration != null) logFetchPrice(adapter.name, priceDuration, quoteStart);
-      if (buildDuration != null) logFetchBuild(adapter.name, buildDuration, priceCompleteTime);
+      if (priceDuration != null) logFetchPrice(logName, priceDuration, quoteStart);
+      if (buildDuration != null) logFetchBuild(logName, buildDuration, priceCompleteTime);
 
       // Validate required field - amountReturned must exist
       if (!quote.amountReturned) {
         if (logComparison) {
           console.warn(`[Quote] ${adapter.name} returned no amountReturned, skipping`);
         }
-        logFetchFail(adapter.name, totalDuration, 'no amountReturned', quoteStart);
+        logFetchFail(logName, totalDuration, 'no amountReturned', quoteStart);
         return null;
       }
 
@@ -469,7 +471,7 @@ export async function getComparedQuotes({
 
         // Log quote result for cycle analysis
         // wantsHighPrice: true = price should be >= target, false = price should be <= target
-        logQuoteResult(adapter.name, effectiveQuotePrice, bpsFromMean, displayBaseBps, displayAdjustBps, wantsHighPrice, meetTarget);
+        logQuoteResult(logName, effectiveQuotePrice, bpsFromMean, displayBaseBps, displayAdjustBps, wantsHighPrice, meetTarget);
 
         if (!meetTarget) {
           if (logComparison) {
@@ -511,7 +513,7 @@ export async function getComparedQuotes({
       if (logComparison) {
         console.warn(`[Quote] Failed to get quote from ${adapter.name}:`, error.message);
       }
-      logFetchFail(adapter.name, totalDuration, error.message, quoteStart);
+      logFetchFail(logName, totalDuration, error.message, quoteStart);
       return null;
     }
   };

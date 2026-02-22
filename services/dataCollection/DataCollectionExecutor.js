@@ -3,12 +3,16 @@
  *
  * Orchestrates the data collection pipeline for a single pair:
  * - Listens to strategy 'dataReady' events (same as production Executor)
- * - Sweeps over (windowBlocks, BPS) combinations in two phases:
- *   Phase 1: Signal computation — evaluates all combos, collects triggered records
- *   Phase 2: Quote fetching — groups triggered combos by (swapDirection, amount),
- *            fetches once per group, writes a single quote record per group
+ * - Sweeps over (windowBlocks, BPS) combinations for signal computation
+ * - Schedules quote entries (offsets 0..K-1) for triggered combos
+ * - Fires ready quotes in parallel (fire-and-forget in live mode, await in inject)
  * - Tracks virtual positions to only log on position changes
- * - Writes NDJSON records: legend (once), signal (per trigger), quote (per direction group)
+ * - Writes NDJSON records: legend (once), signal (per trigger), quote (per direction×amount×offset)
+ *
+ * Unified flow for both live and inject modes:
+ *   1. Compute signals (_sweepCombos)
+ *   2. Schedule quote entries (_scheduleQuoteEntries) — offsets 0..K-1
+ *   3. Fire quotes (fire-and-forget) — NDJSON logged when quotes return
  *
  * Does NOT: execute trades, manage wallets, or interact with lending protocols.
  */
@@ -61,7 +65,12 @@ export class DataCollectionExecutor extends EventEmitter {
    * @param {number[]} config.dcBpsValues - Array of BPS values to sweep
    * @param {number[]} config.dcWindowBlocks - Array of windowBlocks values to sweep
    * @param {boolean} [config.dcFetchQuotes=true] - Whether to fetch aggregator quotes
-   * @param {string} [config.dcQuoteAmount='0'] - Quote amount in smallest units
+   * @param {string[]} [config.dcQuoteAmountsToken0=[]] - Quote amounts (wei) when token0 is INPUT
+   * @param {string[]} [config.dcQuoteAmountsToken1=[]] - Quote amounts (wei) when token1 is INPUT
+   * @param {string[]} [config.dcDisplayAmountsToken0=[]] - Human-readable amounts for token0 INPUT (for labels)
+   * @param {string[]} [config.dcDisplayAmountsToken1=[]] - Human-readable amounts for token1 INPUT (for labels)
+   * @param {number} [config.dcQuoteBlocksDefault=1] - Default blocks to quote per signal
+   * @param {string|null} [config.dcQuoteBlocksOverrides=null] - Compact map "windowBlocks:bps=numBlocks,..."
    * @param {string} config.chain - Chain name
    * @param {string} config.poolAddress - Pool address
    * @param {boolean} [config.requireLido=false] - Whether Lido ratio mode is used
@@ -95,7 +104,10 @@ export class DataCollectionExecutor extends EventEmitter {
     this.dcBpsValues = config.dcBpsValues;
     this.dcWindowBlocks = config.dcWindowBlocks;
     this.dcFetchQuotes = config.dcFetchQuotes ?? true;
-    this.dcQuoteAmount = config.dcQuoteAmount ?? null;
+    this.dcQuoteAmountsToken0 = config.dcQuoteAmountsToken0 ?? [];
+    this.dcQuoteAmountsToken1 = config.dcQuoteAmountsToken1 ?? [];
+    this.dcDisplayAmountsToken0 = config.dcDisplayAmountsToken0 ?? this.dcQuoteAmountsToken0;
+    this.dcDisplayAmountsToken1 = config.dcDisplayAmountsToken1 ?? this.dcQuoteAmountsToken1;
     this.chain = config.chain;
     this.poolAddress = config.poolAddress;
     this.requireLido = config.requireLido ?? false;
@@ -103,6 +115,26 @@ export class DataCollectionExecutor extends EventEmitter {
     this.token0Address = config.token0Address ?? null;
     this.token1Address = config.token1Address ?? null;
     this.pairConfig = config.pairConfig;
+
+    // Multi-block quote delay
+    this.dcQuoteBlocksDefault = config.dcQuoteBlocksDefault ?? 1;
+    this._pendingQuoteBlocks = [];
+
+    // Build dcQuoteBlocksMap from default + overrides
+    this.dcQuoteBlocksMap = new Map();
+    for (const w of this.dcWindowBlocks) {
+      for (const bps of this.dcBpsValues) {
+        this.dcQuoteBlocksMap.set(`${w}|${bps}`, this.dcQuoteBlocksDefault);
+      }
+    }
+    if (config.dcQuoteBlocksOverrides) {
+      for (const entry of config.dcQuoteBlocksOverrides.split(',')) {
+        const [comboKey, numStr] = entry.trim().split('=');
+        const [wStr, bpsStr] = comboKey.split(':');
+        const key = `${Number(wStr)}|${Number(bpsStr)}`;
+        this.dcQuoteBlocksMap.set(key, Number(numStr));
+      }
+    }
 
     this.paused = true;
     this.cycleCount = 0;
@@ -158,12 +190,17 @@ export class DataCollectionExecutor extends EventEmitter {
       }
     });
 
-    // Forward newBlock events to strategy
+    // Forward newBlock events to strategy + fire any ready delayed quotes
     this.on('newBlock', (blockNumber) => {
       try {
         if (this.strategy.onNewBlock) {
           this.strategy.onNewBlock(blockNumber);
         }
+        // Fire-and-forget: ready quotes are removed from queue before firing,
+        // so concurrent calls from rapid blocks won't double-process.
+        this._fireReadyQuotes(blockNumber).catch(err => {
+          console.error('[DCExecutor] Delayed quote fire failed:', err.message);
+        });
       } catch (error) {
         console.error(`[DCExecutor] newBlock failed:`, error.message);
       }
@@ -197,12 +234,113 @@ export class DataCollectionExecutor extends EventEmitter {
       pool: this.poolAddress,
       chain: this.chain,
       combos,
+      dcQuoteAmountsToken0: this.dcQuoteAmountsToken0,
+      dcQuoteAmountsToken1: this.dcQuoteAmountsToken1,
+      dcQuoteBlocksDefault: this.dcQuoteBlocksDefault,
     });
     this._legendWrittenFor.add(logger);
   }
 
   /**
-   * Run the DC pipeline: sweep all (windowBlocks, BPS) combos.
+   * Get (fromToken, toToken) for a swap direction.
+   * @param {string} swapDirection - TradeDirection value
+   * @returns {{ fromToken: string, toToken: string }}
+   * @private
+   */
+  _getTokenPair(swapDirection) {
+    const isT0toT1 = swapDirection === TradeDirection.TOKEN0_TO_TOKEN1;
+    return {
+      fromToken: isT0toT1 ? this.token0Address : this.token1Address,
+      toToken: isT0toT1 ? this.token1Address : this.token0Address,
+    };
+  }
+
+  /**
+   * Get the configured quote amounts array (wei) for a swap direction.
+   * @param {string} swapDirection - TradeDirection value
+   * @returns {string[]}
+   * @private
+   */
+  _getAmountsForDirection(swapDirection) {
+    return swapDirection === TradeDirection.TOKEN0_TO_TOKEN1
+      ? this.dcQuoteAmountsToken0
+      : this.dcQuoteAmountsToken1;
+  }
+
+  /**
+   * Get the human-readable display amount for a (direction, wei amount) pair.
+   * Falls back to the wei amount if no display amounts are configured.
+   * @param {string} swapDirection - TradeDirection value
+   * @param {string} weiAmount - Wei amount string
+   * @returns {string}
+   * @private
+   */
+  _getDisplayAmount(swapDirection, weiAmount) {
+    const weiAmounts = this._getAmountsForDirection(swapDirection);
+    const displayAmounts = swapDirection === TradeDirection.TOKEN0_TO_TOKEN1
+      ? this.dcDisplayAmountsToken0
+      : this.dcDisplayAmountsToken1;
+    const idx = weiAmounts.indexOf(weiAmount);
+    return (idx >= 0 && displayAmounts[idx]) ? displayAmounts[idx] : weiAmount;
+  }
+
+  /**
+   * Build a short label for cycle event annotation.
+   * @param {number} blockNumber - Block number
+   * @param {string} swapDirection - TradeDirection value
+   * @param {string} weiAmount - Wei amount string
+   * @param {number|null} [blockOffset=null] - Block offset from signal (for delayed quotes)
+   * @returns {string} e.g. "blk=1000 T0→T1 0.0001" or "blk=1000+3 T1→T0 0.1"
+   * @private
+   */
+  _buildQuoteLabel(blockNumber, swapDirection, weiAmount, blockOffset = null) {
+    const dir = swapDirection === TradeDirection.TOKEN0_TO_TOKEN1 ? 'T0→T1' : 'T1→T0';
+    const displayAmt = this._getDisplayAmount(swapDirection, weiAmount);
+    const blkStr = blockOffset != null && blockOffset > 0 ? `blk=${blockNumber}+${blockOffset}` : `blk=${blockNumber}`;
+    return `${blkStr} ${dir} ${displayAmt}`;
+  }
+
+  /**
+   * Build a uniform quote record shape. Error and success paths both produce the same fields.
+   * @param {Object} base - Base fields (blockNumber, signalBlock, blockOffset, swapDirection, amount, triggeredBy)
+   * @param {Object|null} quoteResult - Result from quoteCoordinator (null on error)
+   * @param {number|null} quoteFetchMs - Fetch duration (null on error)
+   * @param {number|null} currentMidPrice - Current mid price (null if unavailable)
+   * @param {string|null} quoteError - Error message (null on success)
+   * @returns {Object}
+   * @private
+   */
+  _buildQuoteRecord(base, quoteResult, quoteFetchMs, currentMidPrice, quoteError) {
+    const displayAmount = this._getDisplayAmount(base.swapDirection, base.amount);
+    const record = {
+      timestamp: Math.floor(Date.now() / 1000),
+      blockNumber: base.blockNumber,
+      signalBlock: base.signalBlock ?? null,
+      blockOffset: base.blockOffset ?? null,
+      pool: this.poolAddress,
+      chain: this.chain,
+      swapDirection: base.swapDirection,
+      amount: base.amount,
+      displayAmount,
+      currentMidPrice: currentMidPrice ?? null,
+      triggeredBy: base.triggeredBy,
+      quotes: null,
+      quoteFetchMs: quoteFetchMs ?? null,
+      quoteError: quoteError ?? null,
+    };
+    if (quoteResult?.quotes) {
+      record.quotes = quoteResult.quotes.map(r => ({
+        adapter: r.protocol,
+        grossOutput: r.amountReturned.toString(),
+        estimatedGas: r.estimatedGas.toString(),
+        fetchDurationMs: r.fetchDurationMs ?? null,
+      }));
+    }
+    return record;
+  }
+
+  /**
+   * Run the DC pipeline: sweep all (windowBlocks, BPS) combos, schedule + fire quotes.
    */
   async runDCPipeline() {
     try {
@@ -219,6 +357,14 @@ export class DataCollectionExecutor extends EventEmitter {
 
       const result = await this._sweepCombos({ logger: this.ndjsonLogger });
 
+      // Schedule quote entries for triggered combos (offsets 0..K-1)
+      this._scheduleQuoteEntries(result.triggeredCombos, latestBlock, this.ndjsonLogger);
+
+      // Fire ready quotes (fire-and-forget — don't block pipeline)
+      this._fireReadyQuotes(latestBlock).catch(err => {
+        console.error('[DCExecutor] Quote fire failed:', err.message);
+      });
+
       console.log(
         `[DCExecutor] Cycle ${this.cycleCount} complete | ${result.triggeredCombos.length}/${result.totalCombos} positions changed | ` +
         `${result.cycleMs}ms | total records: ${this.totalRecordsLogged}`
@@ -229,20 +375,17 @@ export class DataCollectionExecutor extends EventEmitter {
   }
 
   /**
-   * Sweep all (windowBlocks, BPS) combos in two phases and return structured results.
-   *
-   * Phase 1: Signal computation — evaluates each combo, collects triggered signal records.
-   * Phase 2: Quote fetching — groups triggered combos by (swapDirection, amount),
-   *          fetches once per group.
+   * Sweep all (windowBlocks, BPS) combos: signal computation only.
+   * Quote scheduling and firing are handled separately by the caller.
    *
    * @param {Object} [options]
-   * @param {NdjsonLogger|null} [options.logger=null] - Logger to write records to (null = skip)
-   * @returns {Promise<{ triggeredCombos: Object[], quoteGroups: Object[], totalCombos: number, cycleMs: number }>}
+   * @param {NdjsonLogger|null} [options.logger=null] - Logger to write signal records to (null = skip)
+   * @returns {Promise<{ triggeredCombos: Object[], totalCombos: number, cycleMs: number }>}
    */
   async _sweepCombos({ logger = null } = {}) {
     const cleanData = this.cleanDataManager.getCleanData();
     if (!cleanData || cleanData.length < 2) {
-      return { allCombos: [], triggeredCombos: [], quoteGroups: [], ndjsonRecords: [], totalCombos: 0, cycleMs: 0 };
+      return { allCombos: [], triggeredCombos: [], ndjsonRecords: [], totalCombos: 0, cycleMs: 0 };
     }
 
     const latestBlock = cleanData[cleanData.length - 1].blockNumber;
@@ -251,7 +394,7 @@ export class DataCollectionExecutor extends EventEmitter {
     const triggeredCombos = [];
     const totalCombos = this.dcWindowBlocks.length * this.dcBpsValues.length;
 
-    // ── Phase 1: Signal computation ──
+    // ── Signal computation ──
     logMilestone('SIGNAL_SWEEP_START');
 
     for (const windowBlocks of this.dcWindowBlocks) {
@@ -279,13 +422,7 @@ export class DataCollectionExecutor extends EventEmitter {
 
     logMilestone('SIGNAL_SWEEP_END', { name: `${triggeredCombos.length}/${totalCombos} positions changed` });
 
-    // ── Phase 2: Grouped quote fetching ──
-    let quoteGroups = [];
-    if (this.dcFetchQuotes && this.quoteCoordinator && this.dcQuoteAmount && triggeredCombos.length > 0) {
-      quoteGroups = await this._fetchGroupedQuotes(triggeredCombos, latestBlock);
-    }
-
-    // ── Phase 3: NDJSON logging ──
+    // ── NDJSON signal logging ──
     const ndjsonRecords = [];
     if (logger) {
       this._writeLegend(logger);
@@ -296,20 +433,15 @@ export class DataCollectionExecutor extends EventEmitter {
         ndjsonRecords.push(rec);
         this.totalRecordsLogged++;
       }
-
-      for (const group of quoteGroups) {
-        const rec = { type: 'quote', ...group };
-        logger.log(rec);
-        ndjsonRecords.push(rec);
-      }
     }
 
-    return { allCombos, triggeredCombos, quoteGroups, ndjsonRecords, totalCombos, cycleMs: Date.now() - cycleStart };
+    return { allCombos, triggeredCombos, ndjsonRecords, totalCombos, cycleMs: Date.now() - cycleStart };
   }
 
   /**
    * Inject a synthetic swap at a BPS offset from the mean and run the DC pipeline.
-   * Directly injects without waiting for a real block event.
+   * Uses the same unified flow as live mode: _sweepCombos → _scheduleQuoteEntries → fire.
+   * All quote offsets (0..K-1) fire in parallel with a timeout.
    *
    * @param {number} bpsDiff - BPS offset from mean (positive = above, negative = below)
    * @returns {Promise<Object|null>} Injection results with cycleResult for timeline, or null if failed
@@ -373,8 +505,6 @@ export class DataCollectionExecutor extends EventEmitter {
       const normalizedSwap = await this.dataStore.appendSwap(fakeSwap);
       if (this.strategy.onSwap) this.strategy.onSwap(normalizedSwap);
       // Advance the strategy's block cursor so updateClean() includes the injected block.
-      // Without this, getCurrentUnitKey() returns the old latestBlock and the injected
-      // swap at latestBlock+1 is filtered out by the (key > nowKey) range check.
       if (this.strategy.onNewBlock) this.strategy.onNewBlock(latestBlock + 1);
       logMilestone('SWAP_INJECTED');
 
@@ -397,18 +527,33 @@ export class DataCollectionExecutor extends EventEmitter {
       };
       this.injectLogger.log(injectRecord);
 
-      // Run pipeline and log to inject-specific NDJSON file
+      // Phase 1: Signal computation (same as live mode)
       const results = await this._sweepCombos({ logger: this.injectLogger });
       results.ndjsonRecords.unshift(injectRecord);
+
+      // Phase 2: Schedule quote entries (offsets 0..K-1, same as live mode)
+      // Use latestBlock + 1 directly (the injected block) rather than re-querying cleanData
+      const signalBlock = latestBlock + 1;
+      const maxTarget = this._scheduleQuoteEntries(results.triggeredCombos, signalBlock, this.injectLogger);
+
+      // Phase 3: Fire all ready quotes — fire-and-forget (same path as live mode).
+      // Pass maxTarget so all offsets 0..K-1 are considered ready.
+      if (maxTarget > 0) {
+        this._fireReadyQuotes(maxTarget).catch(err => {
+          console.error('[DCExecutor] Inject quote fire failed:', err.message);
+        });
+      }
 
       const cycleResult = endCycle();
 
       return {
+        ...results,
         bpsDiff,
         targetMidPrice,
         meanMidPrice,
         cycleResult,
-        ...results,
+        quoteGroups: [],
+        delayedRecords: [],
       };
     } finally {
       this.paused = wasPaused;
@@ -498,43 +643,99 @@ export class DataCollectionExecutor extends EventEmitter {
   }
 
   /**
-   * Fetch quotes grouped by (swapDirection, amount).
-   * One fetch per unique group, avoiding duplicate requests for combos with the same direction.
+   * Schedule quote entries for all offsets 0..K-1 for triggered combos.
+   * Deduplicates by (direction, amount, targetBlock), including against already-queued entries.
    *
    * @param {Object[]} triggeredCombos - Array of triggered signal records
-   * @param {number} blockNumber - Current block number
-   * @returns {Promise<Object[]>} Array of quote group records
+   * @param {number} signalBlock - Block where signal was detected
+   * @param {NdjsonLogger|null} logger - Logger for writing quote records
+   * @returns {number} Max target block scheduled (0 if none)
    * @private
    */
-  async _fetchGroupedQuotes(triggeredCombos, blockNumber) {
-    if (!this.token0Address || !this.token1Address) return [];
+  _scheduleQuoteEntries(triggeredCombos, signalBlock, logger) {
+    if (!this.dcFetchQuotes || !this.quoteCoordinator) return 0;
+    if (!this.token0Address || !this.token1Address) return 0;
+    const hasAmounts = this.dcQuoteAmountsToken0.length > 0 || this.dcQuoteAmountsToken1.length > 0;
+    if (!hasAmounts || triggeredCombos.length === 0) return 0;
 
-    // Group by (swapDirection, amount) — amount included for future flexibility
-    const groups = new Map();
+    const pending = new Map();
+
     for (const combo of triggeredCombos) {
       if (!combo.swapDirection) continue;
-      const key = `${combo.swapDirection}|${this.dcQuoteAmount}`;
-      if (!groups.has(key)) {
-        groups.set(key, {
-          swapDirection: combo.swapDirection,
-          amount: this.dcQuoteAmount,
-          combos: [],
-        });
+      const k = this.dcQuoteBlocksMap.get(`${combo.windowBlocks}|${combo.signalBps}`) ?? this.dcQuoteBlocksDefault;
+      const amounts = this._getAmountsForDirection(combo.swapDirection);
+
+      for (const amount of amounts) {
+        for (let offset = 0; offset < k; offset++) {
+          const targetBlock = signalBlock + offset;
+          const key = `${combo.swapDirection}|${amount}|${targetBlock}`;
+
+          // Skip if already in the pending queue (from a prior signal)
+          if (this._pendingQuoteBlocks.some(p =>
+            p.swapDirection === combo.swapDirection && p.amount === amount && p.targetBlock === targetBlock
+          )) continue;
+
+          if (!pending.has(key)) {
+            pending.set(key, {
+              swapDirection: combo.swapDirection,
+              amount,
+              targetBlock,
+              signalBlock,
+              triggeredBy: [],
+              logger,
+            });
+          }
+          const entry = pending.get(key);
+          const alreadyHas = entry.triggeredBy.some(
+            t => t.windowBlocks === combo.windowBlocks && t.signalBps === combo.signalBps
+          );
+          if (!alreadyHas) {
+            entry.triggeredBy.push({ windowBlocks: combo.windowBlocks, signalBps: combo.signalBps });
+          }
+        }
       }
-      groups.get(key).combos.push(combo);
     }
 
-    const quoteGroups = [];
-    for (const [, group] of groups) {
-      const comboDesc = formatComboList(group.combos);
-      logMilestone('QUOTE_GROUP', { name: `${group.swapDirection} (${comboDesc})` });
+    let maxTarget = 0;
+    for (const entry of pending.values()) {
+      this._pendingQuoteBlocks.push(entry);
+      if (entry.targetBlock > maxTarget) maxTarget = entry.targetBlock;
+    }
+    if (pending.size > 0) {
+      console.log(`[DCExecutor] Scheduled ${pending.size} quote fetches (offsets 0..${maxTarget - signalBlock}, up to block ${maxTarget})`);
+    }
+    return maxTarget;
+  }
 
-      const fromToken = group.swapDirection === TradeDirection.TOKEN0_TO_TOKEN1
-        ? this.token0Address
-        : this.token1Address;
-      const toToken = group.swapDirection === TradeDirection.TOKEN0_TO_TOKEN1
-        ? this.token1Address
-        : this.token0Address;
+  /**
+   * Fire a batch of quote entries in parallel. Logs NDJSON and console output.
+   * Shared by both live mode (_fireReadyQuotes) and inject mode (direct call).
+   *
+   * @param {Object[]} entries - Entries to fire (each has swapDirection, amount, targetBlock, signalBlock, triggeredBy, logger)
+   * @returns {Promise<Object[]>} Array of quote records
+   * @private
+   */
+  async _fireQuoteEntries(entries) {
+    if (entries.length === 0) return [];
+    if (!this.token0Address || !this.token1Address) return [];
+
+    const cleanData = this.cleanDataManager.getCleanData();
+    const currentMidPrice = cleanData?.length > 0
+      ? cleanData[cleanData.length - 1].lastMidPrice
+      : null;
+
+    return Promise.all(entries.map(async (entry) => {
+      const { fromToken, toToken } = this._getTokenPair(entry.swapDirection);
+      const blockOffset = entry.targetBlock - entry.signalBlock;
+      const base = {
+        blockNumber: entry.targetBlock,
+        signalBlock: entry.signalBlock,
+        blockOffset,
+        swapDirection: entry.swapDirection,
+        amount: entry.amount,
+        triggeredBy: entry.triggeredBy,
+      };
+      const quoteLabel = this._buildQuoteLabel(entry.targetBlock, entry.swapDirection, entry.amount, blockOffset);
 
       try {
         const quoteStart = Date.now();
@@ -542,56 +743,70 @@ export class DataCollectionExecutor extends EventEmitter {
           chain: this.chain,
           fromToken,
           toToken,
-          amount: group.amount,
-          blockNumber,
+          amount: entry.amount,
+          blockNumber: entry.targetBlock,
+          quoteLabel,
         });
         const quoteFetchMs = Date.now() - quoteStart;
 
-        const quoteRecord = {
-          timestamp: Math.floor(Date.now() / 1000),
-          blockNumber,
-          pool: this.poolAddress,
-          chain: this.chain,
-          swapDirection: group.swapDirection,
-          amount: group.amount,
-          triggeredBy: group.combos.map(c => ({ windowBlocks: c.windowBlocks, signalBps: c.signalBps })),
-          quotes: null,
-          quoteFetchMs,
-        };
+        const quoteRecord = this._buildQuoteRecord(base, quoteResult, quoteFetchMs, currentMidPrice, null);
 
-        if (quoteResult?.quotes) {
-          quoteRecord.quotes = quoteResult.quotes.map(r => ({
-            adapter: r.protocol,
-            grossOutput: r.amountReturned.toString(),
-            estimatedGas: r.estimatedGas.toString(),
-            fetchDurationMs: r.fetchDurationMs ?? null,
-          }));
-          console.log(
-            `[DCExecutor]     quotes (${group.swapDirection}): ` +
-            `${quoteRecord.quotes.map(q => `${q.adapter}=${q.grossOutput}`).join(', ')} | ${quoteFetchMs}ms`
-          );
+        if (entry.logger) {
+          entry.logger.log({ type: 'quote', ...quoteRecord });
+          this.totalRecordsLogged++;
         }
 
-        logMilestone('QUOTE_DONE', { name: `${group.swapDirection}` });
-        quoteGroups.push(quoteRecord);
+        const displayAmt = this._getDisplayAmount(entry.swapDirection, entry.amount);
+        const label = blockOffset > 0 ? `delayed quote (offset=${blockOffset}` : `quote (offset=0`;
+        console.log(
+          `[DCExecutor]     ${label}, ${entry.swapDirection}, amt=${displayAmt}): ` +
+          `${quoteRecord.quotes?.map(q => `${q.adapter}=${q.grossOutput}`).join(', ') ?? 'null'} | ${quoteFetchMs}ms`
+        );
+        logMilestone('QUOTE_DONE', { name: quoteLabel });
+        return quoteRecord;
       } catch (err) {
-        console.error(`[DCExecutor] Quote fetch failed for ${group.swapDirection}:`, err.message);
-        logMilestone('QUOTE_FETCH_FAIL', { name: `${group.swapDirection}: ${err.message}` });
-        quoteGroups.push({
-          timestamp: Math.floor(Date.now() / 1000),
-          blockNumber,
-          pool: this.poolAddress,
-          chain: this.chain,
-          swapDirection: group.swapDirection,
-          amount: group.amount,
-          triggeredBy: group.combos.map(c => ({ windowBlocks: c.windowBlocks, signalBps: c.signalBps })),
-          quotes: null,
-          quoteError: err.message,
-        });
+        console.error(`[DCExecutor] Quote fetch failed (${quoteLabel}):`, err.message);
+        const errorRecord = this._buildQuoteRecord(base, null, null, currentMidPrice, err.message);
+        if (entry.logger) {
+          entry.logger.log({ type: 'quote', ...errorRecord });
+        }
+        return errorRecord;
+      }
+    }));
+  }
+
+  /**
+   * Fire all ready quote entries (targetBlock <= currentBlock).
+   * Entries are removed from the queue BEFORE firing, so concurrent calls from
+   * rapid blocks won't double-process the same entries.
+   *
+   * @param {number} currentBlock - Current block number
+   * @returns {Promise<Object[]>} Array of quote records
+   * @private
+   */
+  async _fireReadyQuotes(currentBlock) {
+    if (this._pendingQuoteBlocks.length === 0) return [];
+
+    const ready = [];
+    const remaining = [];
+    for (const entry of this._pendingQuoteBlocks) {
+      if (entry.targetBlock <= currentBlock) {
+        if (currentBlock > entry.targetBlock + 20) {
+          console.warn(`[DCExecutor] Dropping stale delayed quote: target=${entry.targetBlock}, current=${currentBlock}`);
+          continue;
+        }
+        ready.push(entry);
+      } else {
+        remaining.push(entry);
       }
     }
+    this._pendingQuoteBlocks = remaining;
 
-    return quoteGroups;
+    if (ready.length > 0) {
+      logMilestone('QUOTES_DISPATCHED', { name: `${ready.length} quotes at block ${currentBlock}` });
+    }
+
+    return this._fireQuoteEntries(ready);
   }
 
   /**
@@ -618,7 +833,7 @@ export class DataCollectionExecutor extends EventEmitter {
 
   /**
    * Run a single sweep cycle with profiling (REPL `signal run` for DC).
-   * Does NOT log to NDJSON. Returns structured results with cycleResult for timeline.
+   * Signal computation only — does NOT log to NDJSON or fetch quotes.
    *
    * @returns {Promise<Object>} Sweep results with cycleResult
    */
@@ -630,7 +845,7 @@ export class DataCollectionExecutor extends EventEmitter {
     const cleanData = this.cleanDataManager.getCleanData();
     if (!cleanData || cleanData.length < 2) {
       const cycleResult = endCycle();
-      return { triggeredCombos: [], quoteGroups: [], totalCombos: 0, cycleMs: 0, cycleResult };
+      return { triggeredCombos: [], totalCombos: 0, cycleMs: 0, cycleResult };
     }
 
     const results = await this._sweepCombos();
@@ -695,6 +910,7 @@ export class DataCollectionExecutor extends EventEmitter {
     if (this.strategy.stopBinTick) this.strategy.stopBinTick();
     if (this.strategy.stop) this.strategy.stop();
     if (this.lidoFetcher) this.lidoFetcher.stopPolling();
+    this._pendingQuoteBlocks = [];
   }
 
   /** Flush pending NDJSON writes (for clean shutdown). */

@@ -37,9 +37,10 @@ export class QuoteCoordinator {
    * @param {string} params.toToken - To token address
    * @param {string} params.amount - Quote amount in wei string
    * @param {number} params.blockNumber - Block number for dedup key
+   * @param {string} [params.quoteLabel] - Optional label for cycle event annotation
    * @returns {Promise<Object>} - getComparedQuotes result
    */
-  getQuotes({ chain, fromToken, toToken, amount, blockNumber }) {
+  getQuotes({ chain, fromToken, toToken, amount, blockNumber, quoteLabel }) {
     const key = `${chain}|${fromToken}|${toToken}|${amount}|${blockNumber}`;
 
     // Clear block cache on new block
@@ -66,6 +67,7 @@ export class QuoteCoordinator {
       provider: null,
       logComparison: false,
       minQuotes: Infinity,
+      meta: quoteLabel ? { quoteLabel } : {},
     })
       .then(result => {
         this.blockCache.set(key, result);

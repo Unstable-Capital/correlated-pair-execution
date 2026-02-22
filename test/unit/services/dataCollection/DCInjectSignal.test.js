@@ -295,7 +295,6 @@ await testAsync('_sweepCombos with logger=null does not write NDJSON', async () 
 
   // But result should still have triggered combos
   assert.ok(result.totalCombos > 0);
-  assert.ok(Array.isArray(result.quoteGroups));
 
   executor.stop();
 });

@@ -19,7 +19,8 @@ import { createSignalExecutor } from '../SignalExecutor.js';
 import { ArithmeticMeanStrategy } from '../strategies/mean/ArithmeticMeanStrategy.js';
 import { retry } from '../retry.js';
 import { chainId as chainIds, avgBlockTimeMs } from '../../config/chains.js';
-import { formatStartTimestamp } from '../pairInitializer.js';
+
+import { erc20Abi } from '../../config/abis/index.js';
 
 import { DataCollectionExecutor } from './DataCollectionExecutor.js';
 import { VirtualPositionTracker } from './VirtualPositionTracker.js';
@@ -49,18 +50,54 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
   const dcBpsValues = config.dcBpsValues[i].split(',').map(s => Number(s.trim()));
   const dcWindowBlocks = config.dcWindowBlocks[i].split(',').map(s => Number(s.trim()));
   const dcOutputFile = config.dcOutputFile[i];
-  const dcQuoteAmount = config.dcQuoteAmount[i] || null;
+  // Parse human-readable amounts (will be converted to wei after fetching decimals)
+  const dcDisplayAmountsToken0 = config.dcQuoteAmountsToken0[i]
+    ? config.dcQuoteAmountsToken0[i].split(',').map(s => s.trim()).filter(Boolean)
+    : [];
+  const dcDisplayAmountsToken1 = config.dcQuoteAmountsToken1[i]
+    ? config.dcQuoteAmountsToken1[i].split(',').map(s => s.trim()).filter(Boolean)
+    : [];
   const dcFetchQuotes = config.dcFetchQuotes[i] ?? true;
+  const dcQuoteBlocksDefault = config.dcQuoteBlocksDefault[i] != null ? Number(config.dcQuoteBlocksDefault[i]) : 1;
+  const dcQuoteBlocksOverrides = config.dcQuoteBlocksOverrides[i] ?? null;
   const maxWindowBlocks = config.windowBlocks[i]; // max(dcWindowBlocks), set by configParser
+
+  // Use read-only provider (no signer needed for DC)
+  const provider = config.provider[i];
+
+  // Fetch token decimals for human-readable → wei conversion
+  let token0Decimals = 18;
+  let token1Decimals = 18;
+  if (dcDisplayAmountsToken0.length > 0 || dcDisplayAmountsToken1.length > 0) {
+    const token0Contract = new ethers.Contract(token0, erc20Abi, provider);
+    const token1Contract = new ethers.Contract(token1, erc20Abi, provider);
+    [token0Decimals, token1Decimals] = await Promise.all([
+      retry(() => token0Contract.decimals(), { label: `${pairPrefix} token0.decimals` }),
+      retry(() => token1Contract.decimals(), { label: `${pairPrefix} token1.decimals` }),
+    ]);
+    token0Decimals = Number(token0Decimals);
+    token1Decimals = Number(token1Decimals);
+    console.log(`${pairPrefix} Token decimals: token0=${token0Decimals}, token1=${token1Decimals}`);
+  }
+
+  // Convert human-readable amounts to wei strings
+  let dcQuoteAmountsToken0, dcQuoteAmountsToken1;
+  try {
+    dcQuoteAmountsToken0 = dcDisplayAmountsToken0.map(s => ethers.parseUnits(s, token0Decimals).toString());
+    dcQuoteAmountsToken1 = dcDisplayAmountsToken1.map(s => ethers.parseUnits(s, token1Decimals).toString());
+  } catch (err) {
+    console.error(`${pairPrefix} Failed to parse quote amounts: ${err.message}`);
+    console.error(`${pairPrefix}   dcQuoteAmountsToken0=${JSON.stringify(dcDisplayAmountsToken0)}, token0Decimals=${token0Decimals}`);
+    console.error(`${pairPrefix}   dcQuoteAmountsToken1=${JSON.stringify(dcDisplayAmountsToken1)}, token1Decimals=${token1Decimals}`);
+    throw new Error(`Invalid dcQuoteAmounts — values must be valid decimal numbers (e.g. "0.0001", "1.5")`);
+  }
 
   console.log(
     `${pairPrefix} Initializing DC pair: chain=${chain}, pool=${poolAddress}, ` +
     `bps=[${dcBpsValues}], windowBlocks=[${dcWindowBlocks}], ` +
-    `fetchQuotes=${dcFetchQuotes}, output=${dcOutputFile}`
+    `fetchQuotes=${dcFetchQuotes}, amountsT0=[${dcDisplayAmountsToken0}], amountsT1=[${dcDisplayAmountsToken1}], ` +
+    `quoteBlocksDefault=${dcQuoteBlocksDefault}, output=${dcOutputFile}`
   );
-
-  // Use read-only provider (no signer needed for DC)
-  const provider = config.provider[i];
 
   // Create data directory
   const pairFolder = `${chain}_${token0.slice(0, 8)}_${token1.slice(0, 8)}_dc`;
@@ -199,7 +236,12 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
     dcBpsValues,
     dcWindowBlocks,
     dcFetchQuotes,
-    dcQuoteAmount,
+    dcQuoteAmountsToken0,
+    dcQuoteAmountsToken1,
+    dcDisplayAmountsToken0,
+    dcDisplayAmountsToken1,
+    dcQuoteBlocksDefault,
+    dcQuoteBlocksOverrides,
     chain,
     poolAddress,
     requireLido,

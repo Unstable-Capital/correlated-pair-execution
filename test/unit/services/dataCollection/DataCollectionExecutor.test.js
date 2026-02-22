@@ -328,6 +328,727 @@ if (await testAsync('pause prevents pipeline from running', async () => {
   assert.ok(true); // If we got here without error, pause works
 })) passed++; else failed++;
 
+// ========== Multi-Block Quote Delay ==========
+console.log('\n--- Multi-Block Quote Delay ---');
+
+if (test('dcQuoteBlocksMap builds from default', () => {
+  const strategy = createMockStrategy();
+  const outputFile = path.join(tempDir, 'multiblock1.ndjson');
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    dcBpsValues: [1, 2],
+    dcWindowBlocks: [30000, 60000],
+    dcFetchQuotes: false,
+    dcQuoteBlocksDefault: 3,
+    chain: 'base',
+    poolAddress: '0xtest-mb1',
+    pairConfig: {},
+    queueName: 'dc-test-mb1',
+  });
+
+  // All 4 combos should have default=3
+  assert.strictEqual(executor.dcQuoteBlocksMap.get('30000|1'), 3);
+  assert.strictEqual(executor.dcQuoteBlocksMap.get('30000|2'), 3);
+  assert.strictEqual(executor.dcQuoteBlocksMap.get('60000|1'), 3);
+  assert.strictEqual(executor.dcQuoteBlocksMap.get('60000|2'), 3);
+  executor.stop();
+})) passed++; else failed++;
+
+if (test('dcQuoteBlocksMap overrides specific combos', () => {
+  const strategy = createMockStrategy();
+  const outputFile = path.join(tempDir, 'multiblock2.ndjson');
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    dcBpsValues: [1, 2],
+    dcWindowBlocks: [30000, 60000],
+    dcFetchQuotes: false,
+    dcQuoteBlocksDefault: 2,
+    dcQuoteBlocksOverrides: '30000:1=5,60000:2=1',
+    chain: 'base',
+    poolAddress: '0xtest-mb2',
+    pairConfig: {},
+    queueName: 'dc-test-mb2',
+  });
+
+  assert.strictEqual(executor.dcQuoteBlocksMap.get('30000|1'), 5);  // overridden
+  assert.strictEqual(executor.dcQuoteBlocksMap.get('30000|2'), 2);  // default
+  assert.strictEqual(executor.dcQuoteBlocksMap.get('60000|1'), 2);  // default
+  assert.strictEqual(executor.dcQuoteBlocksMap.get('60000|2'), 1);  // overridden
+  executor.stop();
+})) passed++; else failed++;
+
+if (await testAsync('_scheduleQuoteEntries creates entries for offsets 0..K-1', async () => {
+  const strategy = createMockStrategy();
+  const outputFile = path.join(tempDir, 'multiblock3.ndjson');
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    quoteCoordinator: { getQuotes: async () => ({ quotes: [] }) },
+    dcBpsValues: [1],
+    dcWindowBlocks: [30000],
+    dcFetchQuotes: true,
+    dcQuoteAmountsToken0: ['100'],
+    dcQuoteAmountsToken1: ['200'],
+    dcQuoteBlocksDefault: 3,
+    chain: 'base',
+    poolAddress: '0xtest-mb3',
+    pairConfig: {},
+    queueName: 'dc-test-mb3',
+    token0Address: '0xtoken0',
+    token1Address: '0xtoken1',
+  });
+
+  const triggeredCombos = [
+    { windowBlocks: 30000, signalBps: 1, swapDirection: 'TOKEN1_TO_TOKEN0' },
+  ];
+  const signalBlock = 1000;
+  const maxTarget = executor._scheduleQuoteEntries(triggeredCombos, signalBlock, null);
+
+  // K=3, so offsets 0, 1, 2 → targetBlocks 1000, 1001, 1002
+  assert.strictEqual(executor._pendingQuoteBlocks.length, 3);
+  assert.strictEqual(executor._pendingQuoteBlocks[0].targetBlock, 1000);
+  assert.strictEqual(executor._pendingQuoteBlocks[1].targetBlock, 1001);
+  assert.strictEqual(executor._pendingQuoteBlocks[2].targetBlock, 1002);
+  assert.strictEqual(executor._pendingQuoteBlocks[0].swapDirection, 'TOKEN1_TO_TOKEN0');
+  assert.strictEqual(executor._pendingQuoteBlocks[0].amount, '200'); // token1 input
+  assert.strictEqual(maxTarget, 1002);
+  executor.stop();
+})) passed++; else failed++;
+
+if (await testAsync('_scheduleQuoteEntries deduplicates same direction/amount/targetBlock', async () => {
+  const strategy = createMockStrategy();
+  const outputFile = path.join(tempDir, 'multiblock4.ndjson');
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    quoteCoordinator: { getQuotes: async () => ({ quotes: [] }) },
+    dcBpsValues: [1, 2],
+    dcWindowBlocks: [30000],
+    dcFetchQuotes: true,
+    dcQuoteAmountsToken0: ['100'],
+    dcQuoteAmountsToken1: [],
+    dcQuoteBlocksDefault: 2,
+    chain: 'base',
+    poolAddress: '0xtest-mb4',
+    pairConfig: {},
+    queueName: 'dc-test-mb4',
+    token0Address: '0xtoken0',
+    token1Address: '0xtoken1',
+  });
+
+  // Two combos with same direction (TOKEN0_TO_TOKEN1) → same targetBlocks
+  const triggeredCombos = [
+    { windowBlocks: 30000, signalBps: 1, swapDirection: 'TOKEN0_TO_TOKEN1' },
+    { windowBlocks: 30000, signalBps: 2, swapDirection: 'TOKEN0_TO_TOKEN1' },
+  ];
+  executor._scheduleQuoteEntries(triggeredCombos, 5000, null);
+
+  // K=2, offsets 0 and 1 → 2 entries (deduped per block), each with 2 triggeredBy entries
+  assert.strictEqual(executor._pendingQuoteBlocks.length, 2);
+  assert.strictEqual(executor._pendingQuoteBlocks[0].targetBlock, 5000);
+  assert.strictEqual(executor._pendingQuoteBlocks[1].targetBlock, 5001);
+  assert.strictEqual(executor._pendingQuoteBlocks[0].triggeredBy.length, 2);
+  assert.strictEqual(executor._pendingQuoteBlocks[1].triggeredBy.length, 2);
+  executor.stop();
+})) passed++; else failed++;
+
+if (await testAsync('_scheduleQuoteEntries creates single offset=0 entry when K=1', async () => {
+  const strategy = createMockStrategy();
+  const outputFile = path.join(tempDir, 'multiblock5.ndjson');
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    quoteCoordinator: { getQuotes: async () => ({ quotes: [] }) },
+    dcBpsValues: [1],
+    dcWindowBlocks: [30000],
+    dcFetchQuotes: true,
+    dcQuoteAmountsToken0: ['100'],
+    dcQuoteAmountsToken1: [],
+    dcQuoteBlocksDefault: 1,
+    chain: 'base',
+    poolAddress: '0xtest-mb5',
+    pairConfig: {},
+    queueName: 'dc-test-mb5',
+    token0Address: '0xtoken0',
+    token1Address: '0xtoken1',
+  });
+
+  const triggeredCombos = [
+    { windowBlocks: 30000, signalBps: 1, swapDirection: 'TOKEN0_TO_TOKEN1' },
+  ];
+  const maxTarget = executor._scheduleQuoteEntries(triggeredCombos, 1000, null);
+
+  // K=1 → just offset=0 → 1 entry at targetBlock=1000
+  assert.strictEqual(executor._pendingQuoteBlocks.length, 1);
+  assert.strictEqual(executor._pendingQuoteBlocks[0].targetBlock, 1000);
+  assert.strictEqual(maxTarget, 1000);
+  executor.stop();
+})) passed++; else failed++;
+
+if (await testAsync('_fireReadyQuotes drains ready entries', async () => {
+  const strategy = createMockStrategy();
+  const cleanData = [
+    { blockNumber: 999, lastMidPrice: 0.0005 },
+    { blockNumber: 1000, lastMidPrice: 0.0005 },
+  ];
+  const outputFile = path.join(tempDir, 'multiblock6.ndjson');
+  let quoteCallCount = 0;
+  const mockQuoteCoordinator = {
+    getQuotes: async () => {
+      quoteCallCount++;
+      return {
+        quotes: [{
+          protocol: 'TestAdapter',
+          amountReturned: 99999n,
+          estimatedGas: 100000n,
+          fetchDurationMs: 10,
+        }],
+      };
+    },
+  };
+
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy, cleanData),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    quoteCoordinator: mockQuoteCoordinator,
+    dcBpsValues: [1],
+    dcWindowBlocks: [30000],
+    dcFetchQuotes: true,
+    dcQuoteAmountsToken0: ['100'],
+    dcQuoteAmountsToken1: [],
+    dcQuoteBlocksDefault: 1,
+    chain: 'base',
+    poolAddress: '0xtest-mb6',
+    pairConfig: {},
+    queueName: 'dc-test-mb6',
+    token0Address: '0xtoken0',
+    token1Address: '0xtoken1',
+  });
+
+  // Manually push pending entries
+  executor._pendingQuoteBlocks.push({
+    swapDirection: 'TOKEN0_TO_TOKEN1',
+    amount: '100',
+    targetBlock: 1001,
+    signalBlock: 1000,
+    triggeredBy: [{ windowBlocks: 30000, signalBps: 1 }],
+    logger: null,
+  });
+  executor._pendingQuoteBlocks.push({
+    swapDirection: 'TOKEN0_TO_TOKEN1',
+    amount: '100',
+    targetBlock: 1002,
+    signalBlock: 1000,
+    triggeredBy: [{ windowBlocks: 30000, signalBps: 1 }],
+    logger: null,
+  });
+
+  // Fire at block 1001 — should drain only the first entry
+  const records1 = await executor._fireReadyQuotes(1001);
+  assert.strictEqual(records1.length, 1);
+  assert.strictEqual(records1[0].blockOffset, 1);
+  assert.strictEqual(records1[0].signalBlock, 1000);
+  assert.strictEqual(executor._pendingQuoteBlocks.length, 1); // 1002 still pending
+
+  // Fire at block 1002 — should drain the second
+  const records2 = await executor._fireReadyQuotes(1002);
+  assert.strictEqual(records2.length, 1);
+  assert.strictEqual(records2[0].blockOffset, 2);
+  assert.strictEqual(executor._pendingQuoteBlocks.length, 0);
+
+  assert.strictEqual(quoteCallCount, 2);
+  executor.stop();
+})) passed++; else failed++;
+
+if (await testAsync('stop clears pending quote blocks', async () => {
+  const strategy = createMockStrategy();
+  const outputFile = path.join(tempDir, 'multiblock7.ndjson');
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    dcBpsValues: [1],
+    dcWindowBlocks: [30000],
+    dcFetchQuotes: false,
+    chain: 'base',
+    poolAddress: '0xtest-mb7',
+    pairConfig: {},
+    queueName: 'dc-test-mb7',
+  });
+
+  executor._pendingQuoteBlocks.push({ targetBlock: 999 });
+  executor.stop();
+  assert.strictEqual(executor._pendingQuoteBlocks.length, 0);
+})) passed++; else failed++;
+
+// ========== Multi-Amount ==========
+console.log('\n--- Multi-Amount ---');
+
+if (test('constructor stores dcQuoteAmountsToken0 and Token1', () => {
+  const strategy = createMockStrategy();
+  const outputFile = path.join(tempDir, 'multiamt1.ndjson');
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    dcBpsValues: [1],
+    dcWindowBlocks: [30000],
+    dcFetchQuotes: false,
+    dcQuoteAmountsToken0: ['100', '200'],
+    dcQuoteAmountsToken1: ['300'],
+    chain: 'base',
+    poolAddress: '0xtest-ma1',
+    pairConfig: {},
+    queueName: 'dc-test-ma1',
+  });
+
+  assert.deepStrictEqual(executor.dcQuoteAmountsToken0, ['100', '200']);
+  assert.deepStrictEqual(executor.dcQuoteAmountsToken1, ['300']);
+  executor.stop();
+})) passed++; else failed++;
+
+if (test('dcQuoteBlocksMap handles decimal BPS in overrides', () => {
+  const strategy = createMockStrategy();
+  const outputFile = path.join(tempDir, 'multiamt-dec.ndjson');
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    dcBpsValues: [0.5, 1],
+    dcWindowBlocks: [30000],
+    dcFetchQuotes: false,
+    dcQuoteBlocksDefault: 2,
+    dcQuoteBlocksOverrides: '30000:0.5=5',
+    chain: 'base',
+    poolAddress: '0xtest-dec',
+    pairConfig: {},
+    queueName: 'dc-test-dec',
+  });
+
+  assert.strictEqual(executor.dcQuoteBlocksMap.get('30000|0.5'), 5);  // overridden decimal
+  assert.strictEqual(executor.dcQuoteBlocksMap.get('30000|1'), 2);    // default
+  executor.stop();
+})) passed++; else failed++;
+
+if (await testAsync('_scheduleQuoteEntries + _fireReadyQuotes handles multiple amounts', async () => {
+  const strategy = createMockStrategy();
+  const cleanData = [
+    { blockNumber: 999, lastMidPrice: 0.0005 },
+    { blockNumber: 1000, lastMidPrice: 0.0005 },
+  ];
+  const outputFile = path.join(tempDir, 'multiamt-group.ndjson');
+  const quoteKeys = [];
+  const mockQuoteCoordinator = {
+    getQuotes: async ({ amount }) => {
+      quoteKeys.push(amount);
+      return {
+        quotes: [{
+          protocol: 'TestAdapter',
+          amountReturned: BigInt(amount) * 2n,
+          estimatedGas: 100000n,
+          fetchDurationMs: 5,
+        }],
+      };
+    },
+  };
+
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy, cleanData),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    quoteCoordinator: mockQuoteCoordinator,
+    dcBpsValues: [1],
+    dcWindowBlocks: [30000],
+    dcFetchQuotes: true,
+    dcQuoteAmountsToken0: ['100', '500'],
+    dcQuoteAmountsToken1: ['200'],
+    dcQuoteBlocksDefault: 1,
+    chain: 'base',
+    poolAddress: '0xtest-grp',
+    pairConfig: {},
+    queueName: 'dc-test-grp',
+    token0Address: '0xtoken0',
+    token1Address: '0xtoken1',
+  });
+
+  // TOKEN0_TO_TOKEN1 → uses dcQuoteAmountsToken0 (two amounts)
+  const triggeredCombos = [
+    { windowBlocks: 30000, signalBps: 1, swapDirection: 'TOKEN0_TO_TOKEN1' },
+  ];
+  executor._scheduleQuoteEntries(triggeredCombos, 1000, null);
+  assert.strictEqual(executor._pendingQuoteBlocks.length, 2); // 2 amounts × 1 offset
+
+  const records = await executor._fireReadyQuotes(1000);
+  assert.strictEqual(records.length, 2);
+  assert.strictEqual(quoteKeys.length, 2);
+  assert.ok(quoteKeys.includes('100'));
+  assert.ok(quoteKeys.includes('500'));
+  assert.strictEqual(executor._pendingQuoteBlocks.length, 0);
+  executor.stop();
+})) passed++; else failed++;
+
+if (await testAsync('_fireReadyQuotes writes to logger and increments totalRecordsLogged', async () => {
+  const strategy = createMockStrategy();
+  const cleanData = [
+    { blockNumber: 999, lastMidPrice: 0.0005 },
+    { blockNumber: 1000, lastMidPrice: 0.0005 },
+  ];
+  const outputFile = path.join(tempDir, 'multiblock-logger.ndjson');
+  const loggerFile = path.join(tempDir, 'multiblock-logger-out.ndjson');
+  const mockQuoteCoordinator = {
+    getQuotes: async () => ({
+      quotes: [{
+        protocol: 'TestAdapter',
+        amountReturned: 99999n,
+        estimatedGas: 100000n,
+        fetchDurationMs: 10,
+      }],
+    }),
+  };
+  const testLogger = new NdjsonLogger(loggerFile);
+
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy, cleanData),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    quoteCoordinator: mockQuoteCoordinator,
+    dcBpsValues: [1],
+    dcWindowBlocks: [30000],
+    dcFetchQuotes: true,
+    dcQuoteAmountsToken0: ['100'],
+    dcQuoteAmountsToken1: [],
+    dcQuoteBlocksDefault: 1,
+    chain: 'base',
+    poolAddress: '0xtest-log',
+    pairConfig: {},
+    queueName: 'dc-test-log',
+    token0Address: '0xtoken0',
+    token1Address: '0xtoken1',
+  });
+
+  const initialRecords = executor.totalRecordsLogged;
+
+  // Push pending entry WITH a logger
+  executor._pendingQuoteBlocks.push({
+    swapDirection: 'TOKEN0_TO_TOKEN1',
+    amount: '100',
+    targetBlock: 1001,
+    signalBlock: 1000,
+    triggeredBy: [{ windowBlocks: 30000, signalBps: 1 }],
+    logger: testLogger,
+  });
+
+  const records = await executor._fireReadyQuotes(1001);
+  await testLogger.flush();
+
+  assert.strictEqual(records.length, 1);
+  assert.strictEqual(executor.totalRecordsLogged, initialRecords + 1);
+
+  // Verify logger wrote to file
+  const logLines = fs.readFileSync(loggerFile, 'utf8').trim().split(os.EOL);
+  assert.strictEqual(logLines.length, 1);
+  const parsed = JSON.parse(logLines[0]);
+  assert.strictEqual(parsed.type, 'quote');
+  assert.strictEqual(parsed.blockOffset, 1);
+  assert.strictEqual(parsed.signalBlock, 1000);
+
+  executor.stop();
+})) passed++; else failed++;
+
+if (await testAsync('_buildQuoteRecord produces uniform schema for both success and error', async () => {
+  const strategy = createMockStrategy();
+  const outputFile = path.join(tempDir, 'schema-test.ndjson');
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    dcBpsValues: [1],
+    dcWindowBlocks: [30000],
+    dcFetchQuotes: false,
+    chain: 'base',
+    poolAddress: '0xtest-schema',
+    pairConfig: {},
+    queueName: 'dc-test-schema',
+  });
+
+  const base = {
+    blockNumber: 1000,
+    signalBlock: 999,
+    blockOffset: 1,
+    swapDirection: 'TOKEN0_TO_TOKEN1',
+    amount: '100',
+    triggeredBy: [{ windowBlocks: 30000, signalBps: 1 }],
+  };
+
+  // Success record
+  const successRecord = executor._buildQuoteRecord(base, {
+    quotes: [{ protocol: 'A', amountReturned: 100n, estimatedGas: 50n, fetchDurationMs: 5 }],
+  }, 10, 0.0005, null);
+
+  // Error record
+  const errorRecord = executor._buildQuoteRecord(base, null, null, null, 'timeout');
+
+  // Both must have the same set of keys
+  const successKeys = Object.keys(successRecord).sort();
+  const errorKeys = Object.keys(errorRecord).sort();
+  assert.deepStrictEqual(successKeys, errorKeys, 'Success and error records must have identical keys');
+
+  // Success-specific checks
+  assert.strictEqual(successRecord.quoteError, null);
+  assert.strictEqual(successRecord.quoteFetchMs, 10);
+  assert.strictEqual(successRecord.currentMidPrice, 0.0005);
+  assert.ok(successRecord.quotes.length > 0);
+
+  // Error-specific checks
+  assert.strictEqual(errorRecord.quoteError, 'timeout');
+  assert.strictEqual(errorRecord.quoteFetchMs, null);
+  assert.strictEqual(errorRecord.currentMidPrice, null);
+  assert.strictEqual(errorRecord.quotes, null);
+
+  executor.stop();
+})) passed++; else failed++;
+
+if (await testAsync('injectSignal schedules and fires quotes (fire-and-forget)', async () => {
+  const strategy = createMockStrategy();
+  const cleanData = [];
+  for (let i = 0; i < 100; i++) {
+    cleanData.push({ blockNumber: 1000 + i, lastMidPrice: 0.0005 + (i * 0.000001), lidoPrice: 1.0 });
+  }
+
+  const outputFile = path.join(tempDir, 'inject-drain.ndjson');
+  let quoteCallCount = 0;
+  const mockQuoteCoordinator = {
+    getQuotes: async () => {
+      quoteCallCount++;
+      return {
+        quotes: [{
+          protocol: 'TestAdapter',
+          amountReturned: 99999n,
+          estimatedGas: 100000n,
+          fetchDurationMs: 5,
+        }],
+      };
+    },
+  };
+
+  const thresholdResult = {
+    thresholds: {
+      mu: 0.0005050, sigma: 0.0000029,
+      thresholdHigh: 0.0005126, thresholdLow: 0.0004974,
+      lastMidPrice: 0.0005099,
+    },
+    meanMidPrice: 0.0005050,
+    currentValue: 0.0004900,
+    currentValuePercentile: 5,
+    computedSignal: Signal.TOKEN0_BUY,
+    relativePosition: -165,
+  };
+
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy, cleanData),
+    signalExecutor: createMockSignalExecutor(thresholdResult),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    quoteCoordinator: mockQuoteCoordinator,
+    dcBpsValues: [1],
+    dcWindowBlocks: [500],
+    dcFetchQuotes: true,
+    dcQuoteAmountsToken1: ['200'],  // TOKEN0_BUY → TOKEN1_TO_TOKEN0 → uses token1 amounts
+    dcQuoteAmountsToken0: [],
+    dcQuoteBlocksDefault: 3,        // K=3 → offsets 0, 1, 2
+    chain: 'base',
+    poolAddress: '0xtest-inject-drain',
+    pairConfig: { thresholdMethod: 'bps', signalBps: 1 },
+    queueName: 'dc-test-inject-drain',
+    token0Address: '0xtoken0',
+    token1Address: '0xtoken1',
+  });
+
+  const result = await executor.injectSignal(5);
+
+  // Fire-and-forget: quoteGroups and delayedRecords are empty arrays (quotes fire in background)
+  assert.ok(result != null, 'injectSignal should return a result');
+  assert.deepStrictEqual(result.quoteGroups, []);
+  assert.deepStrictEqual(result.delayedRecords, []);
+  // Pending queue should be empty (all entries spliced and fired)
+  assert.strictEqual(executor._pendingQuoteBlocks.length, 0);
+  // Signal should have triggered
+  assert.ok(result.triggeredCombos.length > 0, 'should have triggered combos');
+
+  // Wait for fire-and-forget quotes to complete
+  await new Promise(r => setTimeout(r, 100));
+  // K=3 → 3 quote fetches (offsets 0, 1, 2)
+  assert.strictEqual(quoteCallCount, 3, 'should have 3 total quote fetches');
+
+  executor.stop();
+})) passed++; else failed++;
+
+// ========== Display Amounts & Quote Labels ==========
+console.log('\n--- Display Amounts & Quote Labels ---');
+
+if (test('display amounts default to wei amounts when not provided', () => {
+  const strategy = createMockStrategy();
+  const outputFile = path.join(tempDir, 'display1.ndjson');
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    dcBpsValues: [1],
+    dcWindowBlocks: [30000],
+    dcFetchQuotes: false,
+    dcQuoteAmountsToken0: ['100000000000000', '500000000000000'],
+    dcQuoteAmountsToken1: ['100000000000000000'],
+    // no dcDisplayAmountsToken0/Token1
+    chain: 'base',
+    poolAddress: '0xtest-disp1',
+    pairConfig: {},
+    queueName: 'dc-test-disp1',
+  });
+
+  // Falls back to wei amounts
+  assert.deepStrictEqual(executor.dcDisplayAmountsToken0, ['100000000000000', '500000000000000']);
+  assert.deepStrictEqual(executor.dcDisplayAmountsToken1, ['100000000000000000']);
+  executor.stop();
+})) passed++; else failed++;
+
+if (test('display amounts stored when provided', () => {
+  const strategy = createMockStrategy();
+  const outputFile = path.join(tempDir, 'display2.ndjson');
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    dcBpsValues: [1],
+    dcWindowBlocks: [30000],
+    dcFetchQuotes: false,
+    dcQuoteAmountsToken0: ['100000000000000', '500000000000000'],
+    dcQuoteAmountsToken1: ['100000000000000000'],
+    dcDisplayAmountsToken0: ['0.0001', '0.0005'],
+    dcDisplayAmountsToken1: ['0.1'],
+    chain: 'base',
+    poolAddress: '0xtest-disp2',
+    pairConfig: {},
+    queueName: 'dc-test-disp2',
+  });
+
+  assert.deepStrictEqual(executor.dcDisplayAmountsToken0, ['0.0001', '0.0005']);
+  assert.deepStrictEqual(executor.dcDisplayAmountsToken1, ['0.1']);
+  executor.stop();
+})) passed++; else failed++;
+
+if (test('_getDisplayAmount returns human-readable for known amounts', () => {
+  const strategy = createMockStrategy();
+  const outputFile = path.join(tempDir, 'display3.ndjson');
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    dcBpsValues: [1],
+    dcWindowBlocks: [30000],
+    dcFetchQuotes: false,
+    dcQuoteAmountsToken0: ['100', '500'],
+    dcQuoteAmountsToken1: ['200'],
+    dcDisplayAmountsToken0: ['0.0001', '0.0005'],
+    dcDisplayAmountsToken1: ['0.1'],
+    chain: 'base',
+    poolAddress: '0xtest-disp3',
+    pairConfig: {},
+    queueName: 'dc-test-disp3',
+    token0Address: '0xtoken0',
+    token1Address: '0xtoken1',
+  });
+
+  // TOKEN0_TO_TOKEN1 uses token0 amounts
+  assert.strictEqual(executor._getDisplayAmount('TOKEN0_TO_TOKEN1', '100'), '0.0001');
+  assert.strictEqual(executor._getDisplayAmount('TOKEN0_TO_TOKEN1', '500'), '0.0005');
+  // TOKEN1_TO_TOKEN0 uses token1 amounts
+  assert.strictEqual(executor._getDisplayAmount('TOKEN1_TO_TOKEN0', '200'), '0.1');
+  // Unknown amount falls back to wei
+  assert.strictEqual(executor._getDisplayAmount('TOKEN0_TO_TOKEN1', '999'), '999');
+  executor.stop();
+})) passed++; else failed++;
+
+if (test('_buildQuoteLabel formats correctly', () => {
+  const strategy = createMockStrategy();
+  const outputFile = path.join(tempDir, 'display4.ndjson');
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    dcBpsValues: [1],
+    dcWindowBlocks: [30000],
+    dcFetchQuotes: false,
+    dcQuoteAmountsToken0: ['100'],
+    dcQuoteAmountsToken1: ['200'],
+    dcDisplayAmountsToken0: ['0.0001'],
+    dcDisplayAmountsToken1: ['0.1'],
+    chain: 'base',
+    poolAddress: '0xtest-disp4',
+    pairConfig: {},
+    queueName: 'dc-test-disp4',
+    token0Address: '0xtoken0',
+    token1Address: '0xtoken1',
+  });
+
+  // Immediate quote (no offset)
+  assert.strictEqual(
+    executor._buildQuoteLabel(1000, 'TOKEN0_TO_TOKEN1', '100'),
+    'blk=1000 T0\u2192T1 0.0001'
+  );
+  // Delayed quote with offset
+  assert.strictEqual(
+    executor._buildQuoteLabel(1003, 'TOKEN1_TO_TOKEN0', '200', 3),
+    'blk=1003+3 T1\u2192T0 0.1'
+  );
+  // Zero offset (immediate) — no +0 suffix
+  assert.strictEqual(
+    executor._buildQuoteLabel(1000, 'TOKEN0_TO_TOKEN1', '100', 0),
+    'blk=1000 T0\u2192T1 0.0001'
+  );
+  executor.stop();
+})) passed++; else failed++;
+
 // ========== Cleanup ==========
 fs.rmSync(tempDir, { recursive: true, force: true });
 
