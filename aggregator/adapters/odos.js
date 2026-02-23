@@ -7,6 +7,7 @@ import axios from 'axios';
 // https://api.odos.xyz/info/chains
 export const chainToId = {
 	ethereum: 1,
+	mainnet: 1,
 	arbitrum: 42161,
 	optimism: 10,
 	base: 8453,
@@ -32,6 +33,7 @@ const referralCode = 2101375859;
 // https://docs.odos.xyz/product/sor/v2/
 const routers = {
 	ethereum: '0xcf5540fffcdc3d510b18bfca6d2b9987b0772559',
+	mainnet: '0xcf5540fffcdc3d510b18bfca6d2b9987b0772559',
 	arbitrum: '0xa669e7a0d4b3e4fa48af2de86bd4cd7126be4e13',
 	optimism: '0xca423977156bb05b13a2ba3b76bc5419e2fe9680',
 	base: '0x19ceead7105607cd444f5ad10dd51356436095a1',

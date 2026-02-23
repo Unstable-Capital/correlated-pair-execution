@@ -325,7 +325,7 @@ if (await testAsync('pause prevents pipeline from running', async () => {
   // signalCalled might be true from runDCPipeline direct call (if debounce passes)
   // but paused flag prevents strategy.on('dataReady') from scheduling
   executor.stop();
-  assert.ok(true); // If we got here without error, pause works
+  assert.strictEqual(signalCalled, false, 'signalExecutor should not be called while paused');
 })) passed++; else failed++;
 
 // ========== Multi-Block Quote Delay ==========
@@ -903,15 +903,29 @@ if (await testAsync('injectSignal schedules and fires quotes (fire-and-forget)',
   assert.ok(result != null, 'injectSignal should return a result');
   assert.deepStrictEqual(result.quoteGroups, []);
   assert.deepStrictEqual(result.delayedRecords, []);
-  // Pending queue should be empty (all entries spliced and fired)
-  assert.strictEqual(executor._pendingQuoteBlocks.length, 0);
   // Signal should have triggered
   assert.ok(result.triggeredCombos.length > 0, 'should have triggered combos');
 
-  // Wait for fire-and-forget quotes to complete
+  // Only offset=0 fires immediately; offsets 1,2 remain pending for newBlock events
+  // (matches live mode: _fireReadyQuotes(signalBlock) only drains offset=0)
+  assert.strictEqual(executor._pendingQuoteBlocks.length, 2, 'offsets 1,2 should remain pending');
+
+  // Wait for offset=0 fire-and-forget to complete
   await new Promise(r => setTimeout(r, 100));
-  // K=3 → 3 quote fetches (offsets 0, 1, 2)
-  assert.strictEqual(quoteCallCount, 3, 'should have 3 total quote fetches');
+  assert.strictEqual(quoteCallCount, 1, 'only offset=0 quote should have fired');
+
+  // Simulate newBlock events to drain remaining offsets (production path)
+  // signalBlock = latestCleanBlock + 1 = 1099 + 1 = 1100; offsets target 1100, 1101, 1102
+  const signalBlock = cleanData[cleanData.length - 1].blockNumber + 1;
+  executor.emit('newBlock', signalBlock + 1);
+  await new Promise(r => setTimeout(r, 100));
+  assert.strictEqual(quoteCallCount, 2, 'offset=1 should drain on newBlock');
+  assert.strictEqual(executor._pendingQuoteBlocks.length, 1, 'offset=2 still pending');
+
+  executor.emit('newBlock', signalBlock + 2);
+  await new Promise(r => setTimeout(r, 100));
+  assert.strictEqual(quoteCallCount, 3, 'offset=2 should drain on next newBlock');
+  assert.strictEqual(executor._pendingQuoteBlocks.length, 0, 'all entries drained');
 
   executor.stop();
 })) passed++; else failed++;

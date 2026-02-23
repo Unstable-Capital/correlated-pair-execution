@@ -9,6 +9,7 @@ import { extractSettledAmount } from '../utils/extractSettledAmount.js';
 // api docs have an outdated chain list, need to check https://app.paraswap.io/# to find supported networks
 export const chainToId = {
 	ethereum: 1,
+	mainnet: 1,
 	bsc: 56,
 	polygon: 137,
 	avax: 43114,
@@ -22,6 +23,7 @@ export const chainToId = {
 
 const approvers = {
 	ethereum: "0x6a000f20005980200259b80c5102003040001068",
+	mainnet: "0x6a000f20005980200259b80c5102003040001068",
 	bsc: "0x6a000f20005980200259b80c5102003040001068",
 	polygon: "0x6a000f20005980200259b80c5102003040001068",
 	avax: "0x6a000f20005980200259b80c5102003040001068",

@@ -7,6 +7,7 @@ import { chainId } from '../../config/chains.js';
 // https://docs.kyberswap.com/kyberswap-solutions/kyberswap-aggregator/aggregator-api-specification/evm-swaps
 export const chainToId = {
 	ethereum: 'ethereum',
+	mainnet: 'ethereum',
 	bsc: 'bsc',
 	polygon: 'polygon',
 	optimism: 'optimism',
@@ -33,6 +34,7 @@ const universalRouter = "0x6131b5fae19ea4f9d964eac0408e4408b66337b5"
 
 const routers = {
 	ethereum: universalRouter,
+	mainnet: universalRouter,
 	bsc: universalRouter,
 	polygon: universalRouter,
 	optimism: universalRouter,

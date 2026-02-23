@@ -61,6 +61,7 @@ export class ReplTerminal {
     this.pairs = [];  // Array of { executor, logStream, label }
     this.dcExecutors = []; // Array of { executor, label } for DC mode
     this.activePairIndex = 0;
+    this.activeDCIndex = 0;
     this.onStop = options.onStop || (() => process.exit(0));
     this.rl = null;
     this.started = false;
@@ -101,6 +102,14 @@ export class ReplTerminal {
    */
   getActivePair() {
     return this.pairs[this.activePairIndex] || null;
+  }
+
+  /**
+   * Get the currently active DC executor.
+   * @returns {Object|null} { executor, label } or null
+   */
+  getActiveDC() {
+    return this.dcExecutors[this.activeDCIndex] || null;
   }
 
   /**
@@ -160,7 +169,8 @@ export class ReplTerminal {
       return `\n[${this.activePairIndex}:${pair.label}]> `;
     }
     if (this.hasDC()) {
-      return `\n[DC:${this.dcExecutors.length}]> `;
+      const dc = this.getActiveDC();
+      return `\n[DC:${this.activeDCIndex} ${dc?.label || '?'}]> `;
     }
     return `\n[?]> `;
   }
@@ -186,6 +196,10 @@ export class ReplTerminal {
 
         case 'pair':
           this.handlePairSwitch(args);
+          break;
+
+        case 'dc':
+          this.handleDCSwitch(args);
           break;
 
         case 'pairs':
@@ -346,12 +360,13 @@ Available commands:
   help             - Show this help message
                      Aliases: h, ?
 
-DC Mode (operates on ALL DC pairs when DC executors are registered):
+DC Mode (operates on active DC pair, use 'dc <N>' to switch):
+  dc <N>              - Switch to DC pair N (0-indexed)
   signal inject <BPS> - Inject synthetic swap at BPS offset from mean
-  signal              - Display threshold info for all DC combos
-  pos                 - Show virtual positions for all DC combos
-  status              - Show DC stats (cycles, records, combos)
-  pause / resume      - Control automatic DC cycles
+  signal              - Display threshold info for active DC pair
+  pos                 - Show virtual positions for active DC pair
+  status              - Show DC stats for ALL DC executors
+  pause / resume      - Control active DC pair
   signal arm          - Not supported for DC (use signal inject)
 
 Examples:
@@ -402,6 +417,36 @@ Examples:
   }
 
   /**
+   * Handle DC pair switch command.
+   * @param {string[]} args - Command arguments
+   */
+  handleDCSwitch(args) {
+    if (!this.hasDC()) {
+      print('[REPL] No DC executors registered');
+      return;
+    }
+
+    if (args.length === 0) {
+      const dc = this.getActiveDC();
+      print(`[REPL] Usage: dc <N>`);
+      print(`       Current: dc${this.activeDCIndex} (${dc?.label || 'unknown'})`);
+      print(`       Range: 0-${this.dcExecutors.length - 1}`);
+      return;
+    }
+
+    const index = parseInt(args[0], 10);
+    if (isNaN(index) || index < 0 || index >= this.dcExecutors.length) {
+      print(`[REPL] Invalid DC index: ${args[0]}`);
+      print(`       Valid range: 0-${this.dcExecutors.length - 1}`);
+      return;
+    }
+
+    this.activeDCIndex = index;
+    const dc = this.getActiveDC();
+    print(`[REPL] Switched to DC ${index} (${dc?.label || 'unknown'})`);
+  }
+
+  /**
    * Handle list pairs command.
    */
   handleListPairs() {
@@ -426,8 +471,9 @@ Examples:
         const dc = this.dcExecutors[i];
         const e = dc.executor;
         const combos = e.dcWindowBlocks.length * e.dcBpsValues.length;
+        const active = i === this.activeDCIndex ? ' (active)' : '';
         const paused = e.isPaused?.() ? ' [PAUSED]' : '';
-        print(`  dc${i}: ${dc.label} (${e.dcWindowBlocks.length} windows x ${e.dcBpsValues.length} BPS = ${combos} combos)${paused}`);
+        print(`  dc${i}: ${dc.label} (${e.dcWindowBlocks.length} windows x ${e.dcBpsValues.length} BPS = ${combos} combos)${active}${paused}`);
       }
     }
   }
@@ -556,9 +602,10 @@ Examples:
         }
       }
 
-      // DC inject (all DC executors)
+      // DC inject (active DC executor only)
       if (this.hasDC()) {
-        for (const dc of this.dcExecutors) {
+        const dc = this.getActiveDC();
+        if (dc) {
           const result = await dc.executor.injectSignal(bpsDiff);
           if (result) {
             this.displayDCInjectResults(dc.label, result, bpsDiff, dc.executor.injectLogger.outputPath);
@@ -779,14 +826,11 @@ Examples:
     }
 
     if (this.hasDC()) {
-      let count = 0;
-      for (const dc of this.dcExecutors) {
-        if (dc.executor?.pause) {
-          dc.executor.pause();
-          count++;
-        }
+      const dc = this.getActiveDC();
+      if (dc?.executor?.pause) {
+        dc.executor.pause();
+        print(`[REPL] Paused DC ${this.activeDCIndex} (${dc.label})`);
       }
-      print(`[REPL] Paused ${count} DC executor(s)`);
     }
 
     if (!pair && !this.hasDC()) {
@@ -808,14 +852,11 @@ Examples:
     }
 
     if (this.hasDC()) {
-      let count = 0;
-      for (const dc of this.dcExecutors) {
-        if (dc.executor?.resume) {
-          dc.executor.resume();
-          count++;
-        }
+      const dc = this.getActiveDC();
+      if (dc?.executor?.resume) {
+        dc.executor.resume();
+        print(`[REPL] Resumed DC ${this.activeDCIndex} (${dc.label})`);
       }
-      print(`[REPL] Resumed ${count} DC executor(s)`);
     }
 
     if (!pair && !this.hasDC()) {
@@ -2631,45 +2672,42 @@ Examples:
   }
 
   /**
-   * Display virtual positions for all DC executors.
-   */
-  /**
    * Display threshold info for all DC executor combos.
    */
   displayDCThresholds() {
     const fmt = (n) => n?.toFixed(8) ?? 'N/A';
+    const dc = this.getActiveDC();
+    if (!dc) return;
 
-    for (const dc of this.dcExecutors) {
-      const e = dc.executor;
-      print(`\n[REPL] DC Signal Analysis for ${dc.label}:`);
-      print('─'.repeat(90));
-      print(`  ${'window'.padEnd(10)} ${'bps'.padEnd(6)} ${'mean'.padEnd(14)} ${'high'.padEnd(14)} ${'low'.padEnd(14)} ${'value'.padEnd(14)} ${'signal'.padEnd(22)}`);
+    const e = dc.executor;
+    print(`\n[REPL] DC Signal Analysis for ${dc.label} (dc${this.activeDCIndex}):`);
+    print('─'.repeat(90));
+    print(`  ${'window'.padEnd(10)} ${'bps'.padEnd(6)} ${'mean'.padEnd(14)} ${'high'.padEnd(14)} ${'low'.padEnd(14)} ${'value'.padEnd(14)} ${'signal'.padEnd(22)}`);
 
-      for (const w of e.dcWindowBlocks) {
-        for (const bps of e.dcBpsValues) {
-          const info = e.getThresholdInfo(w, bps);
-          if (info) {
-            print(`  ${String(w).padEnd(10)} ${String(bps).padEnd(6)} ${fmt(info.thresholds?.mu).padEnd(14)} ${fmt(info.thresholds?.thresholdHigh).padEnd(14)} ${fmt(info.thresholds?.thresholdLow).padEnd(14)} ${fmt(info.currentValue).padEnd(14)} ${info.computedSignal}`);
-          } else {
-            print(`  ${String(w).padEnd(10)} ${String(bps).padEnd(6)} (insufficient data)`);
-          }
+    for (const w of e.dcWindowBlocks) {
+      for (const bps of e.dcBpsValues) {
+        const info = e.getThresholdInfo(w, bps);
+        if (info) {
+          print(`  ${String(w).padEnd(10)} ${String(bps).padEnd(6)} ${fmt(info.thresholds?.mu).padEnd(14)} ${fmt(info.thresholds?.thresholdHigh).padEnd(14)} ${fmt(info.thresholds?.thresholdLow).padEnd(14)} ${fmt(info.currentValue).padEnd(14)} ${info.computedSignal}`);
+        } else {
+          print(`  ${String(w).padEnd(10)} ${String(bps).padEnd(6)} (insufficient data)`);
         }
       }
-      print('─'.repeat(90));
     }
+    print('─'.repeat(90));
   }
 
   displayDCPositions() {
-    print('\n[REPL] Virtual Positions:');
-    for (const dc of this.dcExecutors) {
-      const e = dc.executor;
-      print(`  DC: ${dc.label}:`);
-      print(`    ${'window'.padEnd(10)} ${'bps'.padEnd(6)} ${'position'.padEnd(18)} ${'last_signal'.padEnd(22)} ${'block'.padEnd(12)}`);
-      for (const w of e.dcWindowBlocks) {
-        for (const bps of e.dcBpsValues) {
-          const pos = e.virtualPositionTracker.getPosition(w, bps);
-          print(`    ${String(w).padEnd(10)} ${String(bps).padEnd(6)} ${(pos.position || 'NEUTRAL').padEnd(18)} ${(pos.lastSignal || '-').padEnd(22)} ${(pos.lastSignalBlock != null ? String(pos.lastSignalBlock) : '-').padEnd(12)}`);
-        }
+    const dc = this.getActiveDC();
+    if (!dc) return;
+
+    const e = dc.executor;
+    print(`\n[REPL] Virtual Positions for ${dc.label} (dc${this.activeDCIndex}):`);
+    print(`  ${'window'.padEnd(10)} ${'bps'.padEnd(6)} ${'position'.padEnd(18)} ${'last_signal'.padEnd(22)} ${'block'.padEnd(12)}`);
+    for (const w of e.dcWindowBlocks) {
+      for (const bps of e.dcBpsValues) {
+        const pos = e.virtualPositionTracker.getPosition(w, bps);
+        print(`  ${String(w).padEnd(10)} ${String(bps).padEnd(6)} ${(pos.position || 'NEUTRAL').padEnd(18)} ${(pos.lastSignal || '-').padEnd(22)} ${(pos.lastSignalBlock != null ? String(pos.lastSignalBlock) : '-').padEnd(12)}`);
       }
     }
   }

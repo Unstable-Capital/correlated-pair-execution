@@ -133,28 +133,46 @@ async function main() {
   const chainDisplay = pairCount === 1 ? config.chain[0] : `${pairCount} chains`;
   console.log(`[Main] Starting ${pairCount} pair(s) on ${chainDisplay}`);
 
-  // Track which pairs initialized successfully
-  const initResults = await Promise.allSettled(
-    Array.from({ length: pairCount }, (_, i) => {
-      const mode = config.mode?.[i] ?? 'trade';
-      const registerFn = ({ executor, logStream, label }) => {
-        repl.registerPair(executor, logStream, label);
-      };
+  // Track which pairs initialized successfully.
+  // Collect results in arrays indexed by CSV row so registration order is deterministic
+  // (Promise.allSettled resolves concurrently — callback order is non-deterministic).
+  const pendingPairs = [];   // { index, mode, promise }
+  for (let i = 0; i < pairCount; i++) {
+    const mode = config.mode?.[i] ?? 'trade';
+    let promise;
+    if (mode === 'dataCollection') {
+      // registerFn stores result for post-settle registration
+      let captured = null;
+      const registerDCFn = (obj) => { captured = obj; };
+      promise = initializeDCPair(config, i, runRootDir, sharedLidoFetcher, registerDCFn)
+        .then((v) => ({ mode, captured, value: v }));
+    } else {
+      let captured = null;
+      const registerFn = (obj) => { captured = obj; };
+      promise = initializePair(config, i, runRootDir, sharedLidoFetcher, registerFn)
+        .then((v) => ({ mode, captured, value: v }));
+    }
+    pendingPairs.push({ index: i, mode, promise });
+  }
 
-      if (mode === 'dataCollection') {
-        const registerDCFn = ({ executor, label }) => {
-          repl.registerDCExecutor(executor, label);
-        };
-        return initializeDCPair(config, i, runRootDir, sharedLidoFetcher, registerDCFn);
-      }
-      return initializePair(config, i, runRootDir, sharedLidoFetcher, registerFn);
-    })
-  );
+  const initResults = await Promise.allSettled(pendingPairs.map(p => p.promise));
 
-  // Check for initialization failures
-  const failures = initResults
-    .map((result, i) => ({ result, index: i }))
-    .filter(({ result }) => result.status === 'rejected');
+  // Register in CSV order (deterministic regardless of which RPC resolved first)
+  const failures = [];
+  for (let i = 0; i < initResults.length; i++) {
+    const result = initResults[i];
+    if (result.status === 'rejected') {
+      failures.push({ index: i, result });
+      continue;
+    }
+    const { mode, captured } = result.value;
+    if (!captured) continue;
+    if (mode === 'dataCollection') {
+      repl.registerDCExecutor(captured.executor, captured.label);
+    } else {
+      repl.registerPair(captured.executor, captured.logStream, captured.label);
+    }
+  }
 
   if (failures.length > 0) {
     for (const { result, index } of failures) {

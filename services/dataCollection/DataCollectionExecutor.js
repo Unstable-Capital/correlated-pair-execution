@@ -534,15 +534,13 @@ export class DataCollectionExecutor extends EventEmitter {
       // Phase 2: Schedule quote entries (offsets 0..K-1, same as live mode)
       // Use latestBlock + 1 directly (the injected block) rather than re-querying cleanData
       const signalBlock = latestBlock + 1;
-      const maxTarget = this._scheduleQuoteEntries(results.triggeredCombos, signalBlock, this.injectLogger);
+      this._scheduleQuoteEntries(results.triggeredCombos, signalBlock, this.injectLogger);
 
-      // Phase 3: Fire all ready quotes — fire-and-forget (same path as live mode).
-      // Pass maxTarget so all offsets 0..K-1 are considered ready.
-      if (maxTarget > 0) {
-        this._fireReadyQuotes(maxTarget).catch(err => {
-          console.error('[DCExecutor] Inject quote fire failed:', err.message);
-        });
-      }
+      // Phase 3: Fire offset=0 quotes now — same as live mode passes latestBlock.
+      // Remaining offsets (1..K-1) drain via newBlock events, matching production timing.
+      this._fireReadyQuotes(signalBlock).catch(err => {
+        console.error('[DCExecutor] Inject quote fire failed:', err.message);
+      });
 
       const cycleResult = endCycle();
 

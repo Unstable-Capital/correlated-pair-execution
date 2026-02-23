@@ -1,5 +1,6 @@
 // Chain ID mappings
 export const chainId = {
+  mainnet: 1,
   ethereum: 1,
   arbitrum: 42161,
   optimism: 10,
