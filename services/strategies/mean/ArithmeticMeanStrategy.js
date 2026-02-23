@@ -341,7 +341,7 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
     }
 
     // Fast extraction into reusable Float64Array buffer
-    const { count, values: buf } = this._extractValuesFast(cleanData, params.requireLido);
+    const { count, values: buf } = this._extractValuesFast(cleanData, params.requireLido, params.lidoInvert);
     if (count < 2) {
       console.log(`[MeanStrategy] Insufficient history. Found ${count} valid records.`);
       return {
@@ -409,9 +409,10 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
    * Avoids .filter().map() intermediate array allocations.
    * @param {Array<Object>} cleanData - Aggregated clean data records
    * @param {boolean} requireLido - Whether to use Lido ratio mode
+   * @param {boolean} [lidoInvert=false] - If true, multiply by lidoPrice (wstETH is token0)
    * @returns {{values: Float64Array, count: number}}
    */
-  _extractValuesFast(cleanData, requireLido) {
+  _extractValuesFast(cleanData, requireLido, lidoInvert = false) {
     const n = cleanData.length;
     if (!this._valuesBuffer || this._valuesBuffer.length < n) {
       this._valuesBuffer = new Float64Array(Math.ceil(n * 1.2));
@@ -421,7 +422,7 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
       for (let i = 0; i < n; i++) {
         const r = cleanData[i];
         if (r.lastMidPrice > 0 && r.lidoPrice > 0) {
-          this._valuesBuffer[count++] = r.lastMidPrice / r.lidoPrice;
+          this._valuesBuffer[count++] = lidoInvert ? r.lastMidPrice * r.lidoPrice : r.lastMidPrice / r.lidoPrice;
         }
       }
     } else {

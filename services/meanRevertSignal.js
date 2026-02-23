@@ -86,6 +86,7 @@ export function computeThresholds(cleanData, windowDays, highPct, lowPct, requir
     highPct,
     lowPct,
     requireLido,
+    lidoInvert: cfg?.lidoInvert,
     thresholdMethod: cfg?.thresholdMethod,
     signalBps: cfg?.signalBps,
   });

@@ -19,7 +19,7 @@ import { BlockLastPriceStrategy } from "./strategies/aggregation/BlockLastPriceS
 import { createSignalExecutor } from "./SignalExecutor.js";
 import { ArithmeticMeanStrategy } from "./strategies/mean/ArithmeticMeanStrategy.js";
 import { erc20Abi, uniswapPoolAbi as poolAbi } from "../config/abis/index.js";
-import { address } from "../config/addresses.js";
+import { address, wstethAddresses } from "../config/addresses.js";
 import { TokenService } from "./TokenService.js";
 import { getAllApprovalAddresses } from "../aggregator/list.js";
 import { retry } from "./retry.js";
@@ -295,6 +295,10 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
     token0: config.token0[i],
     token1: config.token1[i],
     requireLido: config.requireLido[i],
+    // Autodetect: if wstETH is token0, Lido ratio formula must invert (multiply instead of divide)
+    lidoInvert: config.requireLido[i] && wstethAddresses[config.chain[i]]
+      ? config.token0[i].toLowerCase() === wstethAddresses[config.chain[i]]
+      : false,
     poolAddress: config.poolAddress[i],
     timeWindowDays: config.timeWindowDays[i],
     highPercentile: config.highPercentile[i],
@@ -709,6 +713,9 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
 
     let historicalLido = [];
     if (cfg.requireLido) {
+      if (cfg.lidoInvert) {
+        console.log(`[Main] Lido invert mode: wstETH is token0, ratio formula will multiply instead of divide`);
+      }
       try {
         const lidoWindowDays = lidoWindowSecs ? Math.ceil(lidoWindowSecs / 86400) : cfg.timeWindowDays;
         const rawLido = await fetchHistoricalLido(LIDO_FILE, lidoWindowDays);

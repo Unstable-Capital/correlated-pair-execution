@@ -275,6 +275,7 @@ export class SignalExecutor {
       highPct: highPercentile,
       lowPct: lowPercentile,
       requireLido,
+      lidoInvert: config.lidoInvert ?? false,
       thresholdMethod,
       signalBps,
     });
@@ -323,8 +324,12 @@ export class SignalExecutor {
         return;
       }
 
-      // mu is mean ratio (lastMidPrice / lidoPrice), convert back to mean uniswap price
-      config.meanPrice = thresholds.mu * currentLidoPrice;
+      // mu is mean ratio — convert back to mean uniswap price.
+      // Normal: ratio = midPrice / lidoPrice → meanPrice = mu * lidoPrice
+      // Inverted (wstETH is token0): ratio = midPrice * lidoPrice → meanPrice = mu / lidoPrice
+      config.meanPrice = config.lidoInvert
+        ? thresholds.mu / currentLidoPrice
+        : thresholds.mu * currentLidoPrice;
       config.currentLidoPrice = currentLidoPrice;
 
       const modeLabel = isTargetBps ? 'targetBps' : config.slippageMethod || 'adaptive';
@@ -585,7 +590,9 @@ export class SignalExecutor {
       if (requireLido) {
         const currentLidoPrice = this._getCurrentLidoPrice(cleanData);
         if (Number.isFinite(currentLidoPrice) && currentLidoPrice > 0) {
-          meanMidPrice = thresholds.mu * currentLidoPrice;
+          meanMidPrice = config.lidoInvert
+            ? thresholds.mu / currentLidoPrice
+            : thresholds.mu * currentLidoPrice;
         } else {
           meanMidPrice = null; // mu is a ratio — not usable as a price without lidoPrice
         }

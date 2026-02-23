@@ -19,6 +19,7 @@ import { createSignalExecutor } from '../SignalExecutor.js';
 import { ArithmeticMeanStrategy } from '../strategies/mean/ArithmeticMeanStrategy.js';
 import { retry } from '../retry.js';
 import { chainId as chainIds, avgBlockTimeMs } from '../../config/chains.js';
+import { wstethAddresses } from '../../config/addresses.js';
 
 import { erc20Abi } from '../../config/abis/index.js';
 
@@ -44,6 +45,9 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
   const token1 = config.token1[i];
   const poolAddress = config.poolAddress[i];
   const requireLido = config.requireLido[i] ?? false;
+  const lidoInvert = requireLido && wstethAddresses[chain]
+    ? token0.toLowerCase() === wstethAddresses[chain]
+    : false;
   const skipOutlierRemoval = config.skipOutlierRemoval[i] ?? false;
 
   // Parse DC-specific config (windowBlocks already derived from max(dcWindowBlocks) by configParser)
@@ -96,7 +100,8 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
     `${pairPrefix} Initializing DC pair: chain=${chain}, pool=${poolAddress}, ` +
     `bps=[${dcBpsValues}], windowBlocks=[${dcWindowBlocks}], ` +
     `fetchQuotes=${dcFetchQuotes}, amountsT0=[${dcDisplayAmountsToken0}], amountsT1=[${dcDisplayAmountsToken1}], ` +
-    `quoteBlocksDefault=${dcQuoteBlocksDefault}, output=${dcOutputFile}`
+    `quoteBlocksDefault=${dcQuoteBlocksDefault}, output=${dcOutputFile}` +
+    (lidoInvert ? ', lidoInvert=true (wstETH is token0)' : '')
   );
 
   // Create data directory
@@ -223,6 +228,7 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
     signalBps: dcBpsValues[0], // Will be overridden per-combo
     highPercentile: config.highPercentile[i],
     lowPercentile: config.lowPercentile[i],
+    lidoInvert,
   };
 
   // Create DataCollectionExecutor

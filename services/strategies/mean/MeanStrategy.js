@@ -40,13 +40,14 @@ export class MeanStrategy {
    * Handles both Lido ratio mode and raw price mode.
    * @param {Array<Object>} cleanData - Aggregated clean data records
    * @param {boolean} requireLido - Whether to use Lido ratio or raw price
+   * @param {boolean} [lidoInvert=false] - If true, multiply by lidoPrice (wstETH is token0)
    * @returns {Array<number>} - Extracted values
    */
-  extractValues(cleanData, requireLido) {
+  extractValues(cleanData, requireLido, lidoInvert = false) {
     if (requireLido) {
       return cleanData
         .filter(r => r.lidoPrice > 0 && r.lastMidPrice > 0)
-        .map(r => r.lastMidPrice / r.lidoPrice)
+        .map(r => lidoInvert ? r.lastMidPrice * r.lidoPrice : r.lastMidPrice / r.lidoPrice)
         .filter(v => v > 0);
     }
     return cleanData
@@ -68,7 +69,7 @@ export class MeanStrategy {
    * @returns {{mu: number|null, thresholdHigh: number|null, thresholdLow: number|null, currentValue: number|null, currentValuePercentile: number|null, lastMidPrice: number|null}}
    */
   computeThresholds(cleanData, params) {
-    const values = this.extractValues(cleanData, params.requireLido);
+    const values = this.extractValues(cleanData, params.requireLido, params.lidoInvert);
 
     if (values.length < 2) {
       console.log(`[MeanStrategy] Insufficient history. Found ${values.length} valid records.`);

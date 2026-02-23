@@ -33,6 +33,10 @@ export const address = {
     cbbtc: "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf", // 8 decimals
     lbtc: "0x8236a87084f8B84306f72007F36F2618A5634494", // 8 decimals, borrow disabled on AAVE
     tbbtc: "0x18084fbA666a33d37592fA2633fD49a74DD93a88", // 18 decimals
+
+    aave: {
+      poolProxy: "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"
+    }
   },
   arbitrum: {
     weth: "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
@@ -116,6 +120,14 @@ export const chainlinkAssetFeeds = {
       feed1: '0x50834F3163758fcC1Df9973b6e91f0F0F0434aD3', // USDC/USD
     },
   },
+};
+
+// Known wstETH addresses per chain (lowercase for comparison)
+export const wstethAddresses = {
+  base: address.base.wsteth.toLowerCase(),
+  mainnet: address.mainnet.wsteth.toLowerCase(),
+  ethereum: address.mainnet.wsteth.toLowerCase(),
+  arbitrum: address.arbitrum.wsteth.toLowerCase(),
 };
 
 // Lido contract address (mainnet)
