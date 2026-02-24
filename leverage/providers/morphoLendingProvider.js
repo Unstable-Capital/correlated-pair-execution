@@ -560,6 +560,7 @@ export class MorphoLendingProvider extends BaseProvider {
       tokenSymbol,
       approve,
       onBehalfOf,
+      chain: this.chain,
     });
   }
 

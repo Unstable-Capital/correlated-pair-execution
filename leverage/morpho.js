@@ -5,7 +5,7 @@ import "@morpho-org/blue-sdk-viem/lib/augment/index.js";
 import { blueAbi } from "@morpho-org/blue-sdk-viem";
 import { apiSdk } from "@morpho-org/liquidation-sdk-viem";
 import { createPublicClient, formatEther, http } from "viem";
-import { base } from "viem/chains";
+import { base, mainnet as mainnetChain, arbitrum as arbitrumChain } from "viem/chains";
 import { logTrade } from "../services/logger.js";
 import { getChainAddresses } from "@morpho-org/blue-sdk";
 import { chainId } from "../config/chains.js";
@@ -14,22 +14,26 @@ import { BLUE_API_URL } from "../config/urls.js";
 import { buildGasFeeOverrides } from "../services/utils.js";
 import { request, gql } from "graphql-request";
 
-// Lazy initialization of base client - only created when needed
-let _baseClient = null;
-function getBaseClient() {
-  if (!_baseClient) {
-    const baseRpcUrl = process.env.RPC_URL_BASE;
-    if (!baseRpcUrl) {
-      throw new Error(
-        "Missing RPC_URL_BASE in environment; required to fetch on-chain market data."
-      );
-    }
-    _baseClient = createPublicClient({
-      chain: base,
-      transport: http(baseRpcUrl),
-    });
-  }
-  return _baseClient;
+// Viem chain objects by chain name (for createPublicClient)
+const viemChains = { base, mainnet: mainnetChain, ethereum: mainnetChain, arbitrum: arbitrumChain };
+
+// RPC env var names by chain name
+const rpcEnvKeys = { base: 'RPC_URL_BASE', mainnet: 'RPC_URL_MAINNET', ethereum: 'RPC_URL_MAINNET', arbitrum: 'RPC_URL_ARBITRUM' };
+
+// Morpho SDK ChainId by chain name
+const morphoChainIds = { base: ChainId.BaseMainnet, mainnet: ChainId.EthMainnet, ethereum: ChainId.EthMainnet, arbitrum: ChainId.ArbitrumMainnet };
+
+// Lazy initialization of viem clients per chain
+const _viemClients = new Map();
+function getViemClient(chain) {
+  if (_viemClients.has(chain)) return _viemClients.get(chain);
+  const envKey = rpcEnvKeys[chain];
+  if (!envKey) throw new Error(`[Morpho] Unsupported chain for viem client: ${chain}`);
+  const rpcUrl = process.env[envKey];
+  if (!rpcUrl) throw new Error(`Missing ${envKey} in environment; required to fetch on-chain Morpho market data.`);
+  const client = createPublicClient({ chain: viemChains[chain], transport: http(rpcUrl) });
+  _viemClients.set(chain, client);
+  return client;
 }
 
 const REQUIRED_MARKET_PARAM_KEYS = [
@@ -305,6 +309,7 @@ export async function morphoRepay({
   approve = true,
   onBehalfOf = null,
   estimateGas = false,
+  chain = 'base',
 }) {
   const context = "Morpho Repay";
   const params = validateMarketParams(marketParams, context);
@@ -328,7 +333,7 @@ export async function morphoRepay({
 
     // Estimate assets needed to repay all shares for approval purposes.
     try {
-      const market = await Market.fetch(marketId, getBaseClient());
+      const market = await Market.fetch(marketId, getViemClient(chain), { chainId: morphoChainIds[chain] });
       const estimatedAssets = market.toBorrowAssets(sharesAmount);
       // Add 1% buffer for accrued interest, between this check and repayment
       approvalAmount = (estimatedAssets * 101n) / 100n;
@@ -790,7 +795,7 @@ export async function loadMorphoVaults(assetAddress, chain) {
  * const availableLiquidity = BigInt(market.totalSupplyAssets) - BigInt(market.totalBorrowAssets);
  */
 export async function loadMorphoPools(collateralAddress, loanAddress, chain) {
-  // 1) grab every whitelisted market id on Base
+  // 1) grab every whitelisted market id on this chain
   const numericChainId = chainId[chain];
   const { markets } = await apiSdk.getWhitelistedMarketIds({
     chainId: numericChainId,
@@ -851,9 +856,9 @@ export async function loadMorphoPools(collateralAddress, loanAddress, chain) {
     filteredMarkets.map(async (market) => {
       const onChainMarket = await Market.fetch(
         market.uniqueKey,
-        getBaseClient(),
+        getViemClient(chain),
         {
-          chainId: ChainId.BaseMainnet,
+          chainId: morphoChainIds[chain],
         }
       );
 
@@ -936,8 +941,8 @@ export async function loadMorphoMarketById(marketUniqueKey, chain) {
   // Fetch on-chain data
   const onChainMarket = await Market.fetch(
     marketUniqueKey,
-    getBaseClient(),
-    { chainId: ChainId.BaseMainnet }
+    getViemClient(chain),
+    { chainId: morphoChainIds[chain] }
   );
 
   // Fetch APY details via GraphQL
