@@ -50,6 +50,9 @@ export const address = {
 };
 
 // Chainlink ETH/USD Price Feed addresses
+// Used by: morphoLendingProvider (USD conversion for position display),
+//          aggregator quote ranking (net-of-gas comparison)
+// NOT used for execution — Aave/Morpho on-chain oracles handle that.
 export const chainlinkEthUsdFeed = {
   ethereum: '0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419',
   mainnet: '0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419',
@@ -61,14 +64,11 @@ export const chainlinkEthUsdFeed = {
   bsc: '0x0567F2323251f0Aab15c8dFb1967E4e8A7D42aeE',
 };
 
-/**
- * Chainlink USD price feeds for common assets.
- * Structure: { chain: { tokenAddress: { feed1, feed2 } } }
- * - feed1: Primary feed (required) - e.g., TOKEN/ETH or TOKEN/USD
- * - feed2: Secondary feed (optional) - e.g., ETH/USD for derived prices
- * Price = feed1 * feed2 (if feed2 exists, else just feed1)
- * Token addresses are lowercase for lookup.
- */
+// Chainlink-compatible asset price feeds for Morpho earning vault USD display.
+// Used by: morphoEarningProvider (position USD value display ONLY)
+// NOT used for execution — earning vaults are passive, no LTV/leverage decisions.
+// Price = feed1 * feed2 (if feed2 exists, else just feed1)
+// Token addresses are lowercase for lookup.
 export const chainlinkAssetFeeds = {
   base: {
     // WETH: ETH/USD direct
@@ -95,9 +95,9 @@ export const chainlinkAssetFeeds = {
     '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2': {
       feed1: '0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419', // ETH/USD
     },
-    // wstETH: wstETH/stETH * stETH/ETH * ETH/USD (simplified to wstETH/ETH * ETH/USD)
+    // wstETH: wstETH/ETH * ETH/USD (no official Chainlink feed on mainnet — custom feed)
     '0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0': {
-      feed1: '0x524299Ab0987a7c4B3c8022a35669DdcdC715a10', // wstETH/stETH (use exchange rate)
+      feed1: '0x4F67e4d9BD67eFa28236013288737D39AeF48e79', // wstETH/ETH (custom, 8 dec)
       feed2: '0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419', // ETH/USD
     },
     // USDC: USDC/USD direct
