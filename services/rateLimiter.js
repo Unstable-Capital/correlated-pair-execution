@@ -80,6 +80,25 @@ export function wrapProviderSend(provider, { queueName } = {}) {
   let cachedNonce = null; // memoized nonce, refreshed at end of trade cycle (per-pair)
   let cachedBlockNumber = null; // memoized block number, updated by WebSocket events (per-pair)
 
+  // Per-provider cache callbacks — attached to each queued task so that drain()
+  // (which may be from a different provider's closure) updates the RIGHT cache.
+  function cacheOnSuccess(method, result) {
+    if (method === 'eth_chainId' && typeof result === 'string') {
+      chainIdHex = result;
+    }
+    if (method === 'eth_getTransactionCount' && typeof result === 'string') {
+      const parsed = parseInt(result, 16);
+      if (Number.isFinite(parsed)) cachedNonce = parsed;
+    }
+    if (method === 'eth_sendRawTransaction' && cachedNonce !== null) {
+      cachedNonce++;
+    }
+  }
+
+  function cacheOnError(method) {
+    if (method === 'eth_sendRawTransaction') cachedNonce = null;
+  }
+
   function pruneOld(now) {
     const cutoff = now - config.periodMs;
     // Remove timestamps older than cutoff; timestamps are appended in time order
@@ -118,22 +137,8 @@ export function wrapProviderSend(provider, { queueName } = {}) {
         // Fire without awaiting to allow parallelism within available slots
         task.send(task.method, task.params)
           .then(result => {
-            // Cache first `eth_chainId` response for this provider
-            if (task.method === 'eth_chainId' && typeof result === 'string') {
-              chainIdHex = result;
-            }
-            // Cache nonce when fetched from chain
-            if (task.method === 'eth_getTransactionCount' && typeof result === 'string') {
-              const parsed = parseInt(result, 16);
-              // Only cache valid nonce values (parseInt returns NaN for malformed hex)
-              if (Number.isFinite(parsed)) {
-                cachedNonce = parsed;
-              }
-            }
-            // After successful tx: optimistic increment (end-of-cycle refresh corrects any drift)
-            if (task.method === 'eth_sendRawTransaction' && cachedNonce !== null) {
-              cachedNonce++;
-            }
+            // Delegate cache updates to the task's owning provider closure
+            task.onSuccess(task.method, result);
             // Write RPC success CSV if available in context
             try {
               const ms = Date.now() - started;
@@ -142,10 +147,8 @@ export function wrapProviderSend(provider, { queueName } = {}) {
             task.resolve(result);
           })
           .catch(err => {
-            // On tx failure, invalidate nonce cache (nonce wasn't consumed)
-            if (task.method === 'eth_sendRawTransaction') {
-              cachedNonce = null;
-            }
+            // Delegate error-side cache updates to the task's owning provider closure
+            task.onError(task.method, err);
             const ms = Date.now() - started;
             console.log('[RPC-ERR]', { method: task.method, ms, err: err?.code || err?.message });
             try {
@@ -196,8 +199,10 @@ export function wrapProviderSend(provider, { queueName } = {}) {
       resolve('0x' + cachedBlockNumber.toString(16));
       return;
     }
-    // Push the task to the shared queue, not necessarily running immediately
-    q.pending.push({ method, params, resolve, reject, send: originalSend });
+    // Push the task to the shared queue, not necessarily running immediately.
+    // onSuccess/onError close over THIS provider's cache vars (chainIdHex, cachedNonce)
+    // so drain() updates the correct provider even when processing a shared queue.
+    q.pending.push({ method, params, resolve, reject, send: originalSend, onSuccess: cacheOnSuccess, onError: cacheOnError });
     scheduleDrain();
   });
 
