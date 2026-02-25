@@ -25,6 +25,7 @@ import { getAllApprovalAddresses } from "../aggregator/list.js";
 import { retry } from "./retry.js";
 import { LendingProviderManager } from "../leverage/providers/index.js";
 import { runWithLoggerContext, createFileStream } from "./logger.js";
+import { getFlashLoanExecutorAddress } from "../config/urls.js";
 import { fetchPosition } from "./utils.js";
 import { checkFlashLoanLiquidityForToken, useFlashLoan, FlashLoanExecutor, preApproveFlashLoan } from "../leverage/flashLoan/index.js";
 import { getChainAddresses } from "@morpho-org/blue-sdk";
@@ -289,6 +290,7 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
   const pairPrefix = `[Pair ${i}]`;
 
   const cfg = {
+    pairIndex: i,
     chain: config.chain[i],
     pk: config.wallet[i].address,
     signer: config.wallet[i],
@@ -492,14 +494,27 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       console.log(`[Main] Flash loan mode: ${cfg.flashLoan}`);
 
       // Initialize flash loan executor if configured
-      const flashLoanExecutorAddress = process.env.FLASH_LOAN_EXECUTOR_ADDRESS;
+      const flashLoanExecutorAddress = getFlashLoanExecutorAddress(cfg.chain);
       if (!flashLoanExecutorAddress) {
-        console.error('[Main] FLASH_LOAN_EXECUTOR_ADDRESS not set in environment but flashLoan is enabled');
+        console.error(`[Main] No FlashLoanExecutor address for chain "${cfg.chain}". ` +
+          `Set FLASH_LOAN_EXECUTOR_ADDRESS_${cfg.chain.toUpperCase()} (or legacy FLASH_LOAN_EXECUTOR_ADDRESS).`);
         process.exit(1);
       }
 
+      // Verify executor contract is deployed (not an EOA)
+      const contractCode = await retry(
+        () => cfg.signer.provider.getCode(flashLoanExecutorAddress),
+        { label: `[Pair ${i}] FlashLoanExecutor getCode` }
+      );
+      if (!contractCode || contractCode === '0x') {
+        throw new Error(
+          `FlashLoanExecutor not deployed at ${flashLoanExecutorAddress} on ${cfg.chain}. ` +
+          `Deploy the contract or set FLASH_LOAN_EXECUTOR_ADDRESS_${cfg.chain.toUpperCase()}.`
+        );
+      }
+
       cfg.flashLoanExecutor = new FlashLoanExecutor(flashLoanExecutorAddress, cfg.signer);
-      console.log(`[Main] FlashLoanExecutor initialized at ${flashLoanExecutorAddress}`);
+      console.log(`[Main] FlashLoanExecutor initialized at ${flashLoanExecutorAddress} on ${cfg.chain}`);
 
       // Skip liquidity check in manual signal mode (e.g., orphan recovery) - user is just unwinding
       if (cfg.manualSignal) {

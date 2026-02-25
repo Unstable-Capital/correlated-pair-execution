@@ -23,6 +23,24 @@ export const uniswapSubgraphUrl = {
 
 export const lidoSubgraphUrl = process.env.LIDO_SUBGRAPH_URL;
 
+// FlashLoanExecutor addresses by chain
+export const flashLoanExecutorAddress = {
+  base: process.env.FLASH_LOAN_EXECUTOR_ADDRESS_BASE,
+  mainnet: process.env.FLASH_LOAN_EXECUTOR_ADDRESS_MAINNET,
+  arbitrum: process.env.FLASH_LOAN_EXECUTOR_ADDRESS_ARBITRUM,
+};
+
+/**
+ * Get FlashLoanExecutor address for a given chain, with legacy fallback.
+ * @param {string} chain - Chain name (base, mainnet, arbitrum)
+ * @returns {string|null} Executor address or null if not configured
+ */
+export function getFlashLoanExecutorAddress(chain) {
+  return flashLoanExecutorAddress[chain]
+    || process.env.FLASH_LOAN_EXECUTOR_ADDRESS
+    || null;
+}
+
 // API URLs
 export const BLUE_API_URL = process.env.BLUE_API_URL || "https://blue-api.morpho.org/graphql";
 
