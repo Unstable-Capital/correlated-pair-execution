@@ -283,11 +283,12 @@ let cycleEvents = [];
 /**
  * Start a new cycle for profiling.
  * @param {string} [label='CYCLE'] - Label for the cycle
+ * @param {number|null} [pairId=null] - Pair index to scope cycle events (null = accept all pairs)
  * @returns {string} Cycle ID
  */
-export function startCycle(label = 'CYCLE') {
+export function startCycle(label = 'CYCLE', pairId = null) {
   const cycleId = `${label}_${Date.now()}`;
-  currentCycle = { id: cycleId, label, startTime: Date.now() };
+  currentCycle = { id: cycleId, label, startTime: Date.now(), pairId };
   cycleEvents = [];
   logMilestone('CYCLE_START');
   return cycleId;
@@ -332,10 +333,15 @@ export function logMilestone(name, metadata = {}) {
  * Log a block arrival within the current cycle.
  * Called from executor's newBlock handler; uses module-level cycle state
  * so it works from any async context (not ALS-dependent).
+ * Skips the event if pairId doesn't match the active cycle's pairId
+ * (prevents cross-pair block contamination in multi-chain setups).
  * @param {number} blockNumber
+ * @param {number|null} [pairId=null] - Pair index of the block source
  */
-export function logBlockArrival(blockNumber) {
+export function logBlockArrival(blockNumber, pairId = null) {
   if (!currentCycle) return;
+  // Filter blocks from other pairs (both must be non-null to filter)
+  if (pairId != null && currentCycle.pairId != null && pairId !== currentCycle.pairId) return;
   cycleEvents.push({
     type: 'BLOCK',
     name: String(blockNumber),

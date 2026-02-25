@@ -175,7 +175,8 @@ export class Executor extends EventEmitter {
     this.on('newBlock', async (blockNumber) => {
       try {
         // Log block arrival in active cycle analysis (module-level, not ALS-dependent)
-        logBlockArrival(blockNumber);
+        // Pass pairIndex to prevent cross-pair block contamination
+        logBlockArrival(blockNumber, this.config.pairIndex);
 
         if (this.strategy.onNewBlock) {
           this.strategy.onNewBlock(blockNumber);
@@ -186,7 +187,7 @@ export class Executor extends EventEmitter {
         // Uses pool.emit("Swap") so the event traverses the real handler path
         // (getBlock RPC → newSwap → dataStore → strategy → dataReady → pipeline).
         if (this.armedSignal?.armed) {
-          startCycle('ARMED_SIGNAL');
+          startCycle('ARMED_SIGNAL', this.config.pairIndex);
 
           if (!this.swapSubscription) {
             console.warn('[Executor] Cannot inject dummy swap: swapSubscription not set');
@@ -230,7 +231,7 @@ export class Executor extends EventEmitter {
         // Similar to armed signal, but injects at a COMPUTED price and lets
         // the pipeline determine the signal naturally (no forced signal).
         else if (this.injectedSignal?.armed) {
-          startCycle('INJECTED_SIGNAL');
+          startCycle('INJECTED_SIGNAL', this.config.pairIndex);
 
           if (!this.swapSubscription) {
             console.warn('[Executor] Cannot inject swap: swapSubscription not set');
