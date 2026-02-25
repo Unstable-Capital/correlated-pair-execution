@@ -51,10 +51,21 @@ export function initRateLimiter({ periodMs = 1000, maxInPeriod = 15 } = {}) {
 }
 
 // ============ Tracing / Wrapping ============
+import { JsonRpcProvider } from 'ethers';
 import { logRpc, logRpcErr } from './logger.js';
 
-export function wrapProviderSend(provider, { queueName } = {}) {
+export function wrapProviderSend(provider, { queueName, sendUrl } = {}) {
   const originalSend = provider.send.bind(provider);
+
+  // Optional: separate send provider for eth_sendRawTransaction (MEV protection).
+  // When sendUrl is set, tx submission routes to this provider while all reads use originalSend.
+  let sendDelegate = originalSend;
+  if (sendUrl) {
+    const sendProvider = new JsonRpcProvider(sendUrl);
+    sendDelegate = sendProvider.send.bind(sendProvider);
+    const masked = (() => { try { const u = new URL(sendUrl); return u.hostname; } catch { return '(invalid)'; } })();
+    console.log(`[RateLimiter] Using separate send RPC for eth_sendRawTransaction: ${masked}`);
+  }
 
   // Resolve a shared queue name using explicit option first, otherwise provider URL when available
   const provided = (typeof queueName === 'string' && queueName.trim() !== '') ? queueName.trim() : null;
@@ -202,7 +213,9 @@ export function wrapProviderSend(provider, { queueName } = {}) {
     // Push the task to the shared queue, not necessarily running immediately.
     // onSuccess/onError close over THIS provider's cache vars (chainIdHex, cachedNonce)
     // so drain() updates the correct provider even when processing a shared queue.
-    q.pending.push({ method, params, resolve, reject, send: originalSend, onSuccess: cacheOnSuccess, onError: cacheOnError });
+    // Route eth_sendRawTransaction through sendDelegate (MEV-protected RPC if configured).
+    const send = method === 'eth_sendRawTransaction' ? sendDelegate : originalSend;
+    q.pending.push({ method, params, resolve, reject, send, onSuccess: cacheOnSuccess, onError: cacheOnError });
     scheduleDrain();
   });
 

@@ -7,6 +7,14 @@ export const rpcUrl = {
   arbitrum: process.env.RPC_URL_ARBITRUM,
 };
 
+// Optional send-only RPC URLs (MEV-protected endpoints for eth_sendRawTransaction)
+// Falls back to the read RPC if not set.
+export const sendRpcUrl = {
+  base: process.env.RPC_URL_BASE_SEND || null,
+  mainnet: process.env.RPC_URL_MAINNET_SEND || null,
+  arbitrum: process.env.RPC_URL_ARBITRUM_SEND || null,
+};
+
 // WebSocket URLs by chain
 export const wsUrl = {
   base: process.env.WS_RPC_URL_BASE,

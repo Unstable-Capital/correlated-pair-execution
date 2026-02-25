@@ -7,7 +7,7 @@ import path from "path";
 import fs from "fs";
 import os from "os";
 import { JsonRpcProvider, Wallet, UnmanagedSubscriber } from "ethers";
-import { rpcUrl, wsUrl, uniswapSubgraphUrl } from "./urls.js";
+import { rpcUrl, sendRpcUrl, wsUrl, uniswapSubgraphUrl } from "./urls.js";
 import { address } from "./addresses.js";
 import { wrapProviderSend } from "../services/rateLimiter.js";
 import { parseWalletsFromEnv } from "../services/wallets.js";
@@ -966,7 +966,10 @@ Examples:
   // Provider array for all pairs (shared rate limiting queue)
   // Uses HTTP for RPC calls + WebSocket for instant block events (hybrid approach for blockLastPrice mode)
   config.provider = config.chain.map(chain => new JsonRpcProvider(rpcUrl[chain]));
-  config.provider.forEach(provider => wrapProviderSend(provider, { queueName: "default" }));
+  config.provider.forEach((provider, i) => {
+    const chain = config.chain[i];
+    wrapProviderSend(provider, { queueName: "default", sendUrl: sendRpcUrl[chain] });
+  });
 
   // Set up one WebSocket block subscription per chain (shared across all pairs on that chain).
   // Provides block timestamp cache for subscribeSwap (eliminates getBlock RPC) and
