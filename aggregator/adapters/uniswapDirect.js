@@ -14,6 +14,7 @@ export const name = 'UniswapDirect';
 // Uniswap V3 QuoterV2 deployed addresses (CREATE2 canonical deployments)
 const quoterV2Addresses = {
   ethereum: '0x61fFE014bA17989E743c5F6cB21bF9697530B21e',
+  mainnet:  '0x61fFE014bA17989E743c5F6cB21bF9697530B21e',
   base: '0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a',
   arbitrum: '0x61fFE014bA17989E743c5F6cB21bF9697530B21e',
 };
