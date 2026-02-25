@@ -1,3 +1,5 @@
+import { chainId } from './chains.js';
+
 /**
  * Gas configuration for transaction execution.
  *
@@ -41,6 +43,46 @@ export const gasLimits = {
   // Token operations
   approve: 500_000,
 };
+
+/**
+ * Minimum maxPriorityFeePerGas (tip) per chain, in wei.
+ *
+ * On mainnet, builders prioritize txs by effective tip. A zero tip means the tx
+ * has no economic value to the builder, so it gets deprioritized or dropped when
+ * blocks are full. A small floor (0.05 gwei) ensures inclusion within 1-2 blocks.
+ *
+ * On L2s (Base, Arbitrum), the sequencer processes txs in FIFO order and priority
+ * fee has no material effect on inclusion. Set to 0 (no floor) for L2s.
+ */
+export const minPriorityFeeWei = {
+  [chainId.mainnet]:  50_000_000n,  // 0.05 gwei
+  [chainId.base]:     0n,
+  [chainId.arbitrum]: 0n,
+};
+
+/**
+ * Wrap a provider.getFeeData() promise to enforce the per-chain priority fee floor.
+ * Use at the point where gasFetchPromise is created — all downstream consumers
+ * (buildGasFeeOverrides, quote ranking) automatically get the floored value.
+ *
+ * @param {Promise<Object>} feeDataPromise - Promise from provider.getFeeData()
+ * @param {string} chain - Chain name (e.g. "mainnet", "base")
+ * @returns {Promise<Object>} Promise resolving to feeData with floored priority fee
+ */
+export function applyPriorityFeeFloor(feeDataPromise, chain) {
+  const numericId = chainId[chain];
+  const floor = numericId != null ? minPriorityFeeWei[numericId] : undefined;
+  if (floor == null || floor === 0n) return feeDataPromise;
+
+  return feeDataPromise.then(feeData => {
+    if (feeData.maxFeePerGas && (feeData.maxPriorityFeePerGas == null || feeData.maxPriorityFeePerGas < floor)) {
+      // Clamp: Geth rejects txs where maxPriorityFeePerGas > maxFeePerGas
+      const clamped = feeData.maxFeePerGas < floor ? feeData.maxFeePerGas : floor;
+      return { ...feeData, maxPriorityFeePerGas: clamped };
+    }
+    return feeData;
+  });
+}
 
 /**
  * Get gas limit for an operation.

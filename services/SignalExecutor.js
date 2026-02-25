@@ -32,6 +32,7 @@ import { ArithmeticMeanStrategy } from './strategies/mean/ArithmeticMeanStrategy
 import { actionRegistry as defaultActionRegistry } from './actions/index.js';
 import { Action } from './constants.js';
 import { fetchPosition, fetchChainlinkEthUsd } from './utils.js';
+import { applyPriorityFeeFloor } from '../config/gas.js';
 
 export class SignalExecutor {
   /**
@@ -452,7 +453,7 @@ export class SignalExecutor {
     // Pre-fetch gas data in parallel with quote fetching (fires one RPC: getFeeData)
     // gasFetchPromise → used by handlers for tx fee overrides AND gas price for quote ranking
     // nativeTokenPriceUsdPromise → Chainlink ETH/USD, only fired when quoteNetGas=true
-    const gasFetchPromise = signer.provider.getFeeData();
+    const gasFetchPromise = applyPriorityFeeFloor(signer.provider.getFeeData(), chain);
     const nativeTokenPriceUsdPromise = config.quoteNetGas
       ? fetchChainlinkEthUsd(signer.provider, chain)
       : null;

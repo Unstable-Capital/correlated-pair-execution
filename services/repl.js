@@ -42,6 +42,7 @@ import { getQuote as getUniswapDirectQuote } from '../aggregator/adapters/uniswa
 import { adapters } from '../aggregator/list.js';
 import { actionToSwapDirection, TradeDirection, calculateTargetPrice } from './swap/swapConstants.js';
 import { uniswapPoolAbi } from '../config/abis/index.js';
+import { applyPriorityFeeFloor } from '../config/gas.js';
 
 const VALID_SIGNALS = Object.values(Signal);
 
@@ -2366,7 +2367,7 @@ Examples:
       const toPriceUsd = aggregatedPos?.[toSlot]?.usdPrice ? Number(aggregatedPos[toSlot].usdPrice) : null;
 
       // Fire gas data promises in parallel with quote fetching
-      const gasFetchPromise = provider ? provider.getFeeData() : null;
+      const gasFetchPromise = provider ? applyPriorityFeeFloor(provider.getFeeData(), cfg.chain) : null;
       const nativeTokenPriceUsdPromise = provider ? fetchChainlinkEthUsd(provider, cfg.chain) : null;
 
       // Build meta for quote comparison
