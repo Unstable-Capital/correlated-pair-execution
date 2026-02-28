@@ -20,8 +20,8 @@ export const TradeDirection = {
  * Slippage bounds applied to all slippage calculations.
  */
 export const SLIPPAGE_BOUNDS = {
-  minSlippage: 0.05, // Minimum 0.05%
-  maxSlippage: 2.0,  // Maximum 2.0%
+  minSlippage: 0,    // No minimum — allow precise target-based slippage
+  maxSlippage: 0.5,  // Maximum 0.5% (50 BPS)
 };
 
 /**

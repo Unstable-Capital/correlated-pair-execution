@@ -217,7 +217,7 @@ export async function getComparedQuotes({
   if (slippage !== null) {
     baselineSlippage = typeof slippage === 'string' ? parseFloat(slippage) : slippage;
   } else {
-    baselineSlippage = getBaselineSlippage(chain, fromToken, toToken, 0.5);
+    baselineSlippage = getBaselineSlippage(chain, fromToken, toToken);
   }
 
   // Calculate target price for targetBps mode

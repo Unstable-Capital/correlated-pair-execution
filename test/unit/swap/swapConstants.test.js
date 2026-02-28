@@ -49,12 +49,12 @@ if (test('TradeDirection has TOKEN1_TO_TOKEN0', () => {
 // ========== SLIPPAGE_BOUNDS Tests ==========
 console.log('\n--- SLIPPAGE_BOUNDS Tests ---');
 
-if (test('SLIPPAGE_BOUNDS.minSlippage is 0.05', () => {
-  assert.strictEqual(SLIPPAGE_BOUNDS.minSlippage, 0.05);
+if (test('SLIPPAGE_BOUNDS.minSlippage is 0', () => {
+  assert.strictEqual(SLIPPAGE_BOUNDS.minSlippage, 0);
 })) passed++; else failed++;
 
-if (test('SLIPPAGE_BOUNDS.maxSlippage is 2.0', () => {
-  assert.strictEqual(SLIPPAGE_BOUNDS.maxSlippage, 2.0);
+if (test('SLIPPAGE_BOUNDS.maxSlippage is 0.5', () => {
+  assert.strictEqual(SLIPPAGE_BOUNDS.maxSlippage, 0.5);
 })) passed++; else failed++;
 
 // ========== actionToSwapDirection Tests ==========
@@ -260,17 +260,21 @@ if (test('TOKEN0_TO_TOKEN1: quote < target does NOT meet target', () => {
 console.log('\n--- applySlippageBounds Tests ---');
 
 if (test('slippage within bounds is unchanged', () => {
-  assert.strictEqual(applySlippageBounds(0.5), 0.5);
-  assert.strictEqual(applySlippageBounds(1.0), 1.0);
+  assert.strictEqual(applySlippageBounds(0.3), 0.3);
+  assert.strictEqual(applySlippageBounds(0), 0);
 })) passed++; else failed++;
 
-if (test('slippage below min is clamped to min', () => {
-  assert.strictEqual(applySlippageBounds(0.01), SLIPPAGE_BOUNDS.minSlippage);
-  assert.strictEqual(applySlippageBounds(0), SLIPPAGE_BOUNDS.minSlippage);
+if (test('zero slippage is allowed (no minimum)', () => {
+  assert.strictEqual(applySlippageBounds(0), 0);
+  assert.strictEqual(applySlippageBounds(0.001), 0.001);
+})) passed++; else failed++;
+
+if (test('slippage exactly at max is unchanged', () => {
+  assert.strictEqual(applySlippageBounds(0.5), 0.5);
 })) passed++; else failed++;
 
 if (test('slippage above max is clamped to max', () => {
-  assert.strictEqual(applySlippageBounds(3.0), SLIPPAGE_BOUNDS.maxSlippage);
+  assert.strictEqual(applySlippageBounds(1.0), SLIPPAGE_BOUNDS.maxSlippage);
   assert.strictEqual(applySlippageBounds(10.0), SLIPPAGE_BOUNDS.maxSlippage);
 })) passed++; else failed++;
 
@@ -282,9 +286,9 @@ if (test('negative slippage is clamped to min', () => {
 console.log('\n--- calculateTargetBpsSlippage Tests ---');
 
 if (test('calculates slippage from quote and target', () => {
-  // quote is 1.0, target is 0.99, diff is 1%
-  const slippage = calculateTargetBpsSlippage(1.0, 0.99);
-  assert.ok(Math.abs(slippage - 1.0) < 0.01, `Expected ~1.0, got ${slippage}`);
+  // quote is 1.0, target is 0.998, diff is 0.2%
+  const slippage = calculateTargetBpsSlippage(1.0, 0.998);
+  assert.ok(Math.abs(slippage - 0.2) < 0.01, `Expected ~0.2, got ${slippage}`);
 })) passed++; else failed++;
 
 if (test('applies bounds to calculated slippage', () => {
@@ -293,15 +297,15 @@ if (test('applies bounds to calculated slippage', () => {
   assert.strictEqual(slippage, SLIPPAGE_BOUNDS.maxSlippage);
 })) passed++; else failed++;
 
-if (test('very small diff is clamped to min', () => {
-  // quote is 1.0, target is 0.9999, diff is 0.01% - should be clamped
+if (test('very small diff passes through (no minimum)', () => {
+  // quote is 1.0, target is 0.9999, diff is 0.01%
   const slippage = calculateTargetBpsSlippage(1.0, 0.9999);
-  assert.strictEqual(slippage, SLIPPAGE_BOUNDS.minSlippage);
+  assert.ok(Math.abs(slippage - 0.01) < 0.001, `Expected ~0.01, got ${slippage}`);
 })) passed++; else failed++;
 
 if (test('handles identical quote and target', () => {
   const slippage = calculateTargetBpsSlippage(1.0, 1.0);
-  assert.strictEqual(slippage, SLIPPAGE_BOUNDS.minSlippage);
+  assert.strictEqual(slippage, 0);
 })) passed++; else failed++;
 
 // Cleanup

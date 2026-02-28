@@ -27,6 +27,7 @@ import { DataCollectionExecutor } from './DataCollectionExecutor.js';
 import { VirtualPositionTracker } from './VirtualPositionTracker.js';
 import { QuoteCoordinator } from './QuoteCoordinator.js';
 import { NdjsonLogger } from './NdjsonLogger.js';
+import { getBaselineSlippage } from '../../aggregator/slippageConfig.js';
 
 /**
  * Initialize a single data collection pair.
@@ -94,6 +95,18 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
     console.error(`${pairPrefix}   dcQuoteAmountsToken0=${JSON.stringify(dcDisplayAmountsToken0)}, token0Decimals=${token0Decimals}`);
     console.error(`${pairPrefix}   dcQuoteAmountsToken1=${JSON.stringify(dcDisplayAmountsToken1)}, token1Decimals=${token1Decimals}`);
     throw new Error(`Invalid dcQuoteAmounts — values must be valid decimal numbers (e.g. "0.0001", "1.5")`);
+  }
+
+  // Validate slippage config for both directions if quotes are enabled (panic early)
+  if (dcFetchQuotes) {
+    try {
+      getBaselineSlippage(chain, token0, token1);
+      getBaselineSlippage(chain, token1, token0);
+      console.log(`${pairPrefix} Slippage config validated for ${token0.slice(0, 8)}↔${token1.slice(0, 8)}`);
+    } catch (error) {
+      console.error(`${pairPrefix} Slippage config validation failed:`, error.message);
+      process.exit(1);
+    }
   }
 
   console.log(

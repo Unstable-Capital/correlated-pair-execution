@@ -31,6 +31,7 @@ import { checkFlashLoanLiquidityForToken, useFlashLoan, FlashLoanExecutor, preAp
 import { getChainAddresses } from "@morpho-org/blue-sdk";
 import { chainId as chainIds, avgBlockTimeMs } from "../config/chains.js";
 import { getUniswapDirectPoolFee } from "../aggregator/adapters/uniswapDirect.js";
+import { getBaselineSlippage } from "../aggregator/slippageConfig.js";
 
 // Resolve __dirname for ES modules
 const __filename = fileURLToPath(import.meta.url);
@@ -372,6 +373,18 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
     console.log(`[Pair ${i}] [Main] Uniswap pool token addresses match config.`);
   } catch (error) {
     console.error(`[Pair ${i}] [Main] Uniswap pool token addresses verification failed:`, error?.message || error);
+    process.exit(1);
+  }
+
+  // Validate slippage config exists for both swap directions (panic early if missing)
+  try {
+    const sym0 = cfg.tokenService.getSymbol('token0');
+    const sym1 = cfg.tokenService.getSymbol('token1');
+    getBaselineSlippage(cfg.chain, cfg.token0, cfg.token1);
+    getBaselineSlippage(cfg.chain, cfg.token1, cfg.token0);
+    console.log(`[Pair ${i}] [Main] Slippage config validated for ${sym0}↔${sym1}`);
+  } catch (error) {
+    console.error(`[Pair ${i}] [Main] Slippage config validation failed:`, error.message);
     process.exit(1);
   }
 

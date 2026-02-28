@@ -101,7 +101,7 @@ export async function getOptimizedQuote({
   const flashLoanQuotes = quotes
     .filter(q => q.quote?.rawQuote?.data || q.quote?.rawQuote?.transaction?.data) // Must have calldata
     .map(q => {
-      const slippageBps = Math.floor(q.quotedSlippage * 100);
+      const slippageBps = Math.max(1, Math.floor(q.quotedSlippage * 100)); // Floor of 1 BPS to avoid exact-match reverts
       const minOutputAmount = q.amountReturned * BigInt(10000 - slippageBps) / BigInt(10000);
 
       // For swap target (the contract to call), use routerAddress:

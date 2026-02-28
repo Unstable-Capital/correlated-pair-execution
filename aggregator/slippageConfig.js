@@ -11,50 +11,56 @@ const SLIPPAGE_CONFIG_PATH = path.join(__dirname, '../config/slippageConfig.csv'
  * Load slippage configuration from CSV
  * @returns {Map<string, number>} Map of "chain:fromToken:toToken" -> baselineSlippage
  */
+/** @type {Map|null} Module-level cache — CSV is immutable at runtime */
+let _configCache = null;
+
 export function loadSlippageConfig() {
-  try {
-    const content = fs.readFileSync(SLIPPAGE_CONFIG_PATH, 'utf-8');
-    const lines = content.trim().split('\n');
-    const config = new Map();
+  if (_configCache) return _configCache;
 
-    // Skip header
-    for (let i = 1; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line || line.startsWith('#')) continue;
+  const content = fs.readFileSync(SLIPPAGE_CONFIG_PATH, 'utf-8');
+  const lines = content.trim().split('\n');
+  const config = new Map();
 
-      const parts = line.split(',');
-      if (parts.length < 6) continue;
+  // Skip header
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith('#')) continue;
 
-      const [chain, fromToken, toToken, fromSymbol, toSymbol, baselineSlippage] = parts;
-      const key = makeSlippageKey(chain, fromToken.toLowerCase(), toToken.toLowerCase());
+    const parts = line.split(',');
+    if (parts.length < 6) continue;
 
-      config.set(key, {
-        chain,
-        fromToken: fromToken.toLowerCase(),
-        toToken: toToken.toLowerCase(),
-        fromSymbol,
-        toSymbol,
-        baselineSlippage: parseFloat(baselineSlippage)
-      });
+    const [chain, fromToken, toToken, fromSymbol, toSymbol, baselineSlippageStr] = parts;
+    const baselineSlippage = parseFloat(baselineSlippageStr);
+    if (!Number.isFinite(baselineSlippage)) {
+      throw new Error(`[SlippageConfig] Invalid baselineSlippage "${baselineSlippageStr}" on line ${i + 1}`);
     }
+    const key = makeSlippageKey(chain, fromToken.toLowerCase(), toToken.toLowerCase());
 
-    console.log(`[SlippageConfig] Loaded ${config.size} token pair configurations`);
-    return config;
-  } catch (error) {
-    console.warn('[SlippageConfig] Failed to load config:', error.message);
-    return new Map();
+    config.set(key, {
+      chain,
+      fromToken: fromToken.toLowerCase(),
+      toToken: toToken.toLowerCase(),
+      fromSymbol,
+      toSymbol,
+      baselineSlippage,
+    });
   }
+
+  console.log(`[SlippageConfig] Loaded ${config.size} token pair configurations`);
+  _configCache = config;
+  return config;
 }
 
 /**
- * Get baseline slippage for a token pair
+ * Get baseline slippage for a token pair.
+ * Throws if no config entry exists — all traded pairs must have explicit slippage config.
+ *
  * @param {string} chain - Chain identifier
  * @param {string} fromToken - From token address
  * @param {string} toToken - To token address
- * @param {number} fallback - Fallback slippage if not found
  * @returns {number} Baseline slippage percentage
  */
-export function getBaselineSlippage(chain, fromToken, toToken, fallback = 0.5) {
+export function getBaselineSlippage(chain, fromToken, toToken) {
   const config = loadSlippageConfig();
   const key = makeSlippageKey(chain, fromToken.toLowerCase(), toToken.toLowerCase());
   const entry = config.get(key);
@@ -64,8 +70,7 @@ export function getBaselineSlippage(chain, fromToken, toToken, fallback = 0.5) {
     return entry.baselineSlippage;
   }
 
-  console.log(`[SlippageConfig] No config found for ${chain}:${fromToken}→${toToken}, using fallback ${fallback}%`);
-  return fallback;
+  throw new Error(`[SlippageConfig] No slippage config for ${chain}:${fromToken}→${toToken}. Add an entry to config/slippageConfig.csv`);
 }
 
 /**
@@ -88,9 +93,10 @@ export function addTokenPairToConfig({ chain, fromToken, toToken, fromSymbol, to
     return false;
   }
 
-  // Append to CSV
+  // Append to CSV and invalidate cache
   const line = `${chain},${fromToken},${toToken},${fromSymbol},${toSymbol},${baselineSlippage},${notes}`;
   fs.appendFileSync(SLIPPAGE_CONFIG_PATH, '\n' + line);
+  _configCache = null;
 
   console.log(`[SlippageConfig] Added ${fromSymbol}→${toSymbol} with baseline ${baselineSlippage}%`);
   return true;

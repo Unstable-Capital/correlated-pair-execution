@@ -57,12 +57,12 @@ export class AdaptiveSlippage extends SlippageStrategy {
   /**
    * @param {Object} [config]
    * @param {string} [config.defaultSlippage='0.5'] - Default slippage percentage
-   * @param {string} [config.deleverageSlippage='1.0'] - Slippage for deleverage
+   * @param {string} [config.deleverageSlippage='0.5'] - Slippage for deleverage
    */
   constructor(config = {}) {
     super();
     this.defaultSlippage = config.defaultSlippage ?? '0.5';
-    this.deleverageSlippage = config.deleverageSlippage ?? '1.0';
+    this.deleverageSlippage = config.deleverageSlippage ?? '0.5';
   }
 
   getMethod() {

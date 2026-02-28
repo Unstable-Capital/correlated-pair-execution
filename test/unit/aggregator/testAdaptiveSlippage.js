@@ -45,8 +45,8 @@ const SLIPPAGE_ADJUSTMENT = {
   multiplier: 1.5,
   successRateHigh: 0.95,
   successRateLow: 0.88,
-  minSlippage: 0.05,
-  maxSlippage: 2.0
+  minSlippage: 0,
+  maxSlippage: 0.5
 };
 
 // Mock function to calculate adapter-adjusted slippage
@@ -242,10 +242,11 @@ async function testSlippageClampingMin() {
 
   let adjustedSlippage = getAdapterAdjustedSlippage('kyberswap', baselineSlippage, manager);
 
-  assert(adjustedSlippage >= SLIPPAGE_ADJUSTMENT.minSlippage, 'Slippage should be clamped to minimum');
-  assertApproxEqual(adjustedSlippage, SLIPPAGE_ADJUSTMENT.minSlippage, 0.001, 'Slippage should be minimum');
+  // With minSlippage=0, very low values pass through (no floor)
+  assert(adjustedSlippage >= 0, 'Slippage should be non-negative');
+  assertApproxEqual(adjustedSlippage, baselineSlippage / SLIPPAGE_ADJUSTMENT.multiplier, 0.001, 'Slippage should be reduced by multiplier');
 
-  console.log(`✅ Slippage clamped to minimum: ${adjustedSlippage}% (min: ${SLIPPAGE_ADJUSTMENT.minSlippage}%)`);
+  console.log(`✅ Slippage reduced with no floor: ${adjustedSlippage}%`);
 }
 
 async function testSlippageClampingMax() {

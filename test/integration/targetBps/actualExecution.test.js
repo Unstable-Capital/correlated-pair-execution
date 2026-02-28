@@ -140,7 +140,7 @@ describe('Actual Execution: getComparedQuotes with TargetBps', { skip: !CAN_RUN 
       console.log(`[Test] Best quote slippage: ${firstQuote.quotedSlippage.toFixed(2)}%`);
 
       assert.ok(
-        firstQuote.quotedSlippage >= 0.05 && firstQuote.quotedSlippage <= 2.0,
+        firstQuote.quotedSlippage >= 0 && firstQuote.quotedSlippage <= 0.5,
         'Slippage should be within bounds'
       );
     });

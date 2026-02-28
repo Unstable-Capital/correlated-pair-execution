@@ -128,24 +128,24 @@ describe('Flash Loan + TargetBps Integration', () => {
       assert.ok(Math.abs(expectedSlippage - 0.693) < 0.01);
     });
 
-    it('should bound slippage to minimum 0.05%', () => {
+    it('should allow very small slippage (no minimum)', () => {
       const targetPrice = 1.003;
       const quotePrice = 1.0031;
 
       const rawSlippage = ((quotePrice - targetPrice) / quotePrice) * 100;
-      const boundedSlippage = Math.max(0.05, Math.min(2.0, rawSlippage));
+      const boundedSlippage = Math.max(0, Math.min(0.5, rawSlippage));
 
-      assert.strictEqual(boundedSlippage, 0.05);
+      assert.ok(boundedSlippage >= 0 && boundedSlippage < 0.05);
     });
 
-    it('should bound slippage to maximum 2.0%', () => {
+    it('should bound slippage to maximum 0.5%', () => {
       const targetPrice = 1.003;
       const quotePrice = 1.050;
 
       const rawSlippage = ((quotePrice - targetPrice) / quotePrice) * 100;
-      const boundedSlippage = Math.max(0.05, Math.min(2.0, rawSlippage));
+      const boundedSlippage = Math.max(0, Math.min(0.5, rawSlippage));
 
-      assert.strictEqual(boundedSlippage, 2.0);
+      assert.strictEqual(boundedSlippage, 0.5);
     });
   });
 
@@ -188,10 +188,10 @@ describe('Flash Loan + TargetBps Integration', () => {
       assert.ok(mockQuote.price >= targetPrice);
 
       const slippage = ((mockQuote.price - targetPrice) / mockQuote.price) * 100;
-      const boundedSlippage = Math.max(0.05, Math.min(2.0, slippage));
+      const boundedSlippage = Math.max(0, Math.min(0.5, slippage));
 
-      assert.ok(boundedSlippage > 0.05);
-      assert.ok(boundedSlippage < 2.0);
+      assert.ok(boundedSlippage > 0);
+      assert.ok(boundedSlippage <= 0.5);
     });
 
     it('should simulate leverage with targetBps - quote filtered', () => {

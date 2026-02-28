@@ -67,25 +67,20 @@ async function testGetBaselineSlippage() {
 }
 
 async function testGetBaselineSlippageFallback() {
-  console.log('\n=== Test: getBaselineSlippage with fallback ===');
+  console.log('\n=== Test: getBaselineSlippage throws for unknown pair ===');
 
-  // Test unknown pair with fallback
   const unknownToken1 = '0x1111111111111111111111111111111111111111';
   const unknownToken2 = '0x2222222222222222222222222222222222222222';
 
-  const slippage = getBaselineSlippage('base', unknownToken1, unknownToken2, 0.5);
-  assertApproxEqual(slippage, 0.5, 0.001, 'Should return fallback slippage');
-  console.log(`✅ Unknown pair uses fallback: ${slippage}%`);
-
-  // Test unknown pair with explicit null fallback
-  const slippageNull = getBaselineSlippage('base', unknownToken1, unknownToken2, null);
-  assert(slippageNull === null, 'Should return null when fallback is explicitly null');
-  console.log(`✅ Unknown pair with null fallback returns null`);
-
-  // Test unknown pair without fallback - uses default 0.5
-  const slippageDefault = getBaselineSlippage('base', unknownToken1, unknownToken2);
-  assertApproxEqual(slippageDefault, 0.5, 0.001, 'Should return default fallback 0.5');
-  console.log(`✅ Unknown pair without explicit fallback uses default: ${slippageDefault}%`);
+  let threw = false;
+  try {
+    getBaselineSlippage('base', unknownToken1, unknownToken2);
+  } catch (err) {
+    threw = true;
+    assert(err.message.includes('No slippage config'), `Expected slippage config error, got: ${err.message}`);
+  }
+  assert(threw, 'Should throw for unknown pair without config entry');
+  console.log(`✅ Unknown pair throws error (no silent fallback)`);
 }
 
 async function testMakeSlippageKey() {

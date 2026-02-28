@@ -55,16 +55,16 @@ if (test('AdaptiveSlippage can be instantiated', () => {
 if (test('AdaptiveSlippage has default slippage values', () => {
   const strategy = new AdaptiveSlippage();
   assert.strictEqual(strategy.defaultSlippage, '0.5');
-  assert.strictEqual(strategy.deleverageSlippage, '1.0');
+  assert.strictEqual(strategy.deleverageSlippage, '0.5');
 })) passed++; else failed++;
 
 if (test('AdaptiveSlippage accepts custom slippage values', () => {
   const strategy = new AdaptiveSlippage({
     defaultSlippage: '0.3',
-    deleverageSlippage: '1.5',
+    deleverageSlippage: '0.4',
   });
   assert.strictEqual(strategy.defaultSlippage, '0.3');
-  assert.strictEqual(strategy.deleverageSlippage, '1.5');
+  assert.strictEqual(strategy.deleverageSlippage, '0.4');
 })) passed++; else failed++;
 
 if (test('AdaptiveSlippage.getMethod returns ADAPTIVE', () => {
@@ -88,17 +88,17 @@ if (test('AdaptiveSlippage.calculate returns higher slippage for deleverage', ()
   const result = strategy.calculate({ action: 'CLOSE_LONG_TOKEN0' });
 
   assert.strictEqual(result.method, 'adaptive');
-  assert.strictEqual(result.slippage, '1.0');
+  assert.strictEqual(result.slippage, '0.5');
   assert.strictEqual(result.targetPrice, null);
-  assert.strictEqual(result.toleranceBps, 100);
+  assert.strictEqual(result.toleranceBps, 50);
 })) passed++; else failed++;
 
 if (test('AdaptiveSlippage.calculate detects deleverage in action string', () => {
   const strategy = new AdaptiveSlippage();
 
   // Should use deleverage slippage
-  assert.strictEqual(strategy.calculate({ action: 'CLOSE_LONG_TOKEN0' }).slippage, '1.0');
-  assert.strictEqual(strategy.calculate({ action: 'CLOSE_LONG_TOKEN1' }).slippage, '1.0');
+  assert.strictEqual(strategy.calculate({ action: 'CLOSE_LONG_TOKEN0' }).slippage, '0.5');
+  assert.strictEqual(strategy.calculate({ action: 'CLOSE_LONG_TOKEN1' }).slippage, '0.5');
 
   // Should use default slippage
   assert.strictEqual(strategy.calculate({ action: 'LONG_TOKEN0' }).slippage, '0.5');
@@ -263,11 +263,11 @@ if (test('TargetBpsSlippage.calculate bounds slippage to max', () => {
     signal: 'TOKEN0_BUY',
   });
 
-  // Slippage should be bounded to max 2.0%
-  assert.ok(parseFloat(result.slippage) <= 2.0);
+  // Slippage should be bounded to max 0.5%
+  assert.ok(parseFloat(result.slippage) <= 0.5);
 })) passed++; else failed++;
 
-if (test('TargetBpsSlippage.calculate bounds slippage to min', () => {
+if (test('TargetBpsSlippage.calculate allows zero slippage (no minimum)', () => {
   const strategy = new TargetBpsSlippage({
     meanPrice: 1.0,
     executionSignalBpsDiff: -20,
@@ -275,15 +275,16 @@ if (test('TargetBpsSlippage.calculate bounds slippage to min', () => {
     signalBps: 50,
   });
 
-  // Very close price would result in < 0.05% slippage
+  // Very close price would result in very small slippage
   const result = strategy.calculate({
     signalPrice: 0.9971, // Very close to target of 0.997
     action: 'LONG_TOKEN0',
     signal: 'TOKEN0_BUY',
   });
 
-  // Slippage should be bounded to min 0.05%
-  assert.ok(parseFloat(result.slippage) >= 0.05);
+  // Slippage should be allowed to be very small (no minimum bound)
+  assert.ok(parseFloat(result.slippage) >= 0);
+  assert.ok(parseFloat(result.slippage) < 0.05); // Smaller than old minimum
 })) passed++; else failed++;
 
 if (test('TargetBpsSlippage.calculate returns slippage as string with 2 decimals', () => {
