@@ -24,6 +24,7 @@
 import "dotenv/config";
 import path from "path";
 import fs from "fs";
+import { execFileSync } from "child_process";
 import { parseConfig, configToCsv } from "./config/configParser.js";
 import { initializePair, formatStartTimestamp } from "./services/pairInitializer.js";
 import { initializeDCPair } from "./services/dataCollection/initializeDCPair.js";
@@ -79,8 +80,10 @@ async function main() {
   }
   config.durationSeconds = durationSeconds;
 
-  // Create run directory using program start timestamp
-  const runRootDir = path.resolve(process.cwd(), formatStartTimestamp());
+  // Create run directory using program start timestamp + optional label
+  const timestamp = formatStartTimestamp();
+  const folderName = `${timestamp}_${config.runType}`;
+  const runRootDir = path.resolve(process.cwd(), folderName);
   try {
     fs.mkdirSync(runRootDir, { recursive: true });
   } catch {
@@ -88,10 +91,42 @@ async function main() {
     process.exit(1);
   }
 
+  // Write run_info.json with git metadata (non-fatal)
+  try {
+    let gitCommit = null;
+    let gitDirty = null;
+    try {
+      gitCommit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim();
+      const diffStat = execFileSync('git', ['diff', '--stat'], { encoding: 'utf8' }).trim();
+      gitDirty = diffStat.length > 0;
+    } catch { /* not a git repo or git not available */ }
+    const runInfo = {
+      startTime: new Date().toISOString(),
+      timestamp,
+      runType: config.runType,
+      gitCommit,
+      gitDirty,
+      nodeVersion: process.version,
+    };
+    fs.writeFileSync(path.join(runRootDir, 'run_info.json'), JSON.stringify(runInfo, null, 2), 'utf8');
+  } catch (e) {
+    console.warn('[Main] Failed to write run_info.json:', e.message);
+  }
+
+  // Create latest_<runType> symlink (non-fatal)
+  try {
+    const symlinkPath = path.resolve(process.cwd(), `latest_${config.runType}`);
+    fs.rmSync(symlinkPath, { force: true });
+    fs.symlinkSync(folderName, symlinkPath);
+    console.log(`[Main] Created symlink ${symlinkPath} -> ${folderName}`);
+  } catch (e) {
+    console.warn('[Main] Failed to create symlink:', e.message);
+  }
+
   // Write resolved config CSV for reproducibility
   try {
     const csv = configToCsv(config);
-    const outPath = path.join(runRootDir, `${formatStartTimestamp()}_config.csv`);
+    const outPath = path.join(runRootDir, `${folderName}_config.csv`);
     fs.writeFileSync(outPath, csv, 'utf8');
     console.log(`[Main] Wrote resolved config CSV to ${outPath}`);
   } catch (e) {

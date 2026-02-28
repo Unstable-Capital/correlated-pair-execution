@@ -52,6 +52,9 @@ export const VALID_STRATEGY_TYPES = ['minuteBin', 'blockLastPrice'];
 // Valid mode options
 export const VALID_MODES = ['trade', 'dataCollection'];
 
+// Valid run type options (run-level, not per-pair)
+export const VALID_RUN_TYPES = ['test', 'dc', 'live'];
+
 // ---- CSV utilities / parsers ----
 function parseBool(value, fieldName) {
   const v = String(value).trim().toLowerCase();
@@ -647,6 +650,8 @@ export function parseConfig() {
     // read config from CSV file (global)
     configCsv: false,
     configCsvPath: 'config.csv',
+    // run-level type (global, not per-pair; defaults to 'test')
+    runType: 'test',
     // derived values
     provider: [], wallet: [],
   };
@@ -785,6 +790,20 @@ export function parseConfig() {
           config.manualSignal.push(parseBool(v, '--manual-signal'));
         }
         break;
+      case '--run-type':
+        {
+          const v = args[++i];
+          if (v == null || v.startsWith('--')) {
+            console.error('[Main] --run-type requires a value: test, dc, or live');
+            process.exit(1);
+          }
+          if (!VALID_RUN_TYPES.includes(v)) {
+            console.error(`[Main] Invalid --run-type value: must be ${VALID_RUN_TYPES.join('/')}`);
+            process.exit(1);
+          }
+          config.runType = v;
+        }
+        break;
       case '--help':
         console.log(`
 Usage: node index.js [options]
@@ -818,6 +837,7 @@ Options:
   --strategy-type <minuteBin|blockLastPrice>    Aggregation strategy (repeat per pair, default: minuteBin)
   --window-blocks <number>                      Number of blocks for lookback (repeat per pair, required for blockLastPrice)
   --manual-signal <true|false>                  Start in manual signal mode (repeat per pair, default: false)
+  --run-type <test|dc|live>     Run type; appended to folder name, creates latest_<type> symlink (default: test)
   --config-csv [path]          Read pairs from CSV (default: ./config.csv); no other args allowed
   --help                       Show this help message
 

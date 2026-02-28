@@ -12,6 +12,7 @@
 
 node_modules/
 20*/
+latest_*
 
 # Foundry
 lib/
