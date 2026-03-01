@@ -256,22 +256,27 @@ describe('MinuteBinStrategy', () => {
   });
 
   describe('buildCleanData', () => {
+    // Use recent timestamps to avoid OOM — buildCleanData fills bins from
+    // startBin to getCurrentUnitKey(). Epoch-zero timestamps would generate
+    // ~14.5M bins (56 years / 120s) and exhaust the heap.
+    const baseTs = Math.floor(Date.now() / 1000);
+    const baseBin = Math.floor(baseTs / 120) * 120;
+
     it('builds clean data from historical swaps', () => {
       strategy.binSize = 120;
 
-      // Swaps in same bin (0-120): timestamps 10, 50, 100 all map to bin 0
+      // Three swaps within the current bin
       const swaps = [
-        { timestamp: 10, midPrice: 1.0, amount0: '10', amount1: '10', amountUSD: '20' },
-        { timestamp: 50, midPrice: 1.1, amount0: '10', amount1: '11', amountUSD: '21' },
-        { timestamp: 100, midPrice: 1.2, amount0: '10', amount1: '12', amountUSD: '22' },
+        { timestamp: baseBin + 10, midPrice: 1.0, amount0: '10', amount1: '10', amountUSD: '20' },
+        { timestamp: baseBin + 50, midPrice: 1.1, amount0: '10', amount1: '11', amountUSD: '21' },
+        { timestamp: baseBin + 100, midPrice: 1.2, amount0: '10', amount1: '12', amountUSD: '22' },
       ];
 
       const clean = strategy.buildCleanData(swaps, []);
 
-      // Should have bins from 0 to current
       assert.ok(clean.length > 0);
-      assert.strictEqual(clean[0].timestamp, 0); // First bin at 0
-      assert.strictEqual(clean[0].lastMidPrice, 1.2); // Last swap in bin 0 (arrival order)
+      assert.strictEqual(clean[0].timestamp, baseBin);
+      assert.strictEqual(clean[0].lastMidPrice, 1.2); // Last swap in bin (arrival order)
     });
 
     it('returns empty array for no swaps', () => {
@@ -282,17 +287,14 @@ describe('MinuteBinStrategy', () => {
     it('carries forward price for empty bins', () => {
       strategy.binSize = 120;
 
+      // Swaps in bin N and bin N+3 — bins N+1 and N+2 should carry forward
       const swaps = [
-        { timestamp: 100, midPrice: 1.0, amount0: '10', amount1: '10', amountUSD: '20' },
-        { timestamp: 360, midPrice: 1.5, amount0: '10', amount1: '15', amountUSD: '25' },
+        { timestamp: baseBin - 360 + 100, midPrice: 1.0, amount0: '10', amount1: '10', amountUSD: '20' },
+        { timestamp: baseBin - 360 + 360, midPrice: 1.5, amount0: '10', amount1: '15', amountUSD: '25' },
       ];
 
       const clean = strategy.buildCleanData(swaps, []);
 
-      // Bin 0 has swap with price 1.0
-      // Bin 120 should carry forward 1.0
-      // Bin 240 should carry forward 1.0
-      // Bin 360 has swap with price 1.5
       assert.strictEqual(clean[0].lastMidPrice, 1.0);
       assert.strictEqual(clean[1].lastMidPrice, 1.0); // carry forward
       assert.strictEqual(clean[2].lastMidPrice, 1.0); // carry forward
@@ -327,15 +329,18 @@ describe('MinuteBinStrategy with Lido', () => {
   });
 
   describe('buildCleanData with Lido', () => {
+    const baseTs = Math.floor(Date.now() / 1000);
+    const baseBin = Math.floor(baseTs / 120) * 120;
+
     it('includes Lido data in clean records', () => {
       strategy.binSize = 120;
 
       const swaps = [
-        { timestamp: 100, midPrice: 1.0, amount0: '10', amount1: '10', amountUSD: '20' },
+        { timestamp: baseBin + 10, midPrice: 1.0, amount0: '10', amount1: '10', amountUSD: '20' },
       ];
 
       const lido = [
-        { timestamp: 100, totalPooledEther: 1000, totalShares: 1000 },
+        { timestamp: baseBin + 10, totalPooledEther: 1000, totalShares: 1000 },
       ];
 
       const clean = strategy.buildCleanData(swaps, lido);
