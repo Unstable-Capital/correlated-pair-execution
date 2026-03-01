@@ -52,7 +52,7 @@ export function initRateLimiter({ periodMs = 1000, maxInPeriod = 15 } = {}) {
 
 // ============ Tracing / Wrapping ============
 import { JsonRpcProvider } from 'ethers';
-import { logRpc, logRpcErr, consoleWrite } from './logger.js';
+import { logRpc, logRpcErr } from './logger.js';
 
 export function wrapProviderSend(provider, { queueName, sendUrl } = {}) {
   const originalSend = provider.send.bind(provider);
@@ -64,8 +64,7 @@ export function wrapProviderSend(provider, { queueName, sendUrl } = {}) {
     const sendProvider = new JsonRpcProvider(sendUrl);
     sendDelegate = sendProvider.send.bind(sendProvider);
     const masked = (() => { try { const u = new URL(sendUrl); return u.hostname; } catch { return '(invalid)'; } })();
-    // consoleWrite bypasses quiet mode so this is visible without --verbose
-    consoleWrite('log', `[RateLimiter] Using separate send RPC for eth_sendRawTransaction: ${masked}`);
+    console.warn(`[RateLimiter] Using separate send RPC for eth_sendRawTransaction: ${masked}`);
   }
 
   // Resolve a shared queue name using explicit option first, otherwise provider URL when available

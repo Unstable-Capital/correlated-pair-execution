@@ -28,7 +28,7 @@ import { execFileSync } from "child_process";
 import { parseConfig, configToCsv } from "./config/configParser.js";
 import { initializePair, formatStartTimestamp } from "./services/pairInitializer.js";
 import { initializeDCPair } from "./services/dataCollection/initializeDCPair.js";
-import { installConsoleIntercept } from "./services/logger.js";
+import { installConsoleIntercept, createFileStream, setGlobalStream } from "./services/logger.js";
 import { initRateLimiter } from "./services/rateLimiter.js";
 import { LidoFetcher } from "./services/lidoFetcher.js";
 import { ReplTerminal } from "./services/repl.js";
@@ -138,6 +138,10 @@ async function main() {
   const rlPeriodMs = Math.max(1, Math.round(rlPeriodNum * 1000));
   const rlMax = Math.max(1, rlMaxNum);
   initRateLimiter({ periodMs: rlPeriodMs, maxInPeriod: rlMax });
+
+  // Create global fallback log stream for messages outside ALS context
+  // (WebSocket callbacks, event emitters, startup messages)
+  setGlobalStream(createFileStream(path.join(runRootDir, 'global.log')));
 
   // Install pair-aware console logger
   installConsoleIntercept();

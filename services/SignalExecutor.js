@@ -26,7 +26,7 @@
  *   });
  */
 
-import { logTrade, logMilestone, consoleWrite } from './logger.js';
+import { logTrade, logMilestone } from './logger.js';
 import { PositionStateMachine } from './positionStateMachine.js';
 import { ArithmeticMeanStrategy } from './strategies/mean/ArithmeticMeanStrategy.js';
 import { actionRegistry as defaultActionRegistry } from './actions/index.js';
@@ -231,9 +231,9 @@ export class SignalExecutor {
     if (provider) {
       try {
         await provider.send('eth_getTransactionCount', [signer.address, 'pending']);
-        consoleWrite('log', '[SignalExecutor] Nonce cache refreshed (fire-and-forget, appears after cycle)');
+        console.log('[SignalExecutor] Nonce cache refreshed (fire-and-forget, appears after cycle)');
       } catch (err) {
-        consoleWrite('warn', `[SignalExecutor] Failed to refresh nonce cache (fire-and-forget): ${err.message}`);
+        console.warn(`[SignalExecutor] Failed to refresh nonce cache (fire-and-forget): ${err.message}`);
       }
     }
   }

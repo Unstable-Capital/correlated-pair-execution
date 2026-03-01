@@ -4,6 +4,7 @@ import fs from 'fs';
 const als = new AsyncLocalStorage();
 let installed = false;
 let quietMode = false;
+let globalStream = null;
 
 const original = {
   log: console.log.bind(console),
@@ -13,7 +14,17 @@ const original = {
 };
 
 /**
- * Enable quiet mode - suppresses console output (logs still go to files).
+ * Set a global fallback file stream for messages outside ALS context.
+ * Messages from WebSocket callbacks, event emitters, etc. go here instead of being lost.
+ * @param {WriteStream} stream - File stream to write to
+ */
+export function setGlobalStream(stream) {
+  globalStream = stream;
+}
+
+/**
+ * Enable quiet mode - suppresses console.log/info output (warn/error always show).
+ * Logs still go to files.
  */
 export function enableQuietMode() {
   quietMode = true;
@@ -78,14 +89,16 @@ function write(level, ...args) {
   const ctx = als.getStore();
   const msg = args.map(stringify).join(' ');
 
-  // Write to file stream if available in ALS context
-  if (ctx?.stream && typeof ctx.stream.write === 'function') {
+  // Write to file stream: ALS context stream first, fall back to globalStream
+  const stream = ctx?.stream ?? globalStream;
+  if (stream && typeof stream.write === 'function') {
     const prefix = ctx?.prefix ? `${ctx.prefix} ` : '';
-    ctx.stream.write(`[${new Date().toISOString()}] ${prefix}${msg}\n`);
+    stream.write(`[${new Date().toISOString()}] ${prefix}${msg}\n`);
   }
 
-  // Write to console unless quiet mode is enabled
-  if (!quietMode) {
+  // Write to console: warn/error always show, log/info suppressed in quiet mode
+  const suppressConsole = quietMode && level !== 'warn' && level !== 'error';
+  if (!suppressConsole) {
     const consoleLine = `${ctx?.prefix ? ctx.prefix + ' ' : ''}${msg}`;
     original[level](consoleLine);
   }

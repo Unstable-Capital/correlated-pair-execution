@@ -15,7 +15,7 @@ import { BlockTimestampCache } from './BlockTimestampCache.js';
  * @param {Function} onBlock - Callback invoked with block number when new block arrives
  * @param {string} chain - Chain name (e.g., 'base', 'mainnet')
  * @param {object} [options] - Optional configuration
- * @param {boolean} [options.silent=false] - If true, suppress block event logs
+ * @param {boolean} [options.silent=false] - If true, suppress per-block "New block: N" logs
  * @param {Function} [options.onError] - Callback invoked on WebSocket errors
  * @param {Function} [options.onDisconnect] - Callback invoked on WebSocket disconnect (before reconnect)
  * @returns {{provider: WebSocketProvider, stop: Function, blockTimestampCache: BlockTimestampCache}} - Provider, stop function, and timestamp cache
@@ -57,18 +57,18 @@ export function subscribeBlocks(onBlock, chain, options = {}) {
       });
 
       provider.websocket.on("open", () => {
-        if (!silent) console.log("[SubscribeBlocks] WS connected, listening for new blocks...");
+        console.log("[SubscribeBlocks] WS connected, listening for new blocks...");
       });
       provider.websocket.on("close", () => {
         if (stopped) return;
-        if (!silent) console.warn("[SubscribeBlocks] WS closed - reconnecting in 1s...");
+        console.warn("[SubscribeBlocks] WS closed - reconnecting in 1s...");
         if (onDisconnect) onDisconnect();
         // Destroy old provider before reconnecting to prevent memory leak
         provider.destroy().catch(() => {});
         reconnectTimeout = setTimeout(connect, 1000);
       });
       provider.websocket.on("error", (err) => {
-        if (!silent) console.error("[SubscribeBlocks] WS error:", err.message);
+        console.error("[SubscribeBlocks] WS error:", err.message);
         if (onError) onError(err);
       });
     } else {
