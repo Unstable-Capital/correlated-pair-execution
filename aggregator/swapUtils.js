@@ -40,6 +40,10 @@ const SLIPPAGE_ADJUSTMENT = {
 // Timeout for individual adapter quote requests (ms)
 const QUOTE_TIMEOUT_MS = 5000;
 
+// Minimum slippage (%) passed to adapter build APIs. Prevents ParaSwap from
+// rejecting slippage=0 with "Missing slippage or destAmount".
+const SLIPPAGE_FLOOR = 0.01;
+
 /**
  * Calculate slippage as the buffer between quote price and target price.
  * Used both in the getSlippage callback (for KyberSwap/ParaSwap) and post-quote validation.
@@ -322,16 +326,22 @@ export async function getComparedQuotes({
       // Post-quote filtering (below): ALL adapters' quotes are checked against targetPrice.
       // Quotes that don't meet target are rejected. This is the primary enforcement mechanism
       // and catches any quotes that slip through (including Odos with baseline slippage).
+      // Floor (SLIPPAGE_FLOOR) ensures adapters always get a valid slippage for the build
+      // API call. Without this, ParaSwap rejects slippage=0 with "Missing slippage or destAmount".
+      // Quotes that don't meet target are still filtered by the post-quote meetsTarget check.
       const getSlippageCallback = (slippageMethod === 'targetBps' && targetPrice !== null && meta.toDecimals && meta.fromDecimals)
-        ? (priceQuote) => calculateSlippageFromQuote({
-            amountReturned: BigInt(priceQuote.amountReturned),
-            inputAmount: BigInt(amount),
-            toDecimals: meta.toDecimals,
-            fromDecimals: meta.fromDecimals,
-            targetPrice,
-            swapDirection: meta.swapDirection,
-            fallbackSlippage: adapterSlippage,
-          })
+        ? (priceQuote) => {
+            const slip = calculateSlippageFromQuote({
+              amountReturned: BigInt(priceQuote.amountReturned),
+              inputAmount: BigInt(amount),
+              toDecimals: meta.toDecimals,
+              fromDecimals: meta.fromDecimals,
+              targetPrice,
+              swapDirection,
+              fallbackSlippage: adapterSlippage,
+            });
+            return !Number.isFinite(slip) || slip <= 0 ? SLIPPAGE_FLOOR : slip;
+          }
         : null;
 
       const quote = await withTimeout(
