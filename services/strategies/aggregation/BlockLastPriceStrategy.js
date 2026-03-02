@@ -26,6 +26,7 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
    * @param {number} config.windowBlocks - Number of blocks to look back
    * @param {number} config.chainId - Chain ID for block time configuration
    * @param {boolean} [config.requireLido] - Whether Lido data is required
+   * @param {import('../../NdjsonLogger.js').NdjsonLogger} [config.structuredLogger] - Structured logger (injected, since setTimeout loses ALS)
    */
   constructor(config) {
     super(config);
@@ -37,6 +38,7 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
     }
     this.windowBlocks = config.windowBlocks;
     this.chainId = config.chainId;
+    this._structuredLogger = config.structuredLogger ?? null;
 
     // Calculate chain-aware timing
     const blockTimeMs = avgBlockTimeMs[this.chainId];
@@ -71,6 +73,17 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
     this.on = this._emitter.on.bind(this._emitter);
     this.off = this._emitter.off.bind(this._emitter);
     this.emit = this._emitter.emit.bind(this._emitter);
+  }
+
+  /**
+   * Best-effort structured log (never throws).
+   * Uses injected logger since setTimeout/emitter callbacks lose ALS context.
+   * @param {string} event - Event name
+   * @param {Object} data - Event data
+   */
+  _logEvent(event, data) {
+    if (!this._structuredLogger) return;
+    try { this._structuredLogger.log({ t: Date.now(), event, ...data }); } catch (_) {}
   }
 
   /**
@@ -150,6 +163,12 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
 
     console.log(`[BlockLastPrice] Soft-finalized block ${blockNum}: price=${record.lastMidPrice?.toFixed(6)}`);
 
+    this._logEvent('SOFT_FINALIZE', {
+      blockNumber: blockNum,
+      midPrice: record.lastMidPrice,
+      swapCount: buffer?.swaps?.length ?? 0,
+    });
+
     this.emit('dataReady', {
       trigger: 'softFinalized',
       blockNum,
@@ -186,6 +205,14 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
     } else {
       console.log(`[BlockLastPrice] Hard-finalized block ${blockNum}: confirmed soft price`);
     }
+
+    this._logEvent('HARD_FINALIZE', {
+      blockNumber: blockNum,
+      midPrice: record.lastMidPrice,
+      softMidPrice: soft?.lastMidPrice ?? null,
+      correction: needsCorrection,
+      swapCount: swaps.length,
+    });
 
     // Clean up buffer
     this.blockBuffer.delete(blockNum);

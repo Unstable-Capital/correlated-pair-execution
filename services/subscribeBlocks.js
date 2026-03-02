@@ -9,6 +9,7 @@ import { wsUrl } from "../config/urls.js";
 import { WebSocketProvider } from "ethers";
 import { wrapProviderSend } from './rateLimiter.js';
 import { BlockTimestampCache } from './BlockTimestampCache.js';
+import { logStructured } from './logger.js';
 
 /**
  * Creates a block subscription manager that handles reconnection with proper cleanup.
@@ -18,7 +19,7 @@ import { BlockTimestampCache } from './BlockTimestampCache.js';
  * @param {boolean} [options.silent=false] - If true, suppress per-block "New block: N" logs
  * @param {Function} [options.onError] - Callback invoked on WebSocket errors
  * @param {Function} [options.onDisconnect] - Callback invoked on WebSocket disconnect (before reconnect)
- * @returns {{provider: WebSocketProvider, stop: Function, blockTimestampCache: BlockTimestampCache}} - Provider, stop function, and timestamp cache
+ * @returns {{provider: WebSocketProvider, stop: Function, blockTimestampCache: BlockTimestampCache, structuredLoggers: Array}} - Provider, stop function, timestamp cache, and mutable loggers array
  */
 export function subscribeBlocks(onBlock, chain, options = {}) {
   const { silent = false, onError, onDisconnect } = options;
@@ -26,6 +27,20 @@ export function subscribeBlocks(onBlock, chain, options = {}) {
   let stopped = false;
   let reconnectTimeout = null;
   const blockTimestampCache = new BlockTimestampCache();
+  /** Mutable array of per-pair structured loggers — pairInitializer pushes into this. */
+  const structuredLoggers = [];
+
+  /** Log structured event — fan out to all per-pair loggers, else global fallback. */
+  function logEvent(event, data) {
+    if (structuredLoggers.length > 0) {
+      const entry = { t: Date.now(), event, ...data };
+      for (const logger of structuredLoggers) {
+        try { logger.log(entry); } catch (_) {}
+      }
+    } else {
+      logStructured(event, data);
+    }
+  }
 
   function connect() {
     if (stopped) return;
@@ -48,6 +63,14 @@ export function subscribeBlocks(onBlock, chain, options = {}) {
           const timestamp = parseInt(result.timestamp, 16);
           if (Number.isFinite(blockNumber) && Number.isFinite(timestamp)) {
             blockTimestampCache.set(blockNumber, timestamp);
+            logEvent('BLOCK_ARRIVAL', {
+              chain,
+              blockNumber,
+              onChainTs: timestamp,
+              arrivalMs: Date.now(),
+              baseFeePerGas: result.baseFeePerGas ?? null,
+              gasUsed: result.gasUsed ?? null,
+            });
           }
         } catch (err) {
           if (!(err instanceof SyntaxError)) {
@@ -58,10 +81,12 @@ export function subscribeBlocks(onBlock, chain, options = {}) {
 
       provider.websocket.on("open", () => {
         console.log("[SubscribeBlocks] WS connected, listening for new blocks...");
+        logEvent('WS_RECONNECT', { chain, service: 'blocks' });
       });
       provider.websocket.on("close", () => {
         if (stopped) return;
         console.warn("[SubscribeBlocks] WS closed - reconnecting in 1s...");
+        logEvent('WS_DISCONNECT', { chain, service: 'blocks' });
         if (onDisconnect) onDisconnect();
         // Destroy old provider before reconnecting to prevent memory leak
         provider.destroy().catch(() => {});
@@ -103,5 +128,6 @@ export function subscribeBlocks(onBlock, chain, options = {}) {
     get provider() { return provider; },
     stop,
     blockTimestampCache,
+    structuredLoggers,
   };
 }

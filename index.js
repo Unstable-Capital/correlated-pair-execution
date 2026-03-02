@@ -28,7 +28,7 @@ import { execFileSync } from "child_process";
 import { parseConfig, configToCsv } from "./config/configParser.js";
 import { initializePair, formatStartTimestamp } from "./services/pairInitializer.js";
 import { initializeDCPair } from "./services/dataCollection/initializeDCPair.js";
-import { installConsoleIntercept, createFileStream, setGlobalStream } from "./services/logger.js";
+import { installConsoleIntercept, createFileStream, setGlobalStream, setGlobalStructuredLogger } from "./services/logger.js";
 import { initRateLimiter } from "./services/rateLimiter.js";
 import { LidoFetcher } from "./services/lidoFetcher.js";
 import { ReplTerminal } from "./services/repl.js";
@@ -209,7 +209,15 @@ async function main() {
     if (mode === 'dataCollection') {
       repl.registerDCExecutor(captured.executor, captured.label);
     } else {
-      repl.registerPair(captured.executor, captured.logStream, captured.label);
+      repl.registerPair(captured.executor, captured.logStream, captured.label, captured.structuredLogger);
+    }
+  }
+
+  // Set global structured logger from first successful pair (fallback for WS callbacks outside ALS)
+  for (const result of initResults) {
+    if (result.status === 'fulfilled' && result.value?.captured?.structuredLogger) {
+      setGlobalStructuredLogger(result.value.captured.structuredLogger);
+      break;
     }
   }
 
@@ -267,6 +275,15 @@ async function shutdown() {
           } catch (err) {
             console.error('[Main] Error stopping executor:', err);
           }
+        }
+      }
+
+      // Flush structured loggers for trade pairs
+      for (const pair of repl.pairs) {
+        try {
+          if (pair.structuredLogger?.flush) await pair.structuredLogger.flush();
+        } catch (err) {
+          console.error('[Main] Error flushing structured logger:', err);
         }
       }
 

@@ -13,12 +13,42 @@
 import { ethers } from 'ethers';
 import { getOptimizedQuote, getContractSwapParams, encodeMorphoMarketParams } from './quoteHelper.js';
 import { flashLoanExecutorAbi, getGasLimit } from '../../config/index.js';
-import { logMilestone, logQuoteFetchComplete } from '../../services/logger.js';
+import { logMilestone, logQuoteFetchComplete, logStructured } from '../../services/logger.js';
 import { buildGasFeeOverrides } from '../../services/utils.js';
 
 // Gas buffer percentage (50% extra to account for flash loan complexity and varying swap routes)
 // Only used when gas estimation is enabled
 const GAS_BUFFER_PERCENT = 50;
+
+/**
+ * Await tx confirmation and emit TX_CONFIRMED / TX_FAILED structured events.
+ * TX_SENT is NOT emitted here — RPC_SEND_TX in rateLimiter.js already captures
+ * the actual send timestamp with decoded fields.
+ * @param {Object} tx - ethers TransactionResponse
+ * @param {Object} metadata - Additional fields (e.g., { operation })
+ * @returns {Promise<Object>} receipt
+ */
+async function awaitTxWithLog(tx, metadata) {
+  try {
+    const receipt = await tx.wait();
+    logStructured('TX_CONFIRMED', {
+      txHash: tx.hash,
+      confirmedBlock: receipt.blockNumber,
+      gasUsed: receipt.gasUsed?.toString(),
+      effectiveGasPrice: receipt.effectiveGasPrice?.toString(),
+      status: receipt.status,
+      ...metadata,
+    });
+    return receipt;
+  } catch (err) {
+    logStructured('TX_FAILED', {
+      txHash: tx.hash,
+      error: err.message,
+      ...metadata,
+    });
+    throw err;
+  }
+}
 
 /**
  * Post-quote LTV safety check: project on-chain LTV using quote output and oracle prices.
@@ -288,7 +318,7 @@ export class FlashLoanExecutor {
     }
 
     console.log(`[FlashLoan Executor] Transaction sent: ${tx.hash}`);
-    const receipt = await tx.wait();
+    const receipt = await awaitTxWithLog(tx, { operation: 'leverage' });
     logMilestone(`TX_CONFIRMED (block ${receipt.blockNumber})`);
     console.log(`[FlashLoan Executor] Transaction confirmed in block ${receipt.blockNumber}`);
 
@@ -522,7 +552,7 @@ export class FlashLoanExecutor {
     }
 
     console.log(`[FlashLoan Executor] Transaction sent: ${tx.hash}`);
-    const receipt = await tx.wait();
+    const receipt = await awaitTxWithLog(tx, { operation: 'deleverage' });
     logMilestone(`TX_CONFIRMED (block ${receipt.blockNumber})`);
     console.log(`[FlashLoan Executor] Transaction confirmed in block ${receipt.blockNumber}`);
 
@@ -730,7 +760,7 @@ export class FlashLoanExecutor {
     }
 
     console.log(`[FlashLoan Executor] Transaction sent: ${tx.hash}`);
-    const receipt = await tx.wait();
+    const receipt = await awaitTxWithLog(tx, { operation: 'withdrawAndLeverage' });
     logMilestone(`TX_CONFIRMED (block ${receipt.blockNumber})`);
     console.log(`[FlashLoan Executor] Transaction confirmed in block ${receipt.blockNumber}`);
 
@@ -937,7 +967,7 @@ export class FlashLoanExecutor {
     }
 
     console.log(`[FlashLoan Executor] Transaction sent: ${tx.hash}`);
-    const receipt = await tx.wait();
+    const receipt = await awaitTxWithLog(tx, { operation: 'deleverageAndSupply' });
     logMilestone(`TX_CONFIRMED (block ${receipt.blockNumber})`);
     console.log(`[FlashLoan Executor] Transaction confirmed in block ${receipt.blockNumber}`);
 

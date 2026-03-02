@@ -26,7 +26,7 @@
  *   });
  */
 
-import { logTrade, logMilestone } from './logger.js';
+import { logTrade, logMilestone, logStructured } from './logger.js';
 import { PositionStateMachine } from './positionStateMachine.js';
 import { ArithmeticMeanStrategy } from './strategies/mean/ArithmeticMeanStrategy.js';
 import { actionRegistry as defaultActionRegistry } from './actions/index.js';
@@ -116,6 +116,20 @@ export class SignalExecutor {
       // Step 6: Log non-trivial actions
       if (action !== Action.NO_ACTION) {
         logTrade(`Action: ${action}, Signal: ${signal}, Position: ${position}`);
+        logStructured('SIGNAL', {
+          blockNumber: thresholds.lastBlockNumber ?? null,
+          signal,
+          action,
+          position,
+          meanPrice: thresholds.mu,
+          thresholdHigh: thresholds.thresholdHigh,
+          thresholdLow: thresholds.thresholdLow,
+          lastMidPrice: thresholds.lastMidPrice,
+          currentValue: thresholds.currentValue,
+          bpsFromMean: thresholds.mu > 0
+            ? ((thresholds.currentValue - thresholds.mu) / thresholds.mu) * 10000
+            : null,
+        });
       }
 
       // Step 7: Execute the action (or skip)
@@ -284,6 +298,10 @@ export class SignalExecutor {
     if (result.mu === null || typeof result.currentValue !== 'number') {
       return null;
     }
+
+    // Attach last block number from cleanData for structured logging
+    const lastRecord = cleanData[cleanData.length - 1];
+    result.lastBlockNumber = lastRecord?.blockNumber ?? null;
 
     const dataType = requireLido ? 'price ratio' : 'mid price';
     console.log(`[SignalExecutor] current ${dataType}=${result.currentValue.toFixed(6)}, pct=${result.currentValuePercentile?.toFixed(2) ?? 'N/A'}%`);

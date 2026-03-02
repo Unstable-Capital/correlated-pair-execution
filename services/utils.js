@@ -1,6 +1,6 @@
 import { ethers, JsonRpcProvider, Wallet } from 'ethers';
 import { rpcUrl } from '../config/urls.js';
-import { logTrade } from './logger.js';
+import { logStructured } from './logger.js';
 import { parseWalletsFromEnv } from './wallets.js';
 import { multicall } from './multicall.js';
 import { chainlinkAggregatorV3Abi } from '../config/abis/index.js';
@@ -210,12 +210,33 @@ export function mergePositions(walletPosition, protocolPosition) {
 
   // Log position summary
   const msg1 = `[Position] ${position.token0.symbol} NET: ${position.token0.net.toFixed(6)} ($${position.token0.usdNet.toFixed(2)}) | wallet: ${position.token0.wallet} | collateral: ${position.token0.collateral} | asset: ${position.token0.asset} | debt: ${position.token0.debt}`;
-  logTrade(msg1);
   console.log(msg1);
 
   const msg2 = `[Position] ${position.token1.symbol} NET: ${position.token1.net.toFixed(6)} ($${position.token1.usdNet.toFixed(2)}) | wallet: ${position.token1.wallet} | collateral: ${position.token1.collateral} | asset: ${position.token1.asset} | debt: ${position.token1.debt}`;
-  logTrade(msg2);
   console.log(msg2);
+
+  logStructured('POSITION_SNAPSHOT', {
+    token0: {
+      symbol: position.token0.symbol,
+      wallet: position.token0.wallet,
+      collateral: position.token0.collateral,
+      debt: position.token0.debt,
+      asset: position.token0.asset,
+      net: position.token0.net,
+      usdNet: position.token0.usdNet,
+      usdPrice: position.token0.usdPrice,
+    },
+    token1: {
+      symbol: position.token1.symbol,
+      wallet: position.token1.wallet,
+      collateral: position.token1.collateral,
+      debt: position.token1.debt,
+      asset: position.token1.asset,
+      net: position.token1.net,
+      usdNet: position.token1.usdNet,
+      usdPrice: position.token1.usdPrice,
+    },
+  });
 
   return position;
 }

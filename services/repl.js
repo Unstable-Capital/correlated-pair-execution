@@ -73,11 +73,12 @@ export class ReplTerminal {
    * @param {Object} executor - Executor instance
    * @param {WriteStream} logStream - Log file stream for this pair
    * @param {string} label - Display label (e.g., "WETH/wstETH")
+   * @param {import('./NdjsonLogger.js').NdjsonLogger} [structuredLogger] - Structured NDJSON logger
    */
-  registerPair(executor, logStream, label) {
+  registerPair(executor, logStream, label, structuredLogger) {
     // Store a snapshot of startup config for restore functionality
     const startupConfig = executor?.config ? { ...executor.config } : {};
-    this.pairs.push({ executor, logStream, label, startupConfig });
+    this.pairs.push({ executor, logStream, label, startupConfig, structuredLogger });
   }
 
   /**

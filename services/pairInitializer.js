@@ -25,6 +25,7 @@ import { getAllApprovalAddresses } from "../aggregator/list.js";
 import { retry } from "./retry.js";
 import { LendingProviderManager } from "../leverage/providers/index.js";
 import { runWithLoggerContext, createFileStream } from "./logger.js";
+import { NdjsonLogger } from "./NdjsonLogger.js";
 import { getFlashLoanExecutorAddress } from "../config/urls.js";
 import { fetchPosition } from "./utils.js";
 import { checkFlashLoanLiquidityForToken, useFlashLoan, FlashLoanExecutor, preApproveFlashLoan } from "../leverage/flashLoan/index.js";
@@ -402,6 +403,7 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
   let tradeStream = null;
   let rpcStream = null;
   let rpcErrStream = null;
+  let structuredLogger = null;
   if (cfg.logFile) {
     try { fs.mkdirSync(logDir, { recursive: true }); } catch {}
     const mainLogPath = path.join(logDir, `${cfg.chain}_${cfg.tokenService.getSymbol('token0')}_${cfg.tokenService.getSymbol('token1')}_log.txt`);
@@ -419,6 +421,10 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
     if (!fs.existsSync(rpcErrPath)) fs.writeFileSync(rpcErrPath, 'timestamp,method,target,selector,txHash,ms,err\n', 'utf8'); // CSV header for logging RPC errors
     rpcStream = fs.createWriteStream(rpcPath, { flags: 'a' });
     rpcErrStream = fs.createWriteStream(rpcErrPath, { flags: 'a' });
+
+    // Structured NDJSON logger for machine-readable critical path events
+    const structuredPath = path.join(logDir, `${cfg.chain}_${cfg.tokenService.getSymbol('token0')}_${cfg.tokenService.getSymbol('token1')}_structured.ndjson`);
+    structuredLogger = new NdjsonLogger(structuredPath);
   }
 
   // File names per pair within data directory
@@ -428,7 +434,7 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
   cfg.ratioFilePath = path.join(dataDir, `${baseSwapName}_ratio.txt`);
 
   // Single logger context with streams if provided
-  await runWithLoggerContext({ prefix: pairPrefix, stream: mainLogStream, rpcStream, rpcErrStream, tradeStream }, async () => {
+  await runWithLoggerContext({ prefix: pairPrefix, stream: mainLogStream, rpcStream, rpcErrStream, tradeStream, structuredLogger }, async () => {
     try {
       // Build LendingProviderManager - fetches wallet + all provider positions in single multicall
       cfg.lendingProviderManager = await LendingProviderManager.build({
@@ -788,6 +794,7 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
         windowBlocks: cfg.windowBlocks,
         chainId: chainIds[cfg.chain],
         requireLido: cfg.requireLido,
+        structuredLogger,
       });
       console.log(`[Main] Using BlockLastPriceStrategy with ${cfg.windowBlocks} block window`);
     } else {
@@ -830,7 +837,7 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
 
     // Create Executor (orchestrator)
     // Pass logger context so REPL-initiated cycles also log to file
-    const loggerContext = { prefix: pairPrefix, stream: mainLogStream, rpcStream, rpcErrStream, tradeStream };
+    const loggerContext = { prefix: pairPrefix, stream: mainLogStream, rpcStream, rpcErrStream, tradeStream, structuredLogger };
     const executor = new Executor({
       dataStore,
       cleanDataManager,
@@ -855,15 +862,20 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       registerExecutor({
         executor,
         logStream: mainLogStream,
+        structuredLogger,
         label,
       });
     }
 
     const wsSub = config.wsBlockSubscriptions[i];
     const blockTimestampCache = wsSub ? wsSub.blockTimestampCache : null;
+    // Register per-pair structured logger with the shared block subscription
+    if (wsSub?.structuredLoggers) {
+      wsSub.structuredLoggers.push(structuredLogger);
+    }
     const swapSubscription = await subscribeSwaps(async swap => {
       executor.emit("newSwap", swap);
-    }, cfg.poolAddress, cfg.chain, { blockTimestampCache });
+    }, cfg.poolAddress, cfg.chain, { blockTimestampCache, structuredLogger });
 
     // Store subscription handle for dummy swap injection (manual signal mode)
     executor.swapSubscription = swapSubscription;

@@ -51,8 +51,8 @@ export function initRateLimiter({ periodMs = 1000, maxInPeriod = 15 } = {}) {
 }
 
 // ============ Tracing / Wrapping ============
-import { JsonRpcProvider } from 'ethers';
-import { logRpc, logRpcErr } from './logger.js';
+import { JsonRpcProvider, Transaction } from 'ethers';
+import { logRpc, logRpcErr, logStructured } from './logger.js';
 
 export function wrapProviderSend(provider, { queueName, sendUrl } = {}) {
   const originalSend = provider.send.bind(provider);
@@ -155,6 +155,28 @@ export function wrapProviderSend(provider, { queueName, sendUrl } = {}) {
               const ms = Date.now() - started;
               logRpc(task.method, ms, { timestamp: started, params: task.params });
             } catch {}
+            // Log structured event for eth_sendRawTransaction (post-send, never blocks critical path)
+            if (task.method === 'eth_sendRawTransaction') {
+              try {
+                const providerUsed = task.send !== originalSend ? 'mev_blocker' : 'default';
+                const decoded = {};
+                try {
+                  const txParsed = Transaction.from(task.params[0]);
+                  decoded.to = txParsed.to;
+                  decoded.selector = txParsed.data?.slice(0, 10) ?? null;
+                  decoded.value = txParsed.value?.toString();
+                  decoded.maxFeePerGas = txParsed.maxFeePerGas?.toString();
+                  decoded.gasLimit = txParsed.gasLimit?.toString();
+                  decoded.nonce = txParsed.nonce;
+                } catch (_) {}
+                logStructured('RPC_SEND_TX', {
+                  txHash: result,
+                  providerUsed,
+                  ...decoded,
+                  rawTx: task.params[0],
+                });
+              } catch (_) {}
+            }
             task.resolve(result);
           })
           .catch(err => {

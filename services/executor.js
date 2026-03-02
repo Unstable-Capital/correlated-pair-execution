@@ -18,7 +18,7 @@
 
 import EventEmitter from 'events';
 import { initSerialQueue, scheduleSerialDebounced } from './serialQueue.js';
-import { runWithLoggerContext, logMilestone, logBlockArrival, startCycle, endCycle, printCycleAnalysis } from './logger.js';
+import { runWithLoggerContext, logMilestone, logBlockArrival, startCycle, endCycle, getCurrentCycle, printCycleAnalysis } from './logger.js';
 
 // Default debounce if strategy doesn't specify
 const DEFAULT_DEBOUNCE_SECS = 1;
@@ -127,9 +127,17 @@ export class Executor extends EventEmitter {
             const nowSecs = Math.floor(Date.now() / 1000);
             scheduleSerialDebounced(this.queueName, nowSecs, async () => {
               const result = await this.runPipeline({ forcedSignal });
-              const cycleResult = endCycle();
-              if (cycleResult) {
-                printCycleAnalysis(cycleResult);
+              // endCycle inside ALS so CYCLE_ANALYSIS sinks to the correct pair's NDJSON
+              const endCycleWork = () => {
+                const cycleResult = endCycle();
+                if (cycleResult) {
+                  printCycleAnalysis(cycleResult);
+                }
+              };
+              if (this.loggerContext) {
+                await runWithLoggerContext(this.loggerContext, endCycleWork);
+              } else {
+                endCycleWork();
               }
               this.emit('armedSignalComplete', result);
             });
@@ -139,9 +147,17 @@ export class Executor extends EventEmitter {
             const nowSecs = Math.floor(Date.now() / 1000);
             scheduleSerialDebounced(this.queueName, nowSecs, async () => {
               const result = await this.runPipeline();
-              const cycleResult = endCycle();
-              if (cycleResult) {
-                printCycleAnalysis(cycleResult);
+              // endCycle inside ALS so CYCLE_ANALYSIS sinks to the correct pair's NDJSON
+              const endCycleWork = () => {
+                const cycleResult = endCycle();
+                if (cycleResult) {
+                  printCycleAnalysis(cycleResult);
+                }
+              };
+              if (this.loggerContext) {
+                await runWithLoggerContext(this.loggerContext, endCycleWork);
+              } else {
+                endCycleWork();
               }
               this.emit('injectedSignalComplete', result);
             });
@@ -319,6 +335,11 @@ export class Executor extends EventEmitter {
   async runPipeline(options = {}) {
     let result = null;
     const pipelineWork = async () => {
+      // Auto-start cycle profiling if no external cycle is active (REPL/armed manage their own)
+      const ownsCycle = !getCurrentCycle();
+      if (ownsCycle) {
+        startCycle('AUTO_RUN', this.config.pairIndex);
+      }
       try {
         this.cycleCount++;
         logMilestone('UPDATE_CLEAN_START');
@@ -333,6 +354,10 @@ export class Executor extends EventEmitter {
       } catch (err) {
         console.error('[Executor] runPipeline failed:', err);
         // Non-breaking: continue
+      } finally {
+        if (ownsCycle) {
+          endCycle(); // sinks CYCLE_ANALYSIS to NDJSON via logStructured
+        }
       }
     };
 

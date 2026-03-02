@@ -3,6 +3,7 @@ import { uniswapPoolAbi as poolAbi } from "../config/abis/index.js";
 import { WebSocketProvider, Contract } from "ethers";
 import { retry } from './retry.js';
 import { wrapProviderSend } from './rateLimiter.js';
+import { logStructured } from './logger.js';
 
 /**
  * Subscribes to Uniswap Swap events via WebSocket.
@@ -14,12 +15,22 @@ import { wrapProviderSend } from './rateLimiter.js';
  * @param {string} chain - Chain name
  * @param {Object} [options] - Optional configuration
  * @param {import('./BlockTimestampCache.js').BlockTimestampCache} [options.blockTimestampCache] - Cache for block timestamps from newHeads
+ * @param {Object} [options.structuredLogger] - Per-pair structured logger (bypasses ALS fallback for multi-pair)
  */
 export async function subscribeSwaps(onSwap, poolAddress, chain, options = {}) {
-  const { blockTimestampCache } = options;
+  const { blockTimestampCache, structuredLogger } = options;
   const handle = { pool: null, provider: null, paused: false };
   let stopped = false;
   let reconnectTimeout = null;
+
+  /** Log structured event — use injected per-pair logger if available, else global fallback. */
+  function logEvent(event, data) {
+    if (structuredLogger) {
+      try { structuredLogger.log({ t: Date.now(), event, ...data }); } catch (_) {}
+    } else {
+      logStructured(event, data);
+    }
+  }
 
   function connect() {
     if (stopped) return;
@@ -38,10 +49,12 @@ export async function subscribeSwaps(onSwap, poolAddress, chain, options = {}) {
     if (provider.websocket) {
       provider.websocket.on("open", () => {
         console.log("[SubscribeSwap] WS connected, listening for Swap events...");
+        logEvent('WS_RECONNECT', { poolAddress, service: 'swaps' });
       });
       provider.websocket.on("close", () => {
         if (stopped) return;
         console.warn("[SubscribeSwap] WS closed - reconnecting in 1s...");
+        logEvent('WS_DISCONNECT', { poolAddress, service: 'swaps' });
         reconnectTimeout = setTimeout(connect, 1000);
       });
     } else {
@@ -89,6 +102,11 @@ export async function subscribeSwaps(onSwap, poolAddress, chain, options = {}) {
           if (blockNumber == null) blockNumber = block.number;
         }
 
+        const swapArrivalMs = Date.now();
+        // Compute midPrice from sqrtPriceX96 for structured logging
+        const sqrtPriceNum = Number(sqrtPriceX96) / (2 ** 96);
+        const midPrice = sqrtPriceNum * sqrtPriceNum;
+
         const swap = {
           sender,
           recipient,
@@ -102,6 +120,17 @@ export async function subscribeSwaps(onSwap, poolAddress, chain, options = {}) {
           timestamp,
           ...(event.dummy && { dummy: true }),
         };
+
+        logEvent('SWAP_ARRIVAL', {
+          poolAddress,
+          blockNumber,
+          logIndex: log.index ?? null,
+          txHash: transactionHash,
+          tick: Number(tick),
+          midPrice,
+          swapArrivalMs,
+          ...(event.dummy && { dummy: true }),
+        });
 
         onSwap(swap);
       }

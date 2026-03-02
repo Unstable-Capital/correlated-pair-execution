@@ -2,7 +2,7 @@ import { getQuote, swap } from './aggregatorFunctions.js';
 import { adapters } from './list.js';
 import { getQuote as getUniswapDirectQuote } from './adapters/uniswapDirect.js';
 import { ethers } from 'ethers';
-import { logTrade, logFetchPrice, logFetchBuild, logFetchTimeout, logFetchFail, logQuoteResult } from '../services/logger.js';
+import { logTrade, logFetchPrice, logFetchBuild, logFetchTimeout, logFetchFail, logQuoteResult, logStructured } from '../services/logger.js';
 import { erc20Abi, chainlinkAggregatorV3Abi } from '../config/abis/index.js';
 import { chainlinkEthUsdFeed } from '../config/addresses.js';
 import { getBaselineSlippage } from './slippageConfig.js';
@@ -305,6 +305,7 @@ export async function getComparedQuotes({
       } else {
         adapterSlippage = baselineSlippage;
       }
+      const initialSlippage = adapterSlippage; // Snapshot before getSlippage callback may override
 
       // Wrap quote fetch with timeout to prevent hanging on unresponsive APIs
       let priceCompleteTime = null;
@@ -473,17 +474,35 @@ export async function getComparedQuotes({
         // wantsHighPrice: true = price should be >= target, false = price should be <= target
         logQuoteResult(logName, effectiveQuotePrice, bpsFromMean, displayBaseBps, displayAdjustBps, wantsHighPrice, meetTarget);
 
+        // Build-phase slippage: quote-to-target buffer (used by KyberSwap/ParaSwap build API)
+        // For Odos, build slippage = initialSlippage (locked in first call)
+        // Also used downstream as adapterSlippage for passing quotes
+        adapterSlippage = meetTarget
+          ? calculateSlippageFromPrices(quotePrice, effectiveTargetPrice)
+          : null;
+
+        logStructured('QUOTE', {
+          adapter: adapter.name,
+          direction: swapDirection,
+          inputAmount: amount,
+          outputAmount: quote.amountReturned.toString(),
+          priceDurationMs: priceDuration,
+          buildDurationMs: buildDuration,
+          totalMs: totalDuration,
+          quotePrice: effectiveQuotePrice,
+          bpsFromMean,
+          targetBps: displayBaseBps + displayAdjustBps,
+          meetsTarget: meetTarget,
+          slippageBaseline: initialSlippage,
+          slippageOnChain: adapterSlippage,
+        });
+
         if (!meetTarget) {
           if (logComparison) {
             console.log(`[Quote] ${adapter.name} quote price ${effectiveQuotePrice.toFixed(10)} doesn't meet target ${targetPrice.toFixed(10)} (token1/token0), filtering out`);
           }
           return null;
         }
-
-        // Calculate slippage as distance from target (quote-to-target buffer)
-        // For KyberSwap/ParaSwap this was already applied via getSlippage callback,
-        // but we recalculate here for logging and for Odos (which can't use the callback)
-        adapterSlippage = calculateSlippageFromPrices(quotePrice, effectiveTargetPrice);
 
         if (logComparison) {
           console.log(`[Quote] ${adapter.name}: effective price ${effectiveQuotePrice.toFixed(10)} (token1/token0), target ${targetPrice.toFixed(10)}, slippage ${adapterSlippage.toFixed(2)}%`);
@@ -785,6 +804,14 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
           txHash: txHash
         });
 
+        logStructured('TX_CONFIRMED', {
+          txHash,
+          protocol: selectedProtocol,
+          settledAmount: settledAmount.toString(),
+          gasUsed: gasUsed?.toString() ?? null,
+          direction: meta.swapDirection ?? null,
+        });
+
         // Success! Log and return
         console.log(`\n[Swap] ✅ Successfully executed swap via ${selectedProtocol}`);
 
@@ -829,6 +856,12 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
       } catch (error) {
         console.error(`[Swap] Failed to execute swap with ${selectedProtocol}:`, error.message);
         lastError = error;
+
+        logStructured('TX_FAILED', {
+          protocol: selectedProtocol,
+          error: error.message,
+          direction: meta.swapDirection ?? null,
+        });
 
         // Record failed swap execution in history (with USD amount for bucket tracking)
         historyManager.recordSwap({
