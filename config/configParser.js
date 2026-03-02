@@ -34,7 +34,8 @@ export const ALL_CONFIG_KEYS = [
   'strategyType','windowBlocks','manualSignal','skipOutlierRemoval',
   'quoteNetGas',
   'mode','dcBpsValues','dcWindowBlocks','dcOutputFile','dcQuoteAmountsToken0','dcQuoteAmountsToken1','dcFetchQuotes',
-  'dcQuoteBlocksDefault','dcQuoteBlocksOverrides'
+  'dcQuoteBlocksDefault','dcQuoteBlocksOverrides',
+  'dcSamplePeriodMinutes'
 ];
 
 // Valid flash loan options
@@ -292,6 +293,12 @@ function enforceModeParams(config, i) {
           process.exit(1);
         }
       }
+    }
+
+    // Validate dcSamplePeriodMinutes
+    if (!Number.isFinite(config.dcSamplePeriodMinutes[i]) || config.dcSamplePeriodMinutes[i] <= 0) {
+      console.error(`Error: dcSamplePeriodMinutes must be a positive number for pair ${i} (got: ${config.dcSamplePeriodMinutes[i]})`);
+      process.exit(1);
     }
   } else {
     // mode=trade — warn if DC fields are set
@@ -592,6 +599,15 @@ function csvToConfig(config, csvPath) {
     } else {
       config.dcQuoteBlocksOverrides.push(null);
     }
+
+    // Parse dcSamplePeriodMinutes (optional - positive number, periodic sample interval in minutes, default 30)
+    const dcSamplePeriodMinutesCol = colIdx['dcSamplePeriodMinutes'];
+    if (dcSamplePeriodMinutesCol !== undefined && dcSamplePeriodMinutesCol !== -1) {
+      const raw = r[dcSamplePeriodMinutesCol]?.trim();
+      config.dcSamplePeriodMinutes.push(raw?.length ? Number(raw) : 30);
+    } else {
+      config.dcSamplePeriodMinutes.push(30);
+    }
   }
 }
 
@@ -647,6 +663,7 @@ export function parseConfig() {
     dcBpsValues: [], dcWindowBlocks: [], dcOutputFile: [],
     dcQuoteAmountsToken0: [], dcQuoteAmountsToken1: [], dcFetchQuotes: [],
     dcQuoteBlocksDefault: [], dcQuoteBlocksOverrides: [],
+    dcSamplePeriodMinutes: [],
     // read config from CSV file (global)
     configCsv: false,
     configCsvPath: 'config.csv',
@@ -937,6 +954,7 @@ Examples:
   while (config.dcFetchQuotes.length < commonLength) { config.dcFetchQuotes.push(true); }
   while (config.dcQuoteBlocksDefault.length < commonLength) { config.dcQuoteBlocksDefault.push(null); }
   while (config.dcQuoteBlocksOverrides.length < commonLength) { config.dcQuoteBlocksOverrides.push(null); }
+  while (config.dcSamplePeriodMinutes.length < commonLength) { config.dcSamplePeriodMinutes.push(30); }
 
   // Validate optional enum/boolean types
   ensureAll(config.thresholdMethod, v => VALID_THRESHOLD_METHODS.includes(v), 'Error: threshold-method must be percentile/bps');

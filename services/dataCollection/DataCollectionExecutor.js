@@ -44,15 +44,6 @@ function binarySearchBlockCutoff(cleanData, cutoffBlock) {
   return lo;
 }
 
-/**
- * Format a combo list for milestone names.
- * @param {Array<{windowBlocks: number, signalBps: number}>} combos
- * @returns {string} e.g. "w=20000 bps=1, w=20000 bps=3"
- */
-function formatComboList(combos) {
-  return combos.map(c => `w=${c.windowBlocks} bps=${c.signalBps}`).join(', ');
-}
-
 export class DataCollectionExecutor extends EventEmitter {
   /**
    * @param {Object} config
@@ -135,6 +126,19 @@ export class DataCollectionExecutor extends EventEmitter {
         this.dcQuoteBlocksMap.set(key, Number(numStr));
       }
     }
+
+    // In-threshold sample config
+    this._dcSamplePeriodBlocks = config.dcSamplePeriodBlocks ?? 75;
+
+    // Threshold entry state: previous |bpsFromMean| per (windowBlocks, signalBps)
+    // Defaults to 0 on first access so first-cycle crossings are detected
+    this._prevAbsBps = new Map();
+
+    // In-threshold sample state: last block that fired a sample per windowBlocks
+    this._lastSampleBlock = new Map();
+
+    // Global lowest BPS from dcBpsValues (zone gate for in-threshold sampling)
+    this._lowestBps = Math.min(...this.dcBpsValues);
 
     this.paused = true;
     this.cycleCount = 0;
@@ -360,6 +364,31 @@ export class DataCollectionExecutor extends EventEmitter {
       // Schedule quote entries for triggered combos (offsets 0..K-1)
       this._scheduleQuoteEntries(result.triggeredCombos, latestBlock, this.ndjsonLogger);
 
+      // Detect threshold entries
+      const entries = this._detectThresholdEntries(result.allCombos);
+      if (entries.length > 0) {
+        this._scheduleQuoteEntries(entries, latestBlock, this.ndjsonLogger, {
+          quoteType: 'threshold_entry',
+        });
+        for (const rec of entries) {
+          this.ndjsonLogger?.log({ type: 'threshold_entry', ...rec });
+          this.totalRecordsLogged++;
+        }
+      }
+
+      // Detect in-threshold samples
+      const samples = this._detectInThresholdSamples(result.allCombos, latestBlock);
+      if (samples.length > 0) {
+        this._scheduleQuoteEntries(samples, latestBlock, this.ndjsonLogger, {
+          quoteType: 'in_threshold',
+          numBlocksOverride: 1,
+        });
+        for (const rec of samples) {
+          this.ndjsonLogger?.log({ type: 'in_threshold', ...rec });
+          this.totalRecordsLogged++;
+        }
+      }
+
       // Fire ready quotes (fire-and-forget — don't block pipeline)
       this._fireReadyQuotes(latestBlock).catch(err => {
         console.error('[DCExecutor] Quote fire failed:', err.message);
@@ -367,6 +396,7 @@ export class DataCollectionExecutor extends EventEmitter {
 
       console.log(
         `[DCExecutor] Cycle ${this.cycleCount} complete | ${result.triggeredCombos.length}/${result.totalCombos} positions changed | ` +
+        `${entries.length} threshold entries | ${samples.length} in-threshold samples | ` +
         `${result.cycleMs}ms | total records: ${this.totalRecordsLogged}`
       );
     } catch (err) {
@@ -536,6 +566,31 @@ export class DataCollectionExecutor extends EventEmitter {
       const signalBlock = latestBlock + 1;
       this._scheduleQuoteEntries(results.triggeredCombos, signalBlock, this.injectLogger);
 
+      // Phase 2b: Detect threshold entries (same as runDCPipeline)
+      const entries = this._detectThresholdEntries(results.allCombos);
+      if (entries.length > 0) {
+        this._scheduleQuoteEntries(entries, signalBlock, this.injectLogger, {
+          quoteType: 'threshold_entry',
+        });
+        for (const rec of entries) {
+          this.injectLogger?.log({ type: 'threshold_entry', ...rec });
+          this.totalRecordsLogged++;
+        }
+      }
+
+      // Phase 2c: Detect in-threshold samples (same as runDCPipeline)
+      const samples = this._detectInThresholdSamples(results.allCombos, signalBlock);
+      if (samples.length > 0) {
+        this._scheduleQuoteEntries(samples, signalBlock, this.injectLogger, {
+          quoteType: 'in_threshold',
+          numBlocksOverride: 1,
+        });
+        for (const rec of samples) {
+          this.injectLogger?.log({ type: 'in_threshold', ...rec });
+          this.totalRecordsLogged++;
+        }
+      }
+
       // Phase 3: Fire offset=0 quotes now — same as live mode passes latestBlock.
       // Remaining offsets (1..K-1) drain via newBlock events, matching production timing.
       this._fireReadyQuotes(signalBlock).catch(err => {
@@ -641,16 +696,84 @@ export class DataCollectionExecutor extends EventEmitter {
   }
 
   /**
+   * Detect threshold entries: when |bpsFromMean| crosses from below to at-or-above a BPS value.
+   * Returns combo records suitable for _scheduleQuoteEntries.
+   *
+   * @param {Object[]} allCombos - All combo records from _sweepCombos
+   * @returns {Object[]} Array of combo records that crossed a threshold
+   * @private
+   */
+  _detectThresholdEntries(allCombos) {
+    const entries = [];
+    for (const combo of allCombos) {
+      const absBps = Math.abs(combo.bpsFromMean);
+      const key = `${combo.windowBlocks}:${combo.signalBps}`;
+      const prevAbsBps = this._prevAbsBps.get(key) ?? 0;
+
+      if (prevAbsBps < combo.signalBps && absBps >= combo.signalBps) {
+        // Derive direction from bpsFromMean sign (not from position state machine)
+        const swapDirection = combo.bpsFromMean >= 0
+          ? TradeDirection.TOKEN0_TO_TOKEN1
+          : TradeDirection.TOKEN1_TO_TOKEN0;
+        entries.push({ ...combo, swapDirection });
+      }
+      this._prevAbsBps.set(key, absBps);
+    }
+    return entries;
+  }
+
+  /**
+   * Detect in-threshold samples: periodic quotes while |bpsFromMean| >= lowest BPS threshold.
+   * Groups combos by windowBlocks. Returns one record per window that triggers.
+   *
+   * @param {Object[]} allCombos - All combo records from _sweepCombos
+   * @param {number} blockNumber - Current block number
+   * @returns {Object[]} Array of combo records for periodic samples
+   * @private
+   */
+  _detectInThresholdSamples(allCombos, blockNumber) {
+    const samples = [];
+    // Group by windowBlocks — all combos in same window share the same bpsFromMean
+    const byWindow = new Map();
+    for (const combo of allCombos) {
+      if (!byWindow.has(combo.windowBlocks)) {
+        byWindow.set(combo.windowBlocks, combo);
+      }
+    }
+
+    for (const [windowBlocks, combo] of byWindow) {
+      const absBps = Math.abs(combo.bpsFromMean);
+      if (absBps >= this._lowestBps) {
+        const lastBlock = this._lastSampleBlock.get(windowBlocks);
+        if (lastBlock == null || blockNumber - lastBlock >= this._dcSamplePeriodBlocks) {
+          this._lastSampleBlock.set(windowBlocks, blockNumber);
+          // Derive direction from bpsFromMean sign
+          const swapDirection = combo.bpsFromMean >= 0
+            ? TradeDirection.TOKEN0_TO_TOKEN1
+            : TradeDirection.TOKEN1_TO_TOKEN0;
+          samples.push({ ...combo, swapDirection });
+        }
+      } else {
+        // Left the zone — reset timer
+        this._lastSampleBlock.delete(windowBlocks);
+      }
+    }
+    return samples;
+  }
+
+  /**
    * Schedule quote entries for all offsets 0..K-1 for triggered combos.
    * Deduplicates by (direction, amount, targetBlock), including against already-queued entries.
    *
    * @param {Object[]} triggeredCombos - Array of triggered signal records
    * @param {number} signalBlock - Block where signal was detected
    * @param {NdjsonLogger|null} logger - Logger for writing quote records
+   * @param {Object} [options]
+   * @param {string} [options.quoteType='trade'] - Trigger type stored in triggeredBy entries
    * @returns {number} Max target block scheduled (0 if none)
    * @private
    */
-  _scheduleQuoteEntries(triggeredCombos, signalBlock, logger) {
+  _scheduleQuoteEntries(triggeredCombos, signalBlock, logger, { quoteType = 'trade', numBlocksOverride } = {}) {
     if (!this.dcFetchQuotes || !this.quoteCoordinator) return 0;
     if (!this.token0Address || !this.token1Address) return 0;
     const hasAmounts = this.dcQuoteAmountsToken0.length > 0 || this.dcQuoteAmountsToken1.length > 0;
@@ -660,7 +783,7 @@ export class DataCollectionExecutor extends EventEmitter {
 
     for (const combo of triggeredCombos) {
       if (!combo.swapDirection) continue;
-      const k = this.dcQuoteBlocksMap.get(`${combo.windowBlocks}|${combo.signalBps}`) ?? this.dcQuoteBlocksDefault;
+      const k = numBlocksOverride ?? this.dcQuoteBlocksMap.get(`${combo.windowBlocks}|${combo.signalBps}`) ?? this.dcQuoteBlocksDefault;
       const amounts = this._getAmountsForDirection(combo.swapDirection);
 
       for (const amount of amounts) {
@@ -668,10 +791,19 @@ export class DataCollectionExecutor extends EventEmitter {
           const targetBlock = signalBlock + offset;
           const key = `${combo.swapDirection}|${amount}|${targetBlock}`;
 
-          // Skip if already in the pending queue (from a prior signal)
-          if (this._pendingQuoteBlocks.some(p =>
+          // Merge triggeredBy if already in the pending queue (from a prior _scheduleQuoteEntries call)
+          const existing = this._pendingQuoteBlocks.find(p =>
             p.swapDirection === combo.swapDirection && p.amount === amount && p.targetBlock === targetBlock
-          )) continue;
+          );
+          if (existing) {
+            const alreadyHas = existing.triggeredBy.some(
+              t => t.windowBlocks === combo.windowBlocks && t.signalBps === combo.signalBps && t.quoteType === quoteType
+            );
+            if (!alreadyHas) {
+              existing.triggeredBy.push({ windowBlocks: combo.windowBlocks, signalBps: combo.signalBps, quoteType });
+            }
+            continue;
+          }
 
           if (!pending.has(key)) {
             pending.set(key, {
@@ -685,10 +817,10 @@ export class DataCollectionExecutor extends EventEmitter {
           }
           const entry = pending.get(key);
           const alreadyHas = entry.triggeredBy.some(
-            t => t.windowBlocks === combo.windowBlocks && t.signalBps === combo.signalBps
+            t => t.windowBlocks === combo.windowBlocks && t.signalBps === combo.signalBps && t.quoteType === quoteType
           );
           if (!alreadyHas) {
-            entry.triggeredBy.push({ windowBlocks: combo.windowBlocks, signalBps: combo.signalBps });
+            entry.triggeredBy.push({ windowBlocks: combo.windowBlocks, signalBps: combo.signalBps, quoteType });
           }
         }
       }

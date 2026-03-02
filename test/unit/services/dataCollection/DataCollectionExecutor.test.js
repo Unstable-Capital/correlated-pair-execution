@@ -155,8 +155,8 @@ if (await testAsync('runDCPipeline logs triggered signals', async () => {
   await executor.flush();
 
   const lines = fs.readFileSync(outputFile, 'utf8').trim().split(os.EOL);
-  // legend + 2 signal records (bps=100 and bps=200 triggered NEUTRAL → TOKEN0)
-  assert.strictEqual(lines.length, 3);
+  // legend + 2 signal records + 2 threshold_entry + 1 in_threshold
+  assert.strictEqual(lines.length, 6);
 
   const legend = JSON.parse(lines[0]);
   assert.strictEqual(legend.type, 'legend');
@@ -178,6 +178,23 @@ if (await testAsync('runDCPipeline logs triggered signals', async () => {
 
   const record2 = JSON.parse(lines[2]);
   assert.strictEqual(record2.signalBps, 200);
+
+  // Threshold entry records (bps=100 and bps=200 both crossed on first cycle)
+  const thresholdEntry1 = JSON.parse(lines[3]);
+  assert.strictEqual(thresholdEntry1.type, 'threshold_entry');
+  assert.strictEqual(thresholdEntry1.signalBps, 100);
+  assert.strictEqual(thresholdEntry1.windowBlocks, 500);
+  assert.strictEqual(thresholdEntry1.swapDirection, 'TOKEN1_TO_TOKEN0'); // bpsFromMean < 0
+  assert.ok(thresholdEntry1.bpsFromMean < 0, 'bpsFromMean should be negative for TOKEN0_BUY');
+  const thresholdEntry2 = JSON.parse(lines[4]);
+  assert.strictEqual(thresholdEntry2.type, 'threshold_entry');
+  assert.strictEqual(thresholdEntry2.signalBps, 200);
+
+  // In-threshold sample (price is above lowest BPS, first sample fires immediately)
+  const sample = JSON.parse(lines[5]);
+  assert.strictEqual(sample.type, 'in_threshold');
+  assert.strictEqual(sample.windowBlocks, 500);
+  assert.strictEqual(sample.swapDirection, 'TOKEN1_TO_TOKEN0');
 
   executor.stop();
 })) passed++; else failed++;
@@ -229,7 +246,9 @@ if (await testAsync('runDCPipeline skips when no position change (same signal zo
   await executor.flush();
 
   const lines = fs.readFileSync(outputFile, 'utf8').trim().split(os.EOL);
-  assert.strictEqual(lines.length, 2); // legend + 1 signal record (second cycle has no position change)
+  // legend + 1 signal + 1 threshold_entry + 1 in_threshold (first cycle)
+  // Second cycle: no position change, no new threshold crossing (already above), no sample (period not elapsed)
+  assert.strictEqual(lines.length, 4);
 
   executor.stop();
 })) passed++; else failed++;
@@ -1060,6 +1079,189 @@ if (test('_buildQuoteLabel formats correctly', () => {
     executor._buildQuoteLabel(1000, 'TOKEN0_TO_TOKEN1', '100', 0),
     'blk=1000 T0\u2192T1 0.0001'
   );
+  executor.stop();
+})) passed++; else failed++;
+
+// ========== Threshold Entry & In-Threshold Sampling ==========
+console.log('\n--- Threshold Entry & In-Threshold Sampling ---');
+
+if (test('_detectThresholdEntries fires on crossing, not every cycle above', () => {
+  const strategy = createMockStrategy();
+  const outputFile = path.join(tempDir, 'thresh1.ndjson');
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    dcBpsValues: [5],
+    dcWindowBlocks: [1000],
+    dcFetchQuotes: false,
+    chain: 'base',
+    poolAddress: '0xtest-thresh1',
+    pairConfig: {},
+    queueName: 'dc-test-thresh1',
+  });
+
+  const makeCombo = (bpsFromMean) => ({
+    windowBlocks: 1000, signalBps: 5, bpsFromMean, swapDirection: null,
+  });
+
+  // Cycle 1: |bps|=3 < 5 → no crossing
+  const r1 = executor._detectThresholdEntries([makeCombo(3)]);
+  assert.strictEqual(r1.length, 0);
+
+  // Cycle 2: |bps|=6 >= 5, prev was 3 < 5 → crossing!
+  const r2 = executor._detectThresholdEntries([makeCombo(6)]);
+  assert.strictEqual(r2.length, 1);
+  assert.strictEqual(r2[0].swapDirection, 'TOKEN0_TO_TOKEN1'); // positive bps
+
+  // Cycle 3: |bps|=7 >= 5, prev was 6 >= 5 → no crossing
+  const r3 = executor._detectThresholdEntries([makeCombo(7)]);
+  assert.strictEqual(r3.length, 0);
+
+  executor.stop();
+})) passed++; else failed++;
+
+if (test('_detectThresholdEntries fires again on re-entry after exiting', () => {
+  const strategy = createMockStrategy();
+  const outputFile = path.join(tempDir, 'thresh-reentry.ndjson');
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    dcBpsValues: [5],
+    dcWindowBlocks: [1000],
+    dcFetchQuotes: false,
+    chain: 'base',
+    poolAddress: '0xtest-thresh-re',
+    pairConfig: {},
+    queueName: 'dc-test-thresh-re',
+  });
+
+  const makeCombo = (bpsFromMean) => ({
+    windowBlocks: 1000, signalBps: 5, bpsFromMean, swapDirection: null,
+  });
+
+  // Cross up
+  executor._detectThresholdEntries([makeCombo(3)]);
+  const r1 = executor._detectThresholdEntries([makeCombo(6)]);
+  assert.strictEqual(r1.length, 1);
+
+  // Drop back below
+  executor._detectThresholdEntries([makeCombo(2)]);
+
+  // Cross up again — should fire
+  const r2 = executor._detectThresholdEntries([makeCombo(7)]);
+  assert.strictEqual(r2.length, 1);
+  assert.strictEqual(r2[0].swapDirection, 'TOKEN0_TO_TOKEN1');
+
+  executor.stop();
+})) passed++; else failed++;
+
+if (test('_detectInThresholdSamples respects period and resets on zone exit', () => {
+  const strategy = createMockStrategy();
+  const outputFile = path.join(tempDir, 'sample-period.ndjson');
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    dcBpsValues: [5],
+    dcWindowBlocks: [1000],
+    dcFetchQuotes: false,
+    dcSamplePeriodBlocks: 10,
+    chain: 'base',
+    poolAddress: '0xtest-sample-p',
+    pairConfig: {},
+    queueName: 'dc-test-sample-p',
+  });
+
+  const makeCombo = (bpsFromMean) => ({
+    windowBlocks: 1000, signalBps: 5, bpsFromMean, swapDirection: null,
+  });
+
+  // Block 100: first sample fires (lastSampleBlock is null)
+  const r1 = executor._detectInThresholdSamples([makeCombo(6)], 100);
+  assert.strictEqual(r1.length, 1);
+
+  // Block 105: only 5 blocks later, period=10 → no sample
+  const r2 = executor._detectInThresholdSamples([makeCombo(6)], 105);
+  assert.strictEqual(r2.length, 0);
+
+  // Block 110: 10 blocks later → sample fires
+  const r3 = executor._detectInThresholdSamples([makeCombo(6)], 110);
+  assert.strictEqual(r3.length, 1);
+
+  // Block 115: exit zone (below threshold)
+  const r4 = executor._detectInThresholdSamples([makeCombo(2)], 115);
+  assert.strictEqual(r4.length, 0);
+
+  // Block 116: re-enter zone → timer reset, fires immediately
+  const r5 = executor._detectInThresholdSamples([makeCombo(7)], 116);
+  assert.strictEqual(r5.length, 1);
+
+  executor.stop();
+})) passed++; else failed++;
+
+if (test('_scheduleQuoteEntries stores quoteType in triggeredBy', () => {
+  const strategy = createMockStrategy();
+  const outputFile = path.join(tempDir, 'qt-type.ndjson');
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy),
+    signalExecutor: createMockSignalExecutor(null),
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    quoteCoordinator: { getQuotes: async () => ({ quotes: [] }) },
+    dcBpsValues: [1, 2],
+    dcWindowBlocks: [30000],
+    dcFetchQuotes: true,
+    dcQuoteAmountsToken0: ['100'],
+    dcQuoteAmountsToken1: [],
+    dcQuoteBlocksDefault: 1,
+    chain: 'base',
+    poolAddress: '0xtest-qt-type',
+    pairConfig: {},
+    queueName: 'dc-test-qt-type',
+    token0Address: '0xtoken0',
+    token1Address: '0xtoken1',
+  });
+
+  // Default quoteType is 'trade'
+  executor._scheduleQuoteEntries(
+    [{ windowBlocks: 30000, signalBps: 1, swapDirection: 'TOKEN0_TO_TOKEN1' }],
+    1000, null
+  );
+  assert.strictEqual(executor._pendingQuoteBlocks[0].triggeredBy[0].quoteType, 'trade');
+  assert.strictEqual(executor._pendingQuoteBlocks[0].triggeredBy[0].windowBlocks, 30000);
+  assert.strictEqual(executor._pendingQuoteBlocks[0].triggeredBy[0].signalBps, 1);
+
+  // Explicit quoteType='threshold_entry' on a different block (no dedup collision)
+  executor._scheduleQuoteEntries(
+    [{ windowBlocks: 30000, signalBps: 1, swapDirection: 'TOKEN0_TO_TOKEN1' }],
+    2000, null, { quoteType: 'threshold_entry' }
+  );
+  assert.strictEqual(executor._pendingQuoteBlocks.length, 2);
+  assert.strictEqual(executor._pendingQuoteBlocks[1].triggeredBy[0].quoteType, 'threshold_entry');
+
+  // Within-call merge: two combos with same direction+amount+block, different signalBps
+  executor._pendingQuoteBlocks = [];
+  executor._scheduleQuoteEntries(
+    [
+      { windowBlocks: 30000, signalBps: 1, swapDirection: 'TOKEN0_TO_TOKEN1' },
+      { windowBlocks: 30000, signalBps: 2, swapDirection: 'TOKEN0_TO_TOKEN1' },
+    ],
+    3000, null, { quoteType: 'threshold_entry' }
+  );
+  assert.strictEqual(executor._pendingQuoteBlocks.length, 1); // deduped
+  assert.strictEqual(executor._pendingQuoteBlocks[0].triggeredBy.length, 2);
+  assert.strictEqual(executor._pendingQuoteBlocks[0].triggeredBy[0].quoteType, 'threshold_entry');
+  assert.strictEqual(executor._pendingQuoteBlocks[0].triggeredBy[1].quoteType, 'threshold_entry');
+
   executor.stop();
 })) passed++; else failed++;
 

@@ -65,6 +65,7 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
   const dcFetchQuotes = config.dcFetchQuotes[i] ?? true;
   const dcQuoteBlocksDefault = config.dcQuoteBlocksDefault[i] != null ? Number(config.dcQuoteBlocksDefault[i]) : 1;
   const dcQuoteBlocksOverrides = config.dcQuoteBlocksOverrides[i] ?? null;
+  const dcSamplePeriodMinutes = config.dcSamplePeriodMinutes[i] ?? 30;
   const maxWindowBlocks = config.windowBlocks[i]; // max(dcWindowBlocks), set by configParser
 
   // Use read-only provider (no signer needed for DC)
@@ -109,11 +110,17 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
     }
   }
 
+  // Convert dcSamplePeriodMinutes to blocks using chain's avg block time
+  const numericChainIdForBlockTime = chainIds[chain];
+  const avgBlockMs = avgBlockTimeMs[numericChainIdForBlockTime] ?? 2000;
+  const dcSamplePeriodBlocks = Math.max(1, Math.round((dcSamplePeriodMinutes * 60 * 1000) / avgBlockMs));
+
   console.log(
     `${pairPrefix} Initializing DC pair: chain=${chain}, pool=${poolAddress}, ` +
     `bps=[${dcBpsValues}], windowBlocks=[${dcWindowBlocks}], ` +
     `fetchQuotes=${dcFetchQuotes}, amountsT0=[${dcDisplayAmountsToken0}], amountsT1=[${dcDisplayAmountsToken1}], ` +
-    `quoteBlocksDefault=${dcQuoteBlocksDefault}, output=${dcOutputFile}` +
+    `quoteBlocksDefault=${dcQuoteBlocksDefault}, ` +
+    `samplePeriod=${dcSamplePeriodMinutes}min (${dcSamplePeriodBlocks} blocks), output=${dcOutputFile}` +
     (lidoInvert ? ', lidoInvert=true (wstETH is token0)' : '')
   );
 
@@ -261,6 +268,7 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
     dcDisplayAmountsToken1,
     dcQuoteBlocksDefault,
     dcQuoteBlocksOverrides,
+    dcSamplePeriodBlocks,
     chain,
     poolAddress,
     requireLido,
