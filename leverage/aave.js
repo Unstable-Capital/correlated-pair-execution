@@ -5,7 +5,7 @@ import { aavePoolProxyImplAbi, erc20Abi, aaveAddressesProviderAbi, aavePoolDataP
 import { executeSwap } from "../aggregator/swapUtils.js";
 import { TradeDirection } from "../services/swap/swapConstants.js";
 import { retry } from "../services/retry.js";
-import { logTrade } from "../services/logger.js";
+import { logTrade, logStructured } from "../services/logger.js";
 import { buildGasFeeOverrides } from "../services/utils.js";
 
 const RAY = 1e27;
@@ -224,6 +224,16 @@ export async function aaveSupply({
     const supplyReceipt = await supplyTx.wait();
     console.log('[Aave Supply] Supply confirmed in block:', supplyReceipt.blockNumber);
     lastHash = supplyReceipt.hash;
+    logStructured('TX_CONFIRMED', {
+      txHash: supplyTx.hash,
+      confirmedBlock: supplyReceipt.blockNumber,
+      gasUsed: supplyReceipt.gasUsed?.toString(),
+      effectiveGasPrice: supplyReceipt.effectiveGasPrice?.toString(),
+      status: supplyReceipt.status,
+      operation: 'aaveSupply',
+      tokenSymbol,
+      amount: String(amount),
+    });
 
     const usd = (Number(amount) * Number(priceUsd)).toFixed(2);
     const msg = `[Aave Supply] ${amount} ${tokenSymbol} ($${usd}) supplied`;
@@ -332,6 +342,16 @@ export async function aaveWithdraw({
     const withdrawReceipt = await withdrawTx.wait();
     console.log('[Aave Withdraw] Withdrawal confirmed in block:', withdrawReceipt.blockNumber);
     lastHash = withdrawReceipt.hash;
+    logStructured('TX_CONFIRMED', {
+      txHash: withdrawTx.hash,
+      confirmedBlock: withdrawReceipt.blockNumber,
+      gasUsed: withdrawReceipt.gasUsed?.toString(),
+      effectiveGasPrice: withdrawReceipt.effectiveGasPrice?.toString(),
+      status: withdrawReceipt.status,
+      operation: 'aaveWithdraw',
+      tokenSymbol,
+      amount: String(amount),
+    });
 
     const isMax = amount === 'max' || amount === 'MAX';
     const usd = !isMax ? (Number(amount) * Number(priceUsd)).toFixed(2) : 'unknown';

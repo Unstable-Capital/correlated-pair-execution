@@ -6,7 +6,7 @@ import { blueAbi } from "@morpho-org/blue-sdk-viem";
 import { apiSdk } from "@morpho-org/liquidation-sdk-viem";
 import { createPublicClient, formatEther, http } from "viem";
 import { base, mainnet as mainnetChain, arbitrum as arbitrumChain } from "viem/chains";
-import { logTrade } from "../services/logger.js";
+import { logTrade, logStructured } from "../services/logger.js";
 import { getChainAddresses } from "@morpho-org/blue-sdk";
 import { chainId } from "../config/chains.js";
 import { getGasLimit } from "../config/gas.js";
@@ -480,6 +480,16 @@ export async function morphoSupplyVault({
       `[${context}] Deposit confirmed in block: ${depositReceipt.blockNumber}`
     );
     lastHash = depositReceipt.hash;
+    logStructured('TX_CONFIRMED', {
+      txHash: depositTx.hash,
+      confirmedBlock: depositReceipt.blockNumber,
+      gasUsed: depositReceipt.gasUsed?.toString(),
+      effectiveGasPrice: depositReceipt.effectiveGasPrice?.toString(),
+      status: depositReceipt.status,
+      operation: 'morphoSupplyVault',
+      tokenSymbol,
+      amount: String(amount),
+    });
 
     if (tokenSymbol && priceUsd != null) {
       const usdValue = (Number(amount) * Number(priceUsd)).toFixed(2);
@@ -596,6 +606,16 @@ export async function morphoRedeemVault({
       `[${context}] Redeem confirmed in block: ${redeemReceipt.blockNumber}`
     );
     lastHash = redeemReceipt.hash;
+    logStructured('TX_CONFIRMED', {
+      txHash: redeemTx.hash,
+      confirmedBlock: redeemReceipt.blockNumber,
+      gasUsed: redeemReceipt.gasUsed?.toString(),
+      effectiveGasPrice: redeemReceipt.effectiveGasPrice?.toString(),
+      status: redeemReceipt.status,
+      operation: 'morphoRedeemVault',
+      tokenSymbol,
+      amount: formattedAssets ?? null,
+    });
 
     if (formattedAssets != null && tokenSymbol && priceUsd != null) {
       const usdValue = (Number(formattedAssets) * Number(priceUsd)).toFixed(2);
