@@ -141,7 +141,7 @@ if (test('buildClean sets lastMidPrice on records', () => {
   assert.ok(hasValidPrice, `Should have at least one record with lastMidPrice > 0, got: ${JSON.stringify(clean.map(r => r.lastMidPrice))}`);
 })) passed++; else failed++;
 
-if (test('buildClean persists to file', () => {
+if (test('buildClean truncates file (no initial dump)', () => {
   const now = Math.floor(Date.now() / 1000);
   const binSize = 60;
   const alignedNow = Math.floor(now / binSize) * binSize;
@@ -151,13 +151,12 @@ if (test('buildClean persists to file', () => {
   ]);
 
   const strategy = new MinuteBinStrategy({ binSize });
-  fs.writeFileSync(cleanFilePath, '', 'utf8');
+  fs.writeFileSync(cleanFilePath, 'old data\n', 'utf8');
   const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath, requireLido: false });
 
   cdm.buildClean();
   const content = fs.readFileSync(cleanFilePath, 'utf8');
-  assert.ok(content.length > 0, 'File should have content');
-  assert.ok(content.includes('"timestamp"'), 'File should contain timestamp');
+  assert.strictEqual(content, '', 'File should be empty after buildClean (no initial dump)');
 })) passed++; else failed++;
 
 // ========== Getter Tests ==========

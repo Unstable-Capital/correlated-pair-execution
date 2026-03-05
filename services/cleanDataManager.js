@@ -68,8 +68,10 @@ export class CleanDataManager {
       `${swaps.length} swaps & ${this.requireLido ? lido.length : 0} Lido records`
     );
 
-    // Write to file (overwrite)
-    this.persistCleanData(false);
+    // Skip persisting initial build — raw data is cached in raw_data/ and clean data
+    // is rebuilt each run. Only incremental updates from updateClean() are persisted.
+    // Truncate file so incremental appends start fresh.
+    fs.writeFileSync(this.cleanFilePath, '', 'utf8');
 
     return this.cleanData;
   }
