@@ -145,7 +145,6 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
     const startBlock = currentBlock - maxWindowBlocks;
     console.log(`${pairPrefix} Fetching historical swaps from block ${startBlock} to ${currentBlock} (${maxWindowBlocks} blocks)...`);
     historicalSwaps = await fetchHistoricalByBlock(
-      swapFilePath,
       poolAddress,
       maxWindowBlocks,
       chain,
@@ -168,8 +167,7 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
     const lidoWindowDays = Math.ceil(lidoWindowSecs / 86400);
     console.log(`${pairPrefix} Lido window: ${maxWindowBlocks} blocks × ${blockTimeMs}ms × 1.2 = ${lidoWindowSecs}s (${(lidoWindowSecs / 86400).toFixed(1)} days)`);
     try {
-      const LIDO_FILE = process.env.LIDO_FILE || path.join(process.cwd(), 'lidoHistory.ndjson');
-      const rawLido = await fetchHistoricalLido(LIDO_FILE, lidoWindowDays);
+      const rawLido = await fetchHistoricalLido(lidoWindowDays);
       historicalLido = rawLido.map(rec => {
         const totalPooledEther = Number(rec.totalPooledEther);
         if (!Number.isFinite(totalPooledEther) || totalPooledEther === 0) {

@@ -238,7 +238,6 @@ async function runTests() {
 
   await asyncTest('Fetch historical swaps', async () => {
     historicalSwaps = await fetchHistorical(
-      swapFilePath,
       POOL_ADDRESS,
       WINDOW_DAYS,
       CHAIN
@@ -250,7 +249,7 @@ async function runTests() {
   if (REQUIRE_LIDO) {
     await asyncTest('Fetch historical Lido data', async () => {
       try {
-        const rawLido = await fetchHistoricalLido(lidoFilePath, WINDOW_DAYS);
+        const rawLido = await fetchHistoricalLido(WINDOW_DAYS);
         historicalLido = rawLido.map(rec => ({
           timestamp: Number(rec.blockTime),
           totalPooledEther: Number(rec.totalPooledEther),

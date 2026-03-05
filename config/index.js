@@ -13,7 +13,7 @@ export { address, chainlinkEthUsdFeed, lidoAddress } from './addresses.js';
 export { rpcUrl, wsUrl, uniswapSubgraphUrl, lidoSubgraphUrl, BLUE_API_URL } from './urls.js';
 
 // Historical data config
-export { fetchParams, fields, blockFields } from './historical.js';
+export { blockFields } from './historical.js';
 
 // TokenService class (unified token metadata and contracts)
 export { TokenService } from '../services/TokenService.js';

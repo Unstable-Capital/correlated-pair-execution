@@ -8,29 +8,13 @@
  * No Anvil fork required.
  */
 
-import fs from 'fs';
-import os from 'os';
-import path from 'path';
 import assert from 'assert';
 import { fetchHistoricalLido } from '../../../services/fetchHistoricalLido.js';
-
-// Create temp directory for test output
-const TEST_DIR = path.join(os.tmpdir(), 'lido-test-' + Date.now());
-const TEST_FILE = path.join(TEST_DIR, 'lido-test.ndjson');
 
 async function runTests() {
   console.log('\n========================================');
   console.log('  fetchHistoricalLido Integration Tests');
   console.log('========================================\n');
-
-  // Create temp directory
-  try {
-    fs.mkdirSync(TEST_DIR, { recursive: true });
-    console.log(`Test output directory: ${TEST_DIR}\n`);
-  } catch (err) {
-    console.error('Failed to create test directory:', err);
-    process.exit(1);
-  }
 
   let passed = 0;
   let failed = 0;
@@ -38,8 +22,7 @@ async function runTests() {
   // Test 1: Fetch 1 day of Lido data
   console.log('Test 1: Fetch 1 day of Lido data');
   try {
-    const outFile = path.join(TEST_DIR, 'lido-1day.ndjson');
-    const records = await fetchHistoricalLido(outFile, 1);
+    const records = await fetchHistoricalLido(1);
 
     assert.ok(Array.isArray(records), 'Should return an array');
     assert.ok(records.length > 0, 'Should return at least one record');
@@ -51,23 +34,8 @@ async function runTests() {
     assert.ok(first.totalShares, 'Record should have totalShares');
     assert.ok(first.transactionHash, 'Record should have transactionHash');
 
-    // Note: File writing is async in fetchHistoricalLido (stream.end callback)
-    // The function returns records before file write completes, so wait briefly
-    await new Promise(resolve => setTimeout(resolve, 100));
-
-    // Verify file was written
-    assert.ok(fs.existsSync(outFile), 'Output file should exist');
-    const fileContent = fs.readFileSync(outFile, 'utf8');
-    const lines = fileContent.trim().split('\n');
-    assert.ok(lines.length > 0, 'File should have content');
-
-    // Verify NDJSON format
-    const parsed = JSON.parse(lines[0]);
-    assert.ok(parsed.blockTime, 'Parsed line should have blockTime');
-
     console.log(`  ✓ Fetched ${records.length} records`);
     console.log(`    First record: blockTime=${first.blockTime}, totalPooledEther=${first.totalPooledEther}`);
-    console.log(`    File written: ${lines.length} lines`);
     passed++;
   } catch (err) {
     console.error(`  ✗ Failed: ${err.message}`);
@@ -77,8 +45,7 @@ async function runTests() {
   // Test 2: Verify data is sorted by blockTime
   console.log('\nTest 2: Verify data is sorted by blockTime');
   try {
-    const outFile = path.join(TEST_DIR, 'lido-sorted.ndjson');
-    const records = await fetchHistoricalLido(outFile, 1);
+    const records = await fetchHistoricalLido(1);
 
     let sorted = true;
     for (let i = 1; i < records.length; i++) {
@@ -100,8 +67,7 @@ async function runTests() {
   console.log('\nTest 3: Verify blockTime is within expected range');
   try {
     const timeWindowDays = 1;
-    const outFile = path.join(TEST_DIR, 'lido-range.ndjson');
-    const records = await fetchHistoricalLido(outFile, timeWindowDays);
+    const records = await fetchHistoricalLido(timeWindowDays);
 
     const now = Math.floor(Date.now() / 1000);
     const threshold = now - timeWindowDays * 24 * 3600;
@@ -126,8 +92,7 @@ async function runTests() {
   // Test 4: Calculate Lido price from records
   console.log('\nTest 4: Calculate Lido price from records');
   try {
-    const outFile = path.join(TEST_DIR, 'lido-price.ndjson');
-    const records = await fetchHistoricalLido(outFile, 1);
+    const records = await fetchHistoricalLido(1);
 
     // Lido price = totalShares / totalPooledEther
     const latestRecord = records[records.length - 1];
@@ -148,9 +113,8 @@ async function runTests() {
   // Test 5: Handle small time window (might return few records)
   console.log('\nTest 5: Handle very small time window (0.01 days = ~15 min)');
   try {
-    const outFile = path.join(TEST_DIR, 'lido-small.ndjson');
     // Note: This might return 0 records if no Lido transfers in last 15 min
-    const records = await fetchHistoricalLido(outFile, 0.01);
+    const records = await fetchHistoricalLido(0.01);
 
     assert.ok(Array.isArray(records), 'Should return an array');
     console.log(`  ✓ Query completed`);
@@ -165,14 +129,6 @@ async function runTests() {
       console.error(`  ✗ Failed: ${err.message}`);
       failed++;
     }
-  }
-
-  // Cleanup
-  try {
-    fs.rmSync(TEST_DIR, { recursive: true, force: true });
-    console.log(`\nCleaned up test directory: ${TEST_DIR}`);
-  } catch (err) {
-    console.warn(`Warning: Failed to clean up test directory: ${err.message}`);
   }
 
   // Summary

@@ -710,7 +710,6 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
         const startBlock = currentBlock - cfg.windowBlocks;
         console.log(`[Main] Fetching historical swaps from block ${startBlock} to ${currentBlock} (${cfg.windowBlocks} blocks)...`);
         historicalSwaps = await fetchHistoricalByBlock(
-          cfg.swapFilePath,
           cfg.poolAddress,
           cfg.windowBlocks,
           cfg.chain,
@@ -719,7 +718,6 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       } else {
         // For time-based strategy, fetch by time window
         historicalSwaps = await fetchHistorical(
-          cfg.swapFilePath,
           cfg.poolAddress,
           cfg.timeWindowDays,
           cfg.chain,
@@ -752,7 +750,7 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       }
       try {
         const lidoWindowDays = lidoWindowSecs ? Math.ceil(lidoWindowSecs / 86400) : cfg.timeWindowDays;
-        const rawLido = await fetchHistoricalLido(LIDO_FILE, lidoWindowDays);
+        const rawLido = await fetchHistoricalLido(lidoWindowDays);
         historicalLido = rawLido.map(rec => ({
           blockNumber:      Number(rec.block),
           timestamp:        Number(rec.blockTime),

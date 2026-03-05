@@ -1,151 +1,13 @@
-import fs from 'fs';
 import { uniswapSubgraphUrl } from '../config/urls.js';
-import { fetchParams, fields, blockFields } from '../config/historical.js';
-import { request, gql } from "graphql-request";
-import { retry } from './retry.js';
+import { chainId, avgBlockTimeMs } from '../config/chains.js';
+import { ensureSwapsCached, readCachedSwaps } from './rawDataCache/swapCache.js';
+import { getIndexerBlock } from './rawDataCache/cursorFetch.js';
+
+// Chain name → numeric chain ID
+const chainIds = { base: chainId.base, mainnet: chainId.ethereum, arbitrum: chainId.arbitrum };
 
 /**
- * Fetches a single page of swaps from The Graph,
- * filtering for swaps with timestamp >= timestampGte.
- */
-async function fetchSwaps(skip, first, timestampGte, poolAddress, chain) {
-  try {
-    const query = gql`
-      query swaps(
-        $first: Int!,
-        $skip: Int!,
-        $pool: String!,
-        $timestampGte: Int!
-      ) {
-        swaps(
-          first: $first,
-          skip: $skip,
-          orderBy: timestamp,
-          orderDirection: asc,
-          where: { pool: $pool, timestamp_gte: $timestampGte }
-        ) {
-          ${fields.join("\n        ")}
-        }
-      }
-    `;
-    // Pool address must be lower case for subgraph to recognize
-    const vars = { first, skip, pool: poolAddress.toLowerCase(), timestampGte };
-    const { swaps } = await request(uniswapSubgraphUrl[chain], query, vars);
-    return swaps;
-  } catch (err) {
-    console.error(`[FetchHistorical] Failed to fetch swaps (usually because we fetched all available data and should break out the loop)`);
-    throw err;
-  }
-}
-
-/**
- * Multi-threaded historical fetcher.
- * Spawns N workers that pull in pages until exhaustion.
- * After all workers complete, sorts by timestamp and writes NDJSON to file.
- *
- * @param {string} filePath Output file path (NDJSON—one JSON object per line)
- */
-export async function fetchHistorical(filePath, poolAddress, timeWindowDays, chain) {
-  const { first, threads } = fetchParams;
-  const now = Math.floor(Date.now() / 1000);
-  const timestampGte = now - timeWindowDays * 24 * 3600;
-
-  console.log(
-    `[FetchHistorical] Backfilling swaps from ${timeWindowDays} days ago ` +
-      `(timestamp >= ${timestampGte}) with ${threads} workers`
-  );
-
-  // Shared state for workers
-  let skip = 0;
-  const allSwaps = [];
-
-  async function worker(workerId) {
-    while (true) {
-      const mySkip = skip;
-      skip += first;
-      console.log(`[FetchHistorical] Worker ${workerId} fetching skip=${mySkip}`);
-      try {
-        // Retry fetch on transient/network errors. If retries exhausted, propagate by breaking out.
-        const batch = await retry(
-          () => fetchSwaps(mySkip, first, timestampGte, poolAddress, chain),
-          {
-            retries: 3, delayMs: 500, factor: 2,
-            label: `[FetchHistorical] Worker ${workerId} skip=${mySkip}`
-          }
-        ); // `retry` throws error if # of attempts exceeded
-
-        // Stop this worker when there is no more data
-        if (!batch || batch.length === 0) {
-          console.log(`[FetchHistorical] Worker ${workerId} reached end at skip=${mySkip}`);
-          break;
-        }
-
-        allSwaps.push(...batch);
-      } catch (err) {
-        // If fetch failed 3 times, throw the error upwards
-        console.error(`[FetchHistorical] Worker ${workerId} failed to fetch swaps`);
-        throw err;
-      }
-    }
-    console.log(`[FetchHistorical] Worker ${workerId} done`);
-  }
-
-  // Launch and await all workers
-  await Promise.all(Array.from({ length: threads }, (_, i) => worker(i + 1)));
-
-  // Sort by timestamp ascending
-  allSwaps.sort((a, b) => a.timestamp - b.timestamp);
-
-  // Write NDJSON: one JSON object per line
-  const stream = fs.createWriteStream(filePath, { flags: "w", encoding: "utf8" });
-  for (const swap of allSwaps) {
-    stream.write(JSON.stringify(swap) + "\n");
-  }
-  stream.end(() => {
-    console.log(
-      `[FetchHistorical] Fetched total ${allSwaps.length} swaps; data written (NDJSON) to ${filePath}`
-    );
-  });
-
-  return allSwaps;
-}
-
-/**
- * Fetches a single page of swaps from The Graph,
- * filtering for swaps with blockNumber >= blockGte.
- * Includes blockNumber and logIndex for proper ordering.
- */
-async function fetchSwapsByBlock(skip, first, blockGte, poolAddress, chain) {
-  try {
-    const query = gql`
-      query swaps(
-        $first: Int!,
-        $skip: Int!,
-        $pool: String!,
-        $blockGte: Int!
-      ) {
-        swaps(
-          first: $first,
-          skip: $skip,
-          orderBy: timestamp,
-          orderDirection: asc,
-          where: { pool: $pool, transaction_: { blockNumber_gte: $blockGte } }
-        ) {
-          ${blockFields.join("\n        ")}
-        }
-      }
-    `;
-    const vars = { first, skip, pool: poolAddress.toLowerCase(), blockGte };
-    const { swaps } = await request(uniswapSubgraphUrl[chain], query, vars);
-    return swaps;
-  } catch (err) {
-    console.error(`[FetchHistoricalByBlock] Failed to fetch swaps`);
-    throw err;
-  }
-}
-
-/**
- * Normalize a swap from block-based query.
+ * Normalize a swap from block-based query (cache stores raw subgraph format).
  * Flattens transaction.blockNumber to blockNumber.
  * @param {Object} swap - Raw swap from The Graph
  * @returns {Object} - Normalized swap
@@ -154,93 +16,88 @@ function normalizeBlockSwap(swap) {
   const { transaction, ...rest } = swap;
   return {
     ...rest,
-    blockNumber: Number(transaction?.blockNumber),
+    blockNumber: Number(transaction?.blockNumber ?? swap.blockNumber),
     logIndex: Number(swap.logIndex),
   };
 }
 
 /**
- * Multi-threaded historical fetcher using block range.
- * Fetches swaps from blockGte onwards, sorted by blockNumber then logIndex.
+ * Multi-threaded historical fetcher using time window.
+ * Uses persistent raw_data/ cache for incremental fetching.
+ * Returns data in memory — does NOT write to per-run files.
  *
- * @param {string} filePath - Output file path (NDJSON)
+ * @param {string} poolAddress Uniswap pool address
+ * @param {number} timeWindowDays Number of days to look back
+ * @param {string} chain Chain name (e.g., 'base', 'mainnet')
+ * @returns {Promise<Array>} Fetched and sorted swaps
+ */
+export async function fetchHistorical(poolAddress, timeWindowDays, chain) {
+  console.log(
+    `[FetchHistorical] Backfilling swaps from ${timeWindowDays} days ago via cache`
+  );
+
+  // Convert time to blocks with 1.2x buffer
+  const numericId = chainIds[chain];
+  const blockTimeMs = avgBlockTimeMs[numericId];
+  if (!blockTimeMs) throw new Error(`No block time for chain ${chain}`);
+  const windowBlocks = Math.ceil(timeWindowDays * 86400 * 1000 / blockTimeMs * 1.2);
+  const indexerBlock = await getIndexerBlock(uniswapSubgraphUrl[chain]);
+  const blockGte = indexerBlock - windowBlocks;
+
+  await ensureSwapsCached(chain, poolAddress, blockGte, indexerBlock, indexerBlock);
+  const rawRecords = await readCachedSwaps(chain, poolAddress, blockGte, indexerBlock);
+
+  // Precise timestamp filter (cache may have extra records from block buffer)
+  const timestampGte = Math.floor(Date.now() / 1000) - timeWindowDays * 86400;
+  const filtered = rawRecords
+    .filter(r => Number(r.timestamp) >= timestampGte)
+    .map(r => {
+      const { transaction, logIndex, ...rest } = r;
+      return rest;
+    });
+  filtered.sort((a, b) => Number(a.timestamp) - Number(b.timestamp));
+
+  console.log(
+    `[FetchHistorical] Fetched total ${filtered.length} swaps`
+  );
+
+  return filtered;
+}
+
+/**
+ * Historical fetcher using block range.
+ * Uses persistent raw_data/ cache for incremental fetching.
+ * Returns data in memory — does NOT write to per-run files.
+ *
  * @param {string} poolAddress - Uniswap pool address
  * @param {number} windowBlocks - Number of blocks to look back
  * @param {string} chain - Chain name (e.g., 'base', 'mainnet')
  * @param {number} currentBlock - Current block number
  * @returns {Promise<Array>} - Fetched and sorted swaps
  */
-export async function fetchHistoricalByBlock(filePath, poolAddress, windowBlocks, chain, currentBlock) {
-  const { first, threads } = fetchParams;
+export async function fetchHistoricalByBlock(poolAddress, windowBlocks, chain, currentBlock) {
   const blockGte = currentBlock - windowBlocks;
 
   console.log(
     `[FetchHistoricalByBlock] Backfilling swaps from block ${blockGte} ` +
-      `(${windowBlocks} blocks ago) with ${threads} workers`
+      `(${windowBlocks} blocks ago) via cache`
   );
 
-  // Shared state for workers
-  let skip = 0;
-  const allSwaps = [];
+  await ensureSwapsCached(chain, poolAddress, blockGte, currentBlock);
+  const rawRecords = await readCachedSwaps(chain, poolAddress, blockGte, currentBlock);
 
-  async function worker(workerId) {
-    while (true) {
-      const mySkip = skip;
-      skip += first;
-      console.log(`[FetchHistoricalByBlock] Worker ${workerId} fetching skip=${mySkip}`);
-      try {
-        const batch = await retry(
-          () => fetchSwapsByBlock(mySkip, first, blockGte, poolAddress, chain),
-          {
-            retries: 3, delayMs: 500, factor: 2,
-            label: `[FetchHistoricalByBlock] Worker ${workerId} skip=${mySkip}`
-          }
-        );
+  // Normalize (flatten transaction.blockNumber)
+  const normalizedSwaps = rawRecords.map(normalizeBlockSwap);
 
-        if (!batch || batch.length === 0) {
-          console.log(`[FetchHistoricalByBlock] Worker ${workerId} reached end at skip=${mySkip}`);
-          break;
-        }
-
-        allSwaps.push(...batch);
-      } catch (err) {
-        console.error(`[FetchHistoricalByBlock] Worker ${workerId} failed to fetch swaps`);
-        throw err;
-      }
-    }
-    console.log(`[FetchHistoricalByBlock] Worker ${workerId} done`);
-  }
-
-  // Launch and await all workers
-  await Promise.all(Array.from({ length: threads }, (_, i) => worker(i + 1)));
-
-  // Normalize swaps (flatten transaction.blockNumber)
-  const normalizedSwaps = allSwaps.map(normalizeBlockSwap);
-
-  // Sort by blockNumber ascending, then logIndex ascending (last swap in block = highest logIndex)
+  // Sort by blockNumber ascending, then logIndex ascending
   normalizedSwaps.sort((a, b) => {
-    if (a.blockNumber !== b.blockNumber) {
-      return a.blockNumber - b.blockNumber;
-    }
+    if (a.blockNumber !== b.blockNumber) return a.blockNumber - b.blockNumber;
     return a.logIndex - b.logIndex;
   });
 
-  // Write NDJSON and wait for stream to finish
-  await new Promise((resolve, reject) => {
-    const stream = fs.createWriteStream(filePath, { flags: "w", encoding: "utf8" });
-    stream.on("error", reject);
-    stream.on("finish", () => {
-      console.log(
-        `[FetchHistoricalByBlock] Fetched total ${normalizedSwaps.length} swaps; data written (NDJSON) to ${filePath}`
-      );
-      resolve();
-    });
-    for (const swap of normalizedSwaps) {
-      stream.write(JSON.stringify(swap) + "\n");
-    }
-    stream.end();
-  });
+  console.log(
+    `[FetchHistoricalByBlock] Fetched total ${normalizedSwaps.length} swaps`
+  );
 
   return normalizedSwaps;
 }
-

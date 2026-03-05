@@ -453,7 +453,6 @@ async function main() {
     const swapFilePath = join(tempDir, 'swaps.ndjson');
 
     const historicalSwaps = await fetchHistoricalByBlock(
-      swapFilePath,
       CONFIG.poolAddress,
       CONFIG.windowBlocks,
       CONFIG.chain,

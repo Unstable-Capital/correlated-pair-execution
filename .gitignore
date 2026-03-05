@@ -13,6 +13,7 @@
 node_modules/
 20*/
 latest_*
+raw_data/
 
 # Foundry
 lib/

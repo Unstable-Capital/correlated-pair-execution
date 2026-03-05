@@ -13,7 +13,6 @@
 
 import 'dotenv/config';
 import assert from 'assert';
-import fs from 'fs';
 import { fetchHistoricalByBlock } from '../../services/fetchHistorical.js';
 import { JsonRpcProvider } from 'ethers';
 import { rpcUrl } from '../../config/urls.js';
@@ -56,9 +55,6 @@ async function runTests() {
   const startBlock = currentBlock - WINDOW_BLOCKS;
   console.log(`Fetching from block ${startBlock} to ${currentBlock}\n`);
 
-  // Create temp file
-  const tempFile = `/tmp/test_fetch_by_block_${Date.now()}.ndjson`;
-
   try {
     // Fetch historical data
     console.log('-'.repeat(60));
@@ -66,7 +62,6 @@ async function runTests() {
     console.log('-'.repeat(60));
 
     const swaps = await fetchHistoricalByBlock(
-      tempFile,
       POOL_ADDRESS,
       WINDOW_BLOCKS,
       CHAIN,
@@ -143,23 +138,6 @@ async function runTests() {
       }
     })) passed++; else failed++;
 
-    if (test('NDJSON file was written correctly', () => {
-      const content = fs.readFileSync(tempFile, 'utf8');
-      const lines = content.trim().split('\n').filter(l => l);
-
-      assert.strictEqual(lines.length, swaps.length,
-        `File has ${lines.length} lines, expected ${swaps.length}`);
-
-      // Verify first and last lines are valid JSON
-      const firstParsed = JSON.parse(lines[0]);
-      const lastParsed = JSON.parse(lines[lines.length - 1]);
-
-      assert.ok(firstParsed.blockNumber !== undefined);
-      assert.ok(lastParsed.blockNumber !== undefined);
-
-      console.log(`  File has ${lines.length} valid NDJSON lines`);
-    })) passed++; else failed++;
-
     // ========== Statistics ==========
     console.log('\n' + '-'.repeat(60));
     console.log('Statistics');
@@ -202,13 +180,7 @@ async function runTests() {
     }
 
   } finally {
-    // Cleanup
-    try {
-      fs.unlinkSync(tempFile);
-    } catch (err) {
-      // Non-critical: temp cleanup failure shouldn't fail tests
-      console.warn('[Cleanup] Failed to remove temp file:', err.message);
-    }
+    // No file cleanup needed — fetch functions no longer write to per-run files
   }
 
   // ========== Summary ==========

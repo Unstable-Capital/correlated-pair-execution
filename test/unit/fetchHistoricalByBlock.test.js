@@ -180,11 +180,12 @@ describe('blockFields configuration', () => {
     assert.ok(blockFields.includes('sqrtPriceX96'), 'Should include sqrtPriceX96');
   });
 
-  it('differs from time-based fields', async () => {
-    const { fields, blockFields } = await import('../../config/historical.js');
+  it('includes block-specific fields beyond base swap fields', async () => {
+    const { blockFields } = await import('../../config/historical.js');
 
-    // blockFields should have additional fields
-    assert.ok(blockFields.length > fields.length, 'blockFields should have more fields');
-    assert.ok(!fields.includes('logIndex'), 'time-based fields should not include logIndex');
+    // blockFields should include logIndex and transaction.blockNumber beyond base swap fields
+    assert.ok(blockFields.includes('logIndex'), 'Should include logIndex');
+    assert.ok(blockFields.includes('transaction { blockNumber }'), 'Should include transaction { blockNumber }');
+    assert.ok(blockFields.length >= 9, 'Should have at least 9 fields');
   });
 });
