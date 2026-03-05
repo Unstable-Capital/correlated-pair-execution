@@ -340,6 +340,9 @@ export class DataCollectionExecutor extends EventEmitter {
         fetchDurationMs: r.fetchDurationMs ?? null,
       }));
     }
+    if (quoteResult?.failedAdapters && quoteResult.failedAdapters.length > 0) {
+      record.failedAdapters = quoteResult.failedAdapters;
+    }
     return record;
   }
 
@@ -896,7 +899,9 @@ export class DataCollectionExecutor extends EventEmitter {
         return quoteRecord;
       } catch (err) {
         console.error(`[DCExecutor] Quote fetch failed (${quoteLabel}):`, err.message);
-        const errorRecord = this._buildQuoteRecord(base, null, null, currentMidPrice, err.message);
+        // Pass failedAdapters from the error (if available) so per-adapter errors are logged
+        const errorResult = err.failedAdapters ? { failedAdapters: err.failedAdapters } : null;
+        const errorRecord = this._buildQuoteRecord(base, errorResult, null, currentMidPrice, err.message);
         if (entry.logger) {
           entry.logger.log({ type: 'quote', ...errorRecord });
         }

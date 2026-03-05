@@ -30,6 +30,7 @@ export async function raceToThreshold(entries, threshold, options = {}) {
   const effectiveThreshold = Math.min(threshold, entries.length);
 
   const results = [];
+  const failures = [];
   const settled = new Set();
   let resolved = false;
   let resolveMain;
@@ -38,9 +39,6 @@ export async function raceToThreshold(entries, threshold, options = {}) {
     resolveMain = resolve;
   });
 
-  // Track late promises for fire-and-forget with callbacks
-  const latePromiseResolvers = [];
-
   entries.forEach(({ adapter, promise }, index) => {
     promise
       .then(result => {
@@ -48,14 +46,18 @@ export async function raceToThreshold(entries, threshold, options = {}) {
 
         if (resolved) {
           // This is a late result - fire callback
-          if (result !== null && onLateResult) {
+          if (result !== null && !result._failed && onLateResult) {
             onLateResult({ adapter, result, index });
+          } else if (result?._failed) {
+            failures.push({ adapter, result, index });
           }
           return;
         }
 
-        if (result !== null) {
+        if (result !== null && !result._failed) {
           results.push({ adapter, result, index, arrivedAt: results.length });
+        } else if (result?._failed) {
+          failures.push({ adapter, result, index });
         }
 
         // Check if threshold met
@@ -63,6 +65,7 @@ export async function raceToThreshold(entries, threshold, options = {}) {
           resolved = true;
           resolveMain({
             ranked: results,
+            failures,
             pendingIndices: entries
               .map((_, i) => i)
               .filter(i => !settled.has(i)),
@@ -73,6 +76,7 @@ export async function raceToThreshold(entries, threshold, options = {}) {
           resolved = true;
           resolveMain({
             ranked: results,
+            failures,
             pendingIndices: [],
           });
         }
@@ -93,6 +97,7 @@ export async function raceToThreshold(entries, threshold, options = {}) {
           resolved = true;
           resolveMain({
             ranked: results,
+            failures,
             pendingIndices: [],
           });
         }
@@ -101,7 +106,7 @@ export async function raceToThreshold(entries, threshold, options = {}) {
 
   // Handle edge case: no entries
   if (entries.length === 0) {
-    return { ranked: [], pendingIndices: [] };
+    return { ranked: [], failures: [], pendingIndices: [] };
   }
 
   return mainPromise;

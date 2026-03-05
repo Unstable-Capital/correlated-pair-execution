@@ -543,7 +543,7 @@ export async function getComparedQuotes({
         console.warn(`[Quote] Failed to get quote from ${adapter.name}:`, error.message);
       }
       logFetchFail(logName, totalDuration, error.message, quoteStart);
-      return null;
+      return { _failed: true, protocol: adapter.name, error: error.message, fetchDurationMs: totalDuration };
     }
   };
 
@@ -568,11 +568,11 @@ export async function getComparedQuotes({
 
   // Race to threshold - return early when minQuotes successful quotes received
   const effectiveMinQuotes = minQuotes ?? MIN_QUOTES_THRESHOLD;
-  const { ranked, pendingIndices } = await raceToThreshold(
+  const { ranked, failures: raceFailures, pendingIndices } = await raceToThreshold(
     quoteEntries,
     Math.min(effectiveMinQuotes, allowedAdapters.length),
     {
-      onLateResult: ({ adapter, result }) => {
+      onLateResult: ({ result }) => {
         // Fire-and-forget: process late quote and log comparison
         if (result && result.amountReturned > 0n) {
           // Calculate net value for comparison
@@ -582,9 +582,6 @@ export async function getComparedQuotes({
             logLateQuote(result, rankedQuotes, meta);
           }
         }
-      },
-      onLateError: ({ adapter, error }) => {
-        // Late error already logged by fetchAdapterQuote
       },
     }
   );
@@ -599,8 +596,17 @@ export async function getComparedQuotes({
     throw new Error(`[Quote] No aggregator quotes meet minimum target price ${targetPrice.toFixed(10)}. Aborting trade - will retry in next execution loop.`);
   }
 
+  // Collect per-adapter failure info for diagnostics (used in both error and success paths)
+  const failedAdapters = raceFailures.map(f => ({
+    adapter: f.result.protocol,
+    error: f.result.error,
+    fetchDurationMs: f.result.fetchDurationMs,
+  }));
+
   if (validQuotes.length === 0) {
-    throw new Error('No valid quotes received from any adapter');
+    const err = new Error('No valid quotes received from any adapter');
+    err.failedAdapters = failedAdapters;
+    throw err;
   }
 
   // Resolve gas price and ETH/USD price for net-of-gas ranking (deferred until after quote fetching).
@@ -676,6 +682,7 @@ export async function getComparedQuotes({
 
   return {
     quotes: validQuotes,
+    failedAdapters,
     gasPrice,
     nativeTokenPriceUsd,
     amountInUsd,
