@@ -103,7 +103,14 @@ export class SignalExecutor {
           thresholds.currentValue
         );
       }
-      logMilestone('SIGNAL_DETERMINED', { signal });
+      logMilestone('SIGNAL_DETERMINED', {
+        signal,
+        bpsFromMean: thresholds.mu > 0
+          ? ((thresholds.currentValue - thresholds.mu) / thresholds.mu) * 10000
+          : null,
+        currentValue: thresholds.currentValue,
+        meanPrice: thresholds.mu,
+      });
 
       // Step 4: Get position data (uses lower-level caches in TokenService and providers)
       const positionData = await this.getPositionData(config);
