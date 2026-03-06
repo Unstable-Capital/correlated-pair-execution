@@ -390,7 +390,11 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
       const pct = this._normalCdf(currentValueZ) * 100;
       currentValuePercentile = Math.min(Math.max(pct, 0), 100);
     } else {
-      console.warn('[MeanStrategy] sigma is zero, defaulting percentile to 50');
+      const key = `${params.signalBps ?? 'default'}`;
+      if (!this._sigmaZeroWarned.has(key)) {
+        this._sigmaZeroWarned.add(key);
+        console.warn(`[MeanStrategy] sigma is zero (signalBps=${key}), defaulting percentile to 50`);
+      }
     }
 
     return {
