@@ -140,7 +140,7 @@ export class DataCollectionExecutor extends EventEmitter {
     // Global lowest BPS from dcBpsValues (zone gate for in-threshold sampling)
     this._lowestBps = Math.min(...this.dcBpsValues);
 
-    this.paused = true;
+    this.paused = config.manualSignal ?? false;
     this.cycleCount = 0;
     this.swapSubscription = null;
     this._legendWrittenFor = new Set(); // Track which loggers have had legend written
@@ -162,7 +162,7 @@ export class DataCollectionExecutor extends EventEmitter {
     console.log(
       `[DCExecutor] Initializing: pool=${this.poolAddress}, ` +
       `windowBlocks=[${this.dcWindowBlocks}], bps=[${this.dcBpsValues}], ` +
-      `fetchQuotes=${this.dcFetchQuotes}, debounce=${debounceSecs}s, paused=true (use 'resume' to start)`
+      `fetchQuotes=${this.dcFetchQuotes}, debounce=${debounceSecs}s${this.paused ? ', paused=true (use \'resume\' to start)' : ''}`
     );
 
     // Initialize Lido if required
