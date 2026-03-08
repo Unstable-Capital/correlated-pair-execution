@@ -18,6 +18,9 @@ raw_data/
 # Foundry
 lib/
 
+# Discovery output
+discovery/snapshots/
+
 # WASM build artifacts
 wasm/compute-stats/target/
 wasm/compute-stats/pkg/
