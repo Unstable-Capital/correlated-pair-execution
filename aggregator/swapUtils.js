@@ -649,6 +649,11 @@ export async function getComparedQuotes({
   // Sort by net value (descending)
   sortQuotesByNetValue(validQuotes);
 
+  // Mark the winning adapter as selected
+  if (validQuotes.length > 0) {
+    logStructured('QUOTE', { adapter: validQuotes[0].protocol, selected: true });
+  }
+
   // Store sorted quotes for late arrival comparison
   rankedQuotes.push(...validQuotes);
 

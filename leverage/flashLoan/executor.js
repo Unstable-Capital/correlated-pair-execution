@@ -15,10 +15,77 @@ import { getOptimizedQuote, getContractSwapParams, encodeMorphoMarketParams } fr
 import { flashLoanExecutorAbi, getGasLimit } from '../../config/index.js';
 import { logMilestone, logQuoteFetchComplete, logStructured } from '../../services/logger.js';
 import { buildGasFeeOverrides } from '../../services/utils.js';
+import { actionToSwapDirection, TradeDirection } from '../../services/swap/swapConstants.js';
 
 // Gas buffer percentage (50% extra to account for flash loan complexity and varying swap routes)
 // Only used when gas estimation is enabled
 const GAS_BUFFER_PERCENT = 50;
+
+// Contract interface for parsing receipt logs (singleton, created lazily)
+let _contractInterface = null;
+function getContractInterface() {
+  if (!_contractInterface) {
+    _contractInterface = new ethers.Interface(flashLoanExecutorAbi);
+  }
+  return _contractInterface;
+}
+
+/**
+ * Parse settled swap amounts from LeverageExecuted / DeleverageExecuted events in receipt.
+ * Returns { settledAmountIn, settledAmountOut, settledPrice } or {} if parsing fails.
+ *
+ * @param {Object} receipt - ethers TransactionReceipt
+ * @param {Object} opts - { swapMeta, debtToken, collateralToken, contributionAmount }
+ */
+function parseSettledFromReceipt(receipt, opts = {}) {
+  try {
+    const iface = getContractInterface();
+    const { swapMeta } = opts;
+    const direction = swapMeta?.swapDirection ?? actionToSwapDirection(swapMeta?.action);
+
+    for (const log of receipt.logs) {
+      let parsed;
+      try { parsed = iface.parseLog({ topics: log.topics, data: log.data }); } catch { continue; }
+      if (!parsed) continue;
+
+      let amountIn, amountOut;
+
+      if (parsed.name === 'LeverageExecuted') {
+        // swapInput = flashLoanAmount + debtContribution
+        // swapOutput = collateralDeposited - collateralContribution
+        amountIn = (BigInt(parsed.args.flashLoanAmount) + BigInt(parsed.args.debtContribution)).toString();
+        amountOut = (BigInt(parsed.args.collateralDeposited) - BigInt(parsed.args.collateralContribution)).toString();
+      } else if (parsed.name === 'DeleverageExecuted') {
+        // Deleverage: swaps collateral → debt
+        // swapInput = collateralWithdrawn (+ collateral contribution if scenario E, passed via opts)
+        // swapOutput = returnedToUser + debtRepaid (- debt contribution if scenario D, passed via opts)
+        const collateralContrib = opts.collateralContribution ?? '0';
+        const debtContrib = opts.debtContribution ?? '0';
+        amountIn = (BigInt(parsed.args.collateralWithdrawn) + BigInt(collateralContrib)).toString();
+        amountOut = (BigInt(parsed.args.returnedToUser) + BigInt(parsed.args.debtRepaid) - BigInt(debtContrib)).toString();
+      } else {
+        continue;
+      }
+
+      // Compute settled price in token1/token0 terms
+      let settledPrice = null;
+      if (direction && swapMeta?.fromDecimals != null && swapMeta?.toDecimals != null) {
+        const fromAmt = Number(ethers.formatUnits(amountIn, Number(swapMeta.fromDecimals)));
+        const toAmt = Number(ethers.formatUnits(amountOut, Number(swapMeta.toDecimals)));
+        if (fromAmt > 0 && toAmt > 0) {
+          settledPrice = direction === TradeDirection.TOKEN0_TO_TOKEN1
+            ? toAmt / fromAmt
+            : fromAmt / toAmt;
+        }
+      }
+
+      return { settledAmountIn: amountIn, settledAmountOut: amountOut, settledPrice };
+    }
+  } catch (_) {
+    // best-effort, never block tx confirmation
+  }
+  return {};
+}
 
 /**
  * Await tx confirmation and emit TX_CONFIRMED / TX_FAILED structured events.
@@ -26,11 +93,16 @@ const GAS_BUFFER_PERCENT = 50;
  * the actual send timestamp with decoded fields.
  * @param {Object} tx - ethers TransactionResponse
  * @param {Object} metadata - Additional fields (e.g., { operation })
+ * @param {Function} [enrichFn] - Optional (receipt) => additionalFields callback
  * @returns {Promise<Object>} receipt
  */
-async function awaitTxWithLog(tx, metadata) {
+async function awaitTxWithLog(tx, metadata, enrichFn = null) {
   try {
     const receipt = await tx.wait();
+    let enriched = {};
+    if (enrichFn) {
+      try { enriched = enrichFn(receipt) || {}; } catch (_) {}
+    }
     logStructured('TX_CONFIRMED', {
       txHash: tx.hash,
       confirmedBlock: receipt.blockNumber,
@@ -38,6 +110,7 @@ async function awaitTxWithLog(tx, metadata) {
       effectiveGasPrice: receipt.effectiveGasPrice?.toString(),
       status: receipt.status,
       ...metadata,
+      ...enriched,
     });
     return receipt;
   } catch (err) {
@@ -318,7 +391,8 @@ export class FlashLoanExecutor {
     }
 
     console.log(`[FlashLoan Executor] Transaction sent: ${tx.hash}`);
-    const receipt = await awaitTxWithLog(tx, { operation: 'leverage' });
+    const receipt = await awaitTxWithLog(tx, { operation: 'leverage' }, (r) =>
+      parseSettledFromReceipt(r, { swapMeta, debtToken, collateralToken }));
     logMilestone(`TX_CONFIRMED (block ${receipt.blockNumber})`);
     console.log(`[FlashLoan Executor] Transaction confirmed in block ${receipt.blockNumber}`);
 
@@ -552,7 +626,12 @@ export class FlashLoanExecutor {
     }
 
     console.log(`[FlashLoan Executor] Transaction sent: ${tx.hash}`);
-    const receipt = await awaitTxWithLog(tx, { operation: 'deleverage' });
+    const receipt = await awaitTxWithLog(tx, { operation: 'deleverage' }, (r) =>
+      parseSettledFromReceipt(r, {
+        swapMeta, debtToken, collateralToken,
+        debtContribution: addContributionAfterSwap ? contributionAmount : '0',
+        collateralContribution: !addContributionAfterSwap ? contributionAmount : '0',
+      }));
     logMilestone(`TX_CONFIRMED (block ${receipt.blockNumber})`);
     console.log(`[FlashLoan Executor] Transaction confirmed in block ${receipt.blockNumber}`);
 
@@ -760,7 +839,8 @@ export class FlashLoanExecutor {
     }
 
     console.log(`[FlashLoan Executor] Transaction sent: ${tx.hash}`);
-    const receipt = await awaitTxWithLog(tx, { operation: 'withdrawAndLeverage' });
+    const receipt = await awaitTxWithLog(tx, { operation: 'withdrawAndLeverage' }, (r) =>
+      parseSettledFromReceipt(r, { swapMeta, debtToken, collateralToken }));
     logMilestone(`TX_CONFIRMED (block ${receipt.blockNumber})`);
     console.log(`[FlashLoan Executor] Transaction confirmed in block ${receipt.blockNumber}`);
 
@@ -967,7 +1047,8 @@ export class FlashLoanExecutor {
     }
 
     console.log(`[FlashLoan Executor] Transaction sent: ${tx.hash}`);
-    const receipt = await awaitTxWithLog(tx, { operation: 'deleverageAndSupply' });
+    const receipt = await awaitTxWithLog(tx, { operation: 'deleverageAndSupply' }, (r) =>
+      parseSettledFromReceipt(r, { swapMeta, debtToken, collateralToken }));
     logMilestone(`TX_CONFIRMED (block ${receipt.blockNumber})`);
     console.log(`[FlashLoan Executor] Transaction confirmed in block ${receipt.blockNumber}`);
 
