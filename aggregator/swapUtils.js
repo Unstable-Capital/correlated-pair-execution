@@ -821,12 +821,25 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
           txHash: txHash
         });
 
+        // Compute settled price in token1/token0 terms
+        let settledPrice = null;
+        if (meta.fromDecimals != null && meta.toDecimals != null && meta.swapDirection) {
+          const fromAmt = Number(ethers.formatUnits(amount, Number(meta.fromDecimals)));
+          const toAmt = Number(ethers.formatUnits(settledAmount, Number(meta.toDecimals)));
+          if (fromAmt > 0 && toAmt > 0) {
+            settledPrice = meta.swapDirection === TradeDirection.TOKEN0_TO_TOKEN1
+              ? toAmt / fromAmt    // output is token1, input is token0
+              : fromAmt / toAmt;   // output is token0, input is token1 → invert
+          }
+        }
+
         logStructured('TX_CONFIRMED', {
           txHash,
           protocol: selectedProtocol,
           settledAmount: settledAmount.toString(),
           gasUsed: gasUsed?.toString() ?? null,
           direction: meta.swapDirection ?? null,
+          settledPrice,
         });
 
         // Success! Log and return
