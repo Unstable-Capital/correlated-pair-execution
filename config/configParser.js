@@ -35,7 +35,8 @@ export const ALL_CONFIG_KEYS = [
   'quoteNetGas',
   'mode','dcBpsValues','dcWindowBlocks','dcOutputFile','dcQuoteAmountsToken0','dcQuoteAmountsToken1','dcFetchQuotes',
   'dcQuoteBlocksDefault','dcQuoteBlocksOverrides',
-  'dcSamplePeriodMinutes'
+  'dcSamplePeriodMinutes',
+  'flashLoanExecutorAddress'
 ];
 
 // Valid flash loan options
@@ -608,6 +609,14 @@ function csvToConfig(config, csvPath) {
     } else {
       config.dcSamplePeriodMinutes.push(30);
     }
+
+    // Parse flashLoanExecutorAddress (optional - defaults to '' which triggers chain-based fallback)
+    const flashLoanExecutorAddressCol = colIdx['flashLoanExecutorAddress'];
+    if (flashLoanExecutorAddressCol !== undefined && flashLoanExecutorAddressCol !== -1) {
+      config.flashLoanExecutorAddress.push(r[flashLoanExecutorAddressCol]?.trim() || '');
+    } else {
+      config.flashLoanExecutorAddress.push('');
+    }
   }
 }
 
@@ -664,6 +673,7 @@ export function parseConfig() {
     dcQuoteAmountsToken0: [], dcQuoteAmountsToken1: [], dcFetchQuotes: [],
     dcQuoteBlocksDefault: [], dcQuoteBlocksOverrides: [],
     dcSamplePeriodMinutes: [],
+    flashLoanExecutorAddress: [],
     // read config from CSV file (global)
     configCsv: false,
     configCsvPath: 'config.csv',

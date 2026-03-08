@@ -513,7 +513,7 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       console.log(`[Main] Flash loan mode: ${cfg.flashLoan}`);
 
       // Initialize flash loan executor if configured
-      const flashLoanExecutorAddress = getFlashLoanExecutorAddress(cfg.chain);
+      const flashLoanExecutorAddress = config.flashLoanExecutorAddress[i] || getFlashLoanExecutorAddress(cfg.chain);
       if (!flashLoanExecutorAddress) {
         console.error(`[Main] No FlashLoanExecutor address for chain "${cfg.chain}". ` +
           `Set FLASH_LOAN_EXECUTOR_ADDRESS_${cfg.chain.toUpperCase()} (or legacy FLASH_LOAN_EXECUTOR_ADDRESS).`);
