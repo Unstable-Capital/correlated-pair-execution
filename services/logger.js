@@ -44,7 +44,8 @@ export function logStructured(eventType, data) {
     const ctx = als.getStore();
     const logger = ctx?.structuredLogger ?? globalStructuredLogger;
     if (logger) {
-      logger.log({ t: Date.now(), event: eventType, ...data });
+      const cycle = getActiveCycle();
+      logger.log({ t: Date.now(), event: eventType, ...(cycle ? { cycleId: cycle.id } : {}), ...data });
     }
   } catch (_) {
     // best-effort, never throw
