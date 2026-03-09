@@ -18,6 +18,12 @@ import { ILendingAdapter } from './ILendingAdapter.js';
 
 const POOL_ABI = [
   'function ADDRESSES_PROVIDER() view returns (address)',
+  'function getConfiguration(address asset) view returns (uint256 data)',
+  // V3.1 eMode interface
+  'function getEModeCategoryCollateralConfig(uint8 id) view returns (uint16 ltv, uint16 liquidationThreshold, uint16 liquidationBonus)',
+  'function getEModeCategoryLabel(uint8 id) view returns (string)',
+  // V3.0 eMode fallback
+  'function getEModeCategoryData(uint8 id) view returns (uint16 ltv, uint16 liquidationThreshold, uint16 liquidationBonus, address priceSource, string label)',
 ];
 
 const ADDRESSES_PROVIDER_ABI = [
@@ -36,6 +42,14 @@ const ORACLE_ABI = [
 ];
 
 const RAY = 1e27;
+
+// Max eMode category ID to scan (10 covers all known deployments)
+const MAX_EMODE_CATEGORY = 10;
+
+// Extract eMode category from configuration bitmap (bits 168-175)
+function extractEModeCategory(configBitmap) {
+  return Number((BigInt(configBitmap) >> 168n) & 0xFFn);
+}
 
 // ─── Adapter ────────────────────────────────────────────────
 
@@ -76,13 +90,17 @@ export class AaveLendingAdapter extends ILendingAdapter {
 
     const dataProvider = new ethers.Contract(dataProviderAddr, DATA_PROVIDER_ABI, provider);
 
-    // Step 2: Enumerate all reserve tokens
+    // Step 2: Fetch eMode categories
+    const eModeCategories = await this._fetchEModeCategories(pool);
+    console.log(`[AaveAdapter] Found ${eModeCategories.size} eMode categories on ${chain}`);
+
+    // Step 3: Enumerate all reserve tokens
     const reserveTokens = await dataProvider.getAllReservesTokens();
     console.log(`[AaveAdapter] Found ${reserveTokens.length} reserve tokens`);
 
     if (reserveTokens.length === 0) return [];
 
-    // Step 3: Batch-fetch config, reserve data, and oracle prices via multicall
+    // Step 4: Batch-fetch config, reserve data, oracle prices, and config bitmap via multicall
     const calls = [];
     for (const [symbol, tokenAddress] of reserveTokens) {
       const addr = tokenAddress;
@@ -107,6 +125,13 @@ export class AaveLendingAdapter extends ILendingAdapter {
         method: 'getAssetPrice',
         args: [addr],
       });
+      calls.push({
+        name: `bitmap_${addr}`,
+        target: poolProxy,
+        abi: POOL_ABI,
+        method: 'getConfiguration',
+        args: [addr],
+      });
     }
 
     const { values, failedNames } = await multicall(provider, calls, {
@@ -118,13 +143,14 @@ export class AaveLendingAdapter extends ILendingAdapter {
       console.warn(`[AaveAdapter] ${failedNames.length} multicall failures (skipping affected tokens)`);
     }
 
-    // Step 4: Parse reserve info
+    // Step 5: Parse reserve info
     const reserves = [];
     for (const [symbol, tokenAddress] of reserveTokens) {
       const addr = tokenAddress;
       const config = values[`config_${addr}`];
       const data = values[`data_${addr}`];
       const price = values[`price_${addr}`];
+      const bitmap = values[`bitmap_${addr}`];
 
       if (!config || !data || price == null) continue;
 
@@ -151,6 +177,9 @@ export class AaveLendingAdapter extends ILendingAdapter {
       const totalSupplyUsd = totalSupply * priceUsd;
       const totalBorrowUsd = totalVariableDebt * priceUsd;
 
+      // Extract eMode category from configuration bitmap
+      const eModeCategory = bitmap != null ? extractEModeCategory(bitmap[0] ?? bitmap) : 0;
+
       reserves.push({
         symbol,
         address: addr,
@@ -167,12 +196,13 @@ export class AaveLendingAdapter extends ILendingAdapter {
         supplyApr,
         borrowApr,
         priceUsd,
+        eModeCategory,
       });
     }
 
     console.log(`[AaveAdapter] Parsed ${reserves.length} reserves with valid data`);
 
-    // Step 5: Cross-join to create all viable pairs
+    // Step 6: Cross-join to create all viable pairs
     // A can be collateral if: usageAsCollateralEnabled && ltv > 0 && isActive && !isFrozen
     // B can be borrowed if: borrowingEnabled && isActive && !isFrozen
     const markets = [];
@@ -187,6 +217,22 @@ export class AaveLendingAdapter extends ILendingAdapter {
     for (const collateral of collateralCandidates) {
       for (const loan of borrowCandidates) {
         if (collateral.address === loan.address) continue;
+
+        // Check for eMode: if both assets share a category, use eMode LTV
+        let eModeLtv = null;
+        let eModeLiquidationThreshold = null;
+        let eModeLabel = null;
+        let eModeCategoryId = null;
+
+        if (collateral.eModeCategory > 0 && collateral.eModeCategory === loan.eModeCategory) {
+          const cat = eModeCategories.get(collateral.eModeCategory);
+          if (cat) {
+            eModeLtv = Number(cat.ltv) / 10000;
+            eModeLiquidationThreshold = Number(cat.liqThreshold) / 10000;
+            eModeLabel = cat.label;
+            eModeCategoryId = collateral.eModeCategory;
+          }
+        }
 
         markets.push({
           protocol: 'aave',
@@ -204,6 +250,10 @@ export class AaveLendingAdapter extends ILendingAdapter {
           },
           ltv: collateral.ltv,
           liquidationThreshold: collateral.liquidationThreshold,
+          eModeLtv,
+          eModeLiquidationThreshold,
+          eModeLabel,
+          eModeCategoryId,
           totalSupplyUsd: collateral.totalSupplyUsd,
           totalBorrowUsd: loan.totalBorrowUsd,
           utilization: loan.totalSupplyUsd > 0 ? loan.totalBorrowUsd / loan.totalSupplyUsd : 0,
@@ -224,7 +274,38 @@ export class AaveLendingAdapter extends ILendingAdapter {
       }
     }
 
-    console.log(`[AaveAdapter] Generated ${markets.length} pair combinations (${collateralCandidates.length} collateral × ${borrowCandidates.length} borrow candidates)`);
+    const eModeCount = markets.filter((m) => m.eModeLtv != null).length;
+    console.log(`[AaveAdapter] Generated ${markets.length} pair combinations (${collateralCandidates.length} collateral × ${borrowCandidates.length} borrow), ${eModeCount} with eMode`);
     return markets;
+  }
+
+  /**
+   * Fetch eMode categories from the Pool contract.
+   * Tries V3.1 interface first (separate label + config), falls back to V3.0.
+   * @param {ethers.Contract} pool - Pool contract instance
+   * @returns {Promise<Map<number, {ltv: number, liqThreshold: number, liqBonus: number, label: string}>>}
+   */
+  async _fetchEModeCategories(pool) {
+    const categories = new Map();
+    for (let id = 1; id <= MAX_EMODE_CATEGORY; id++) {
+      try {
+        // V3.1 interface
+        const [ltv, liqThreshold, liqBonus] = await pool.getEModeCategoryCollateralConfig(id);
+        if (ltv === 0 && liqThreshold === 0) continue;
+        let label = '';
+        try { label = await pool.getEModeCategoryLabel(id); } catch { /* optional */ }
+        categories.set(id, { ltv, liqThreshold, liqBonus, label });
+      } catch {
+        // V3.0 fallback
+        try {
+          const [ltv, liqThreshold, liqBonus, , label] = await pool.getEModeCategoryData(id);
+          if (ltv === 0 && liqThreshold === 0) continue;
+          categories.set(id, { ltv, liqThreshold, liqBonus, label });
+        } catch {
+          // Category doesn't exist
+        }
+      }
+    }
+    return categories;
   }
 }

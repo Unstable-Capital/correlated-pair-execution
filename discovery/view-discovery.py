@@ -26,6 +26,9 @@ import argparse
 from pathlib import Path
 from collections import defaultdict
 
+# Minimum TVL for a DEX pool to be included in display and calculations
+MIN_POOL_TVL_USD = 10_000
+
 
 def fmt_usd(val):
     """Format USD values with appropriate suffixes."""
@@ -68,6 +71,139 @@ def fmt_liquidity(val):
     return f'{f:.6f}'
 
 
+def _parse_direction(m, token0_sym, token1_sym):
+    """Determine if a market is forward (token0→token1) or reverse (token1→token0).
+    Forward means: collateralize token0, borrow token1.
+    Returns 'fwd' or 'rev'."""
+    direction = m.get('direction', '')
+    # direction format: "WETH_collateral_wstETH_debt"
+    # If collateral symbol matches token0, it's forward
+    coll_sym = direction.split('_collateral_')[0] if '_collateral_' in direction else ''
+    if coll_sym.lower() == token0_sym.lower():
+        return 'fwd'
+    return 'rev'
+
+
+def _best_ltv_label(markets):
+    """Get the best LTV label for a set of markets in one direction.
+    Prefers eMode LTV (prefixed with 'E') if available, else normal LTV.
+    Returns string like '80%', 'E90%', or ''."""
+    best_emode = None
+    best_normal = None
+    for m in markets:
+        emode = m.get('eModeLtv')
+        normal = m.get('ltv')
+        if emode is not None and (best_emode is None or emode > best_emode):
+            best_emode = emode
+        if normal is not None and (best_normal is None or normal > best_normal):
+            best_normal = normal
+    if best_emode is not None:
+        return f'E{best_emode * 100:.0f}%'
+    if best_normal is not None:
+        return f'{best_normal * 100:.0f}%'
+    return ''
+
+
+def _build_protocol_summary(c):
+    """Build per-protocol directional summary for a correlated pair.
+
+    For pair token0/token1, each protocol can have:
+    - Forward markets (→): collateralize token0, borrow token1
+    - Reverse markets (←): collateralize token1, borrow token0
+
+    All values displayed as token0/token1 regardless of direction:
+    - →: token0_supply / token1_borrow
+    - ←: token0_borrow / token1_supply
+
+    LTV is shown per direction, with E prefix for eMode:
+    - →80% $17M/$1.4M  (normal LTV)
+    - ←E90% $17M/$1.4M (eMode LTV)
+
+    Returns:
+      proto_str: formatted Protocols column string
+      t0_supply, t0_borrow, t1_supply, t1_borrow: per-token aggregates
+    """
+    t0_sym = c['token0']['symbol']
+    t1_sym = c['token1']['symbol']
+
+    # Group markets by protocol
+    by_proto = defaultdict(list)
+    for m in c['lendingMarkets']:
+        by_proto[m['protocol']].append(m)
+
+    proto_parts = []
+    # Per-token aggregates across all protocols
+    t0_supply = 0  # token0 supplied as collateral (from → markets)
+    t0_borrow = 0  # token0 borrowed as debt (from ← markets)
+    t1_supply = 0  # token1 supplied as collateral (from ← markets)
+    t1_borrow = 0  # token1 borrowed as debt (from → markets)
+
+    for proto in sorted(by_proto):
+        markets = by_proto[proto]
+        fwd_markets = [m for m in markets if _parse_direction(m, t0_sym, t1_sym) == 'fwd']
+        rev_markets = [m for m in markets if _parse_direction(m, t0_sym, t1_sym) == 'rev']
+
+        # → direction: totalSupplyUsd = token0 collateral, totalBorrowUsd = token1 debt
+        fwd_t0_supply = sum(m['totalSupplyUsd'] or 0 for m in fwd_markets)
+        fwd_t1_borrow = sum(m['totalBorrowUsd'] or 0 for m in fwd_markets)
+        # ← direction: totalSupplyUsd = token1 collateral, totalBorrowUsd = token0 debt
+        rev_t1_supply = sum(m['totalSupplyUsd'] or 0 for m in rev_markets)
+        rev_t0_borrow = sum(m['totalBorrowUsd'] or 0 for m in rev_markets)
+
+        t0_supply += fwd_t0_supply
+        t1_borrow += fwd_t1_borrow
+        t1_supply += rev_t1_supply
+        t0_borrow += rev_t0_borrow
+
+        has_fwd = len(fwd_markets) > 0
+        has_rev = len(rev_markets) > 0
+
+        fwd_ltv = _best_ltv_label(fwd_markets) if has_fwd else ''
+        rev_ltv = _best_ltv_label(rev_markets) if has_rev else ''
+
+        # Always display as token0/token1, with LTV
+        if has_fwd and has_rev:
+            label = f'{proto}(→{fwd_ltv} {fmt_usd(fwd_t0_supply)}/{fmt_usd(fwd_t1_borrow)}, ←{rev_ltv} {fmt_usd(rev_t0_borrow)}/{fmt_usd(rev_t1_supply)})'
+        elif has_fwd:
+            label = f'{proto}(→{fwd_ltv} {fmt_usd(fwd_t0_supply)}/{fmt_usd(fwd_t1_borrow)})'
+        elif has_rev:
+            label = f'{proto}(←{rev_ltv} {fmt_usd(rev_t0_borrow)}/{fmt_usd(rev_t1_supply)})'
+        else:
+            continue
+
+        proto_parts.append(label)
+
+    proto_str = ', '.join(proto_parts) if proto_parts else '-'
+    return proto_str, t0_supply, t0_borrow, t1_supply, t1_borrow
+
+
+def _fmt_token_pair_tvl(val_t0, val_t1):
+    """Format token0/token1 TVL pair."""
+    has_t0 = val_t0 > 0
+    has_t1 = val_t1 > 0
+    if has_t0 and has_t1:
+        return f'{fmt_usd(val_t0)} / {fmt_usd(val_t1)}'
+    elif has_t0:
+        return f'{fmt_usd(val_t0)} / -'
+    elif has_t1:
+        return f'- / {fmt_usd(val_t1)}'
+    return '-'
+
+
+def _fmt_dex_pools(pools):
+    """Format all DEX pools in descending TVL order."""
+    if not pools:
+        return '-'
+    sorted_pools = sorted(pools, key=lambda p: p.get('tvlUsd', 0), reverse=True)
+    labels = []
+    for p in sorted_pools:
+        label = p.get('dex', 'uni-v3')
+        fee = p.get('feePercent', '')
+        pool_tvl = fmt_usd(p['tvlUsd']) if p.get('tvlUsd') else ''
+        labels.append(f'{label}:{fee} {pool_tvl}'.strip())
+    return ', '.join(labels)
+
+
 def render_merged_snapshot(data, out):
     """Render a merged chain snapshot (e.g., base.json)."""
     meta = data['meta']
@@ -93,44 +229,51 @@ def render_merged_snapshot(data, out):
         by_cat[c['category']].append(c)
 
     out.write(f'## Summary by Category\n\n')
-    out.write(f'| Category | Pairs | With DEX Pools | With Flash Loans |\n')
-    out.write(f'|----------|-------|----------------|------------------|\n')
+    out.write(f'| Category | Lending Pairs | Has DEX Pools | Has Flash Loans |\n')
+    out.write(f'|----------|---------------|---------------|------------------|\n')
     for cat in ['ETH', 'USD', 'BTC']:
         pairs = by_cat.get(cat, [])
-        dex = sum(1 for p in pairs if p.get('dexPools', p.get('uniswapV3Pools', [])))
+        dex = sum(1 for p in pairs
+                  if any(pool.get('tvlUsd', 0) >= MIN_POOL_TVL_USD
+                         for pool in p.get('dexPools', p.get('uniswapV3Pools', []))))
         fl = sum(1 for p in pairs if p['flashLoan'])
         out.write(f'| {cat} | {len(pairs)} | {dex} | {fl} |\n')
     out.write('\n')
 
     # Top pairs table — sorted by total lending TVL
+    tvl_threshold_label = fmt_usd(MIN_POOL_TVL_USD).replace('$', '')
     out.write(f'## Correlated Pairs ({len(candidates)})\n\n')
-    out.write(f'| Pair | Cat | Protocols | LTV | Liq Thresh | Supply TVL | Borrow TVL | Borrow APR | DEX Liquidity | Top Pools | Flash Loan |\n')
-    out.write(f'|------|-----|-----------|-----|------------|------------|------------|------------|---------------|-----------|------------|\n')
+    out.write(f'> Pair is token0/token1 (sorted by address). All values in protocol brackets are token0/token1. → = collateralize token0 borrow token1, ← = reverse. Bidirectional protocols show both.\n\n')
+    out.write(f'| Pair | Cat | Protocols | Best LTV | Supply TVL (t0 / t1) | Borrow TVL (t0 / t1) | Best Borrow APR | DEX Pools (>{tvl_threshold_label}) | Total DEX TVL | DeFiLlama TVL | Gecko TVL | DexScreener TVL | Flash Loan |\n')
+    out.write(f'|------|-----|-----------|----------|----------------------|----------------------|-----------------|-----------|---------------|---------------|-----------|-----------------|------------|\n')
 
     for c in candidates:
-        protocols = ', '.join(sorted(set(m['protocol'] for m in c['lendingMarkets'])))
-        # Use best (highest) LTV across markets
-        best_ltv = max((m['ltv'] for m in c['lendingMarkets'] if m['ltv']), default=None)
-        best_liq = max((m['liquidationThreshold'] for m in c['lendingMarkets'] if m['liquidationThreshold']), default=None)
-        # Sum supply TVL across unique protocols (avoid double counting directions)
-        total_supply = sum(m['totalSupplyUsd'] or 0 for m in c['lendingMarkets'])
-        total_borrow = sum(m['totalBorrowUsd'] or 0 for m in c['lendingMarkets'])
+        proto_str, t0_supply, t0_borrow, t1_supply, t1_borrow = _build_protocol_summary(c)
+        # Use best (highest) LTV across markets — prefer eMode if available
+        best_ltv = None
+        best_from_emode = False
+        for m in c['lendingMarkets']:
+            emode_ltv = m.get('eModeLtv')
+            normal_ltv = m.get('ltv')
+            if emode_ltv and (best_ltv is None or emode_ltv > best_ltv):
+                best_ltv = emode_ltv
+                best_from_emode = True
+            if normal_ltv and (best_ltv is None or normal_ltv > best_ltv):
+                best_ltv = normal_ltv
+                best_from_emode = False
+        best_ltv_str = f'E{fmt_pct(best_ltv)}' if best_from_emode and best_ltv else fmt_pct(best_ltv)
         # Best (lowest) borrow APR
         aprs = [m['borrowApr'] for m in c['lendingMarkets'] if m['borrowApr'] is not None and m['borrowApr'] > 0]
         best_apr = min(aprs) if aprs else None
-        # DEX pools — support both old and new field names
-        pools = c.get('dexPools', c.get('uniswapV3Pools', []))
+        # Per-token supply/borrow TVL
+        supply_str = _fmt_token_pair_tvl(t0_supply, t1_supply)
+        borrow_str = _fmt_token_pair_tvl(t0_borrow, t1_borrow)
+        # DEX pools — filter by threshold
+        pools = [p for p in c.get('dexPools', c.get('uniswapV3Pools', []))
+                 if p.get('tvlUsd', 0) >= MIN_POOL_TVL_USD]
         total_tvl = sum(p['tvlUsd'] for p in pools if p.get('tvlUsd'))
         tvl_str = fmt_usd(total_tvl) if total_tvl > 0 else '-'
-        # Top 3 pools by TVL
-        sorted_pools = sorted(pools, key=lambda p: p.get('tvlUsd', 0), reverse=True)
-        top3 = []
-        for p in sorted_pools[:3]:
-            label = f'{p["dex"]}' if 'dex' in p else 'uni-v3'
-            fee = p.get('feePercent', '')
-            pool_tvl = fmt_usd(p['tvlUsd']) if p.get('tvlUsd') else ''
-            top3.append(f'{label}:{fee} {pool_tvl}'.strip())
-        top_str = ', '.join(top3) if top3 else '-'
+        dex_str = _fmt_dex_pools(pools)
         # Flash loan — best provider per token
         fl_parts = []
         for sym, providers in c['flashLoan'].items():
@@ -138,7 +281,13 @@ def render_merged_snapshot(data, out):
             fl_parts.append(f'{sym}: {fmt_liquidity(best["liquidity"])} ({best["provider"]})')
         fl_str = '; '.join(fl_parts) if fl_parts else '-'
 
-        out.write(f'| {c["pair"]} | {c["category"]} | {protocols} | {fmt_pct(best_ltv)} | {fmt_pct(best_liq)} | {fmt_usd(total_supply)} | {fmt_usd(total_borrow)} | {fmt_apr(best_apr)} | {tvl_str} | {top_str} | {fl_str} |\n')
+        dl_comp = c.get('defillamaComparison')
+        dl_tvl_str = fmt_usd(dl_comp['totalTvlUsd']) if dl_comp and dl_comp.get('totalTvlUsd') is not None else '-'
+        gecko_comp = c.get('geckoTerminalComparison')
+        gecko_tvl_str = fmt_usd(gecko_comp['totalTvlUsd']) if gecko_comp and gecko_comp.get('totalTvlUsd') is not None else '-'
+        dexscr_comp = c.get('dexScreenerComparison')
+        dexscr_tvl_str = fmt_usd(dexscr_comp['totalTvlUsd']) if dexscr_comp and dexscr_comp.get('totalTvlUsd') is not None else '-'
+        out.write(f'| {c["pair"]} | {c["category"]} | {proto_str} | {best_ltv_str} | {supply_str} | {borrow_str} | {fmt_apr(best_apr)} | {dex_str} | {tvl_str} | {dl_tvl_str} | {gecko_tvl_str} | {dexscr_tvl_str} | {fl_str} |\n')
 
     out.write('\n')
 
@@ -146,12 +295,14 @@ def render_merged_snapshot(data, out):
     out.write(f'## Lending Market Details\n\n')
     for c in candidates:
         out.write(f'### {c["pair"]} [{c["category"]}]\n\n')
-        out.write(f'| Protocol | Direction | Pool | LTV | Liq Thresh | Supply TVL | Borrow TVL | Util | Supply APR | Borrow APR |\n')
-        out.write(f'|----------|-----------|------|-----|------------|------------|------------|------|------------|------------|\n')
+        out.write(f'| Protocol | Direction | Pool | LTV | eMode LTV | Liq Thresh | Supply TVL | Borrow TVL | Util | Supply APR | Borrow APR |\n')
+        out.write(f'|----------|-----------|------|-----|-----------|------------|------------|------------|------|------------|------------|\n')
         for m in c['lendingMarkets']:
-            out.write(f'| {m["protocol"]} | {m["direction"]} | {m["poolType"]} | {fmt_pct(m["ltv"])} | {fmt_pct(m["liquidationThreshold"])} | {fmt_usd(m["totalSupplyUsd"])} | {fmt_usd(m["totalBorrowUsd"])} | {fmt_pct(m["utilization"])} | {fmt_apr(m["supplyApr"])} | {fmt_apr(m["borrowApr"])} |\n')
+            emode_str = fmt_pct(m.get('eModeLtv')) if m.get('eModeLtv') else '-'
+            out.write(f'| {m["protocol"]} | {m["direction"]} | {m["poolType"]} | {fmt_pct(m["ltv"])} | {emode_str} | {fmt_pct(m["liquidationThreshold"])} | {fmt_usd(m["totalSupplyUsd"])} | {fmt_usd(m["totalBorrowUsd"])} | {fmt_pct(m["utilization"])} | {fmt_apr(m["supplyApr"])} | {fmt_apr(m["borrowApr"])} |\n')
 
-        pools = c.get('dexPools', c.get('uniswapV3Pools', []))
+        pools = [p for p in c.get('dexPools', c.get('uniswapV3Pools', []))
+                 if p.get('tvlUsd', 0) >= MIN_POOL_TVL_USD]
         if pools:
             out.write(f'\n**DEX Pools:**\n\n')
             out.write(f'| DEX | Address | Fee | TVL | Token0 Reserve | Token1 Reserve | Active |\n')
@@ -285,23 +436,27 @@ def render_directory(dirpath, out):
     # Cross-chain summary
     if merged:
         out.write('## Cross-Chain Summary\n\n')
-        out.write('| Chain | Markets | Correlated Pairs | DEX Pools | Uncategorized |\n')
-        out.write('|-------|---------|-----------------|-----------|---------------|\n')
+        out.write('| Chain | Lending Markets | Lending Market Correlated Pairs | Has DEX Pools | Uncategorized Tokens |\n')
+        out.write('|-------|----------------|-------------------------------|---------------|----------------------|\n')
 
         for f in merged:
             with open(f) as fh:
                 data = json.load(fh)
             meta = data['meta']
-            dex_count = sum(1 for c in data['candidates'] if c.get('dexPools', c.get('uniswapV3Pools', [])))
+            dex_count = sum(1 for c in data['candidates']
+                           if any(p.get('tvlUsd', 0) >= MIN_POOL_TVL_USD
+                                  for p in c.get('dexPools', c.get('uniswapV3Pools', []))))
             out.write(f'| {meta["chain"]} | {meta["totalMarketsScanned"]} | {meta["correlatedPairsFound"]} | {dex_count} | {meta["uncategorizedTokenCount"]} |\n')
 
         out.write('\n')
 
     # Top pairs across all chains
     if merged:
-        out.write('## Top Pairs (by lending market count)\n\n')
-        out.write('| Chain | Pair | Cat | Markets | Protocols | Best LTV | DEX Pools |\n')
-        out.write('|-------|------|-----|---------|-----------|----------|-----------|\n')
+        tvl_threshold_label = fmt_usd(MIN_POOL_TVL_USD).replace('$', '')
+        out.write('## All Correlated Pairs (by DEX TVL)\n\n')
+        out.write(f'> Pair is token0/token1 (sorted by address). All values in protocol brackets are token0/token1. → = collateralize token0 borrow token1, ← = reverse. Bidirectional protocols show both.\n\n')
+        out.write(f'| Chain | Pair | Cat | Protocols | Best LTV | Supply TVL (t0 / t1) | Borrow TVL (t0 / t1) | DEX Pools (>{tvl_threshold_label}) | Total DEX TVL | DeFiLlama TVL | Gecko TVL | DexScreener TVL |\n')
+        out.write(f'|-------|------|-----|-----------|----------|----------------------|----------------------|-----------|---------------|---------------|-----------|------------------|\n')
 
         all_pairs = []
         for f in merged:
@@ -309,23 +464,38 @@ def render_directory(dirpath, out):
                 data = json.load(fh)
             chain = data['meta']['chain']
             for c in data['candidates']:
-                all_pairs.append((chain, c))
+                pools = [p for p in c.get('dexPools', c.get('uniswapV3Pools', []))
+                         if p.get('tvlUsd', 0) >= MIN_POOL_TVL_USD]
+                total_tvl = sum(p['tvlUsd'] for p in pools if p.get('tvlUsd'))
+                all_pairs.append((chain, c, pools, total_tvl))
 
-        all_pairs.sort(key=lambda x: len(x[1]['lendingMarkets']), reverse=True)
+        all_pairs.sort(key=lambda x: x[3], reverse=True)
 
-        for chain, c in all_pairs[:30]:
-            protocols = ', '.join(sorted(set(m['protocol'] for m in c['lendingMarkets'])))
-            best_ltv = max((m['ltv'] for m in c['lendingMarkets'] if m['ltv']), default=None)
-            pools = c.get('dexPools', c.get('uniswapV3Pools', []))
-            if pools:
-                pool_labels = []
-                for p in sorted(pools, key=lambda p: p.get('tvlUsd', 0), reverse=True)[:3]:
-                    label = p.get('dex', 'uni-v3')
-                    pool_labels.append(f'{label}:{p.get("feePercent", "")}')
-                dex_str = ', '.join(pool_labels)
-            else:
-                dex_str = '-'
-            out.write(f'| {chain} | {c["pair"]} | {c["category"]} | {len(c["lendingMarkets"])} | {protocols} | {fmt_pct(best_ltv)} | {dex_str} |\n')
+        for chain, c, pools, total_tvl in all_pairs:
+            proto_str, t0_supply, t0_borrow, t1_supply, t1_borrow = _build_protocol_summary(c)
+            best_ltv = None
+            best_from_emode = False
+            for m in c['lendingMarkets']:
+                emode_ltv = m.get('eModeLtv')
+                normal_ltv = m.get('ltv')
+                if emode_ltv and (best_ltv is None or emode_ltv > best_ltv):
+                    best_ltv = emode_ltv
+                    best_from_emode = True
+                if normal_ltv and (best_ltv is None or normal_ltv > best_ltv):
+                    best_ltv = normal_ltv
+                    best_from_emode = False
+            best_ltv_str = f'E{fmt_pct(best_ltv)}' if best_from_emode and best_ltv else fmt_pct(best_ltv)
+            supply_str = _fmt_token_pair_tvl(t0_supply, t1_supply)
+            borrow_str = _fmt_token_pair_tvl(t0_borrow, t1_borrow)
+            dex_str = _fmt_dex_pools(pools)
+            tvl_str = fmt_usd(total_tvl) if total_tvl > 0 else '-'
+            dl_comp = c.get('defillamaComparison')
+            dl_tvl_str = fmt_usd(dl_comp['totalTvlUsd']) if dl_comp and dl_comp.get('totalTvlUsd') is not None else '-'
+            gecko_comp = c.get('geckoTerminalComparison')
+            gecko_tvl_str = fmt_usd(gecko_comp['totalTvlUsd']) if gecko_comp and gecko_comp.get('totalTvlUsd') is not None else '-'
+            dexscr_comp = c.get('dexScreenerComparison')
+            dexscr_tvl_str = fmt_usd(dexscr_comp['totalTvlUsd']) if dexscr_comp and dexscr_comp.get('totalTvlUsd') is not None else '-'
+            out.write(f'| {chain} | {c["pair"]} | {c["category"]} | {proto_str} | {best_ltv_str} | {supply_str} | {borrow_str} | {dex_str} | {tvl_str} | {dl_tvl_str} | {gecko_tvl_str} | {dexscr_tvl_str} |\n')
 
         out.write('\n')
 
