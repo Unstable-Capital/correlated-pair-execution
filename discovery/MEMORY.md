@@ -125,7 +125,7 @@ discovery/snapshots/
 ## Price Enrichment (updated 2026-03-09)
 
 Euler, Fluid, and Silo adapters don't have on-chain USD oracles — their `totalSupplyUsd`/`totalBorrowUsd` are null.
-The merge step (`--merge`) enriches these via `enrichNullUsdValues()` + `fetchOraclePrices()` in `discover.js`:
+The merge step (`--merge`) enriches these via `enrichNullUsdValues()` + `fetchOraclePrices()` in `run-pipeline.js`:
 
 1. **Cross-protocol pass** (no RPC): Uses prices from Aave/Morpho/Compound/Spark (which embed Chainlink prices).
    Catches ~95% of tokens since most are shared across protocols. (~2,900 values enriched across 3 chains)
@@ -136,7 +136,11 @@ The merge step (`--merge`) enriches these via `enrichNullUsdValues()` + `fetchOr
 
 | Script | Location | Purpose |
 |--------|----------|---------|
-| `view-discovery.py` | `discovery/view-discovery.py` | Renders merged snapshot as markdown tables |
+| `run-pipeline.js` | `discovery/run-pipeline.js` | CLI entry point for all pipeline steps (fetch, merge, report) |
+| `filter-pairs.js` | `discovery/filter-pairs.js` | Filters merged snapshot by LTV, TVL, DEX, flash loan criteria |
+| `render-markdown.py` | `discovery/render-markdown.py` | Renders merged/filtered snapshot as markdown tables |
+| `snapshot-io.js` | `discovery/snapshot-io.js` | Read/write helpers for raw and merged snapshot files |
+| `token-categories.js` | `discovery/token-categories.js` | Token classification (ETH/USD/BTC) and correlated pair finding |
 | `dex-gap-analysis.js` | `discovery/dex/dex-gap-analysis.js` | Compares our DEX TVL vs 3 external providers |
 
 ## Architecture Notes
@@ -145,9 +149,9 @@ The merge step (`--merge`) enriches these via `enrichNullUsdValues()` + `fetchOr
 - **Output**: Normalized `LendingMarket` / `DexPool` objects with optional eMode fields
 - **Data fetching**: Prefer multicall batches via `services/multicall.js` (Multicall3 at `0xcA11bde05977b3631167028862bE2a173976CA11`)
 - **ethers v6**: Uses `ethers.parseUnits()`, `ethers.formatUnits()`, `contract.method.staticCall()`
-- **Lending auto-discovery**: `discover.js` auto-discovers lending adapters from `discovery/lending/` (filters out interface files)
+- **Lending auto-discovery**: `run-pipeline.js` auto-discovers lending adapters from `discovery/lending/` (filters out interface files)
 - **DEX manual registration**: DEX adapters must be imported and added to `ALL_ADAPTERS` in `dex/index.js`
 - **Balancer unified adapter**: V2+V3 merged into `dex/balancer.js` — single API call, splits by poolId length (66=V2 bytes32, 42=V3 address)
-- **DEX parallel execution**: `runDex()` in `discover.js` runs all adapters via `Promise.allSettled` in parallel
+- **DEX parallel execution**: `runDex()` in `run-pipeline.js` runs all adapters via `Promise.allSettled` in parallel
 - **Display format**: Protocol column shows directional LTV — `→80%` normal, `→E90%` eMode. Only Aave/Spark have eMode.
 - **Native ETH**: Fluid DEX uses `0xEeee...EEeE` → mapped to WETH via `WETH_BY_CHAIN`. Uniswap V4 uses `address(0)` → mapped from WETH for pool ID computation.

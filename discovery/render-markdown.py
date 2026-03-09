@@ -4,19 +4,19 @@ Render discovery snapshot data as readable markdown tables.
 
 Usage:
   # View merged chain snapshot (the main output)
-  python3 scripts/view-discovery.py discovery/snapshots/latest/base.json
+  python3 discovery/render-markdown.py discovery/snapshots/latest/base.json
 
   # View per-protocol intermediate file
-  python3 scripts/view-discovery.py discovery/snapshots/latest/base_aave.json
+  python3 discovery/render-markdown.py discovery/snapshots/latest/base_aave.json
 
   # View flash loan history (optionally filter by chain/token)
-  python3 scripts/view-discovery.py discovery/flash_loan_history.ndjson [--chain base] [--token WETH]
+  python3 discovery/render-markdown.py discovery/flash_loan_history.ndjson [--chain base] [--token WETH]
 
   # View all chains in a snapshot directory
-  python3 scripts/view-discovery.py discovery/snapshots/latest/
+  python3 discovery/render-markdown.py discovery/snapshots/latest/
 
   # Write output to file instead of stdout
-  python3 scripts/view-discovery.py discovery/snapshots/latest/base.json -o docs/dc-analysis/base-discovery.md
+  python3 discovery/render-markdown.py discovery/snapshots/latest/base.json -o docs/dc-analysis/base-discovery.md
 """
 
 import json
@@ -28,6 +28,42 @@ from collections import defaultdict
 
 # Minimum TVL for a DEX pool to be included in display and calculations
 MIN_POOL_TVL_USD = 10_000
+
+
+def _fmt_filter_num(n):
+    """Format a number for filter display (e.g., 100000 → '100K')."""
+    if n >= 1e6:
+        return f'{n/1e6:.1f}M'
+    if n >= 1e3:
+        return f'{n/1e3:.0f}K'
+    return f'{n:.0f}'
+
+
+def filter_filename_suffix(meta):
+    """Build a filename suffix from filter criteria in metadata.
+
+    Examples:
+        {} → '' (no filters)
+        {minLtv: 0.9, minSupplyTvl: 100000} → '_ltv90_supply100K'
+        {minLtv: 0.8, minDexTvl: 50000, minFlashLoanUsd: 100000} → '_ltv80_dex50K_flash100K'
+    """
+    fc = meta.get('filterCriteria', {})
+    if not fc:
+        return ''
+
+    parts = []
+    if 'minLtv' in fc:
+        parts.append(f'ltv{fc["minLtv"]*100:.0f}')
+    if 'minSupplyTvl' in fc:
+        parts.append(f'supply{_fmt_filter_num(fc["minSupplyTvl"])}')
+    if 'minDexTvl' in fc:
+        parts.append(f'dex{_fmt_filter_num(fc["minDexTvl"])}')
+    if 'minDexTvlShare' in fc:
+        parts.append(f'share{fc["minDexTvlShare"]*100:.0f}')
+    if 'minFlashLoanUsd' in fc:
+        parts.append(f'flash{_fmt_filter_num(fc["minFlashLoanUsd"])}')
+
+    return '_' + '_'.join(parts) if parts else ''
 
 
 def fmt_usd(val):
@@ -221,7 +257,31 @@ def render_merged_snapshot(data, out):
         out.write(f'| DEX Adapters | {", ".join(meta["dexAdapters"])} |\n')
     out.write(f'| Markets Scanned | {meta["totalMarketsScanned"]} |\n')
     out.write(f'| Correlated Pairs | {meta["correlatedPairsFound"]} |\n')
-    out.write(f'| Uncategorized Tokens | {meta["uncategorizedTokenCount"]} |\n\n')
+    out.write(f'| Uncategorized Tokens | {meta["uncategorizedTokenCount"]} |\n')
+
+    # Show filter criteria if present
+    fc = meta.get('filterCriteria', {})
+    if fc:
+        filtered_from = meta.get('filteredFrom')
+        parts = []
+        if 'minLtv' in fc:
+            parts.append(f'LTV ≥ {fc["minLtv"]*100:.0f}%')
+        if 'minSupplyTvl' in fc:
+            parts.append(f'Supply ≥ ${_fmt_filter_num(fc["minSupplyTvl"])}')
+        if 'minDexTvl' in fc:
+            parts.append(f'DEX TVL ≥ ${_fmt_filter_num(fc["minDexTvl"])}')
+        if 'minDexTvlShare' in fc:
+            parts.append(f'DEX share ≥ {fc["minDexTvlShare"]*100:.0f}%')
+        if 'minFlashLoanUsd' in fc:
+            parts.append(f'Flash loan ≥ ${_fmt_filter_num(fc["minFlashLoanUsd"])}')
+        if parts:
+            filter_str = ', '.join(parts)
+            if filtered_from:
+                out.write(f'| **Filters** | {filter_str} ({len(candidates)}/{filtered_from} pairs) |\n')
+            else:
+                out.write(f'| **Filters** | {filter_str} |\n')
+
+    out.write('\n')
 
     # Summary by category
     by_cat = defaultdict(list)
@@ -277,8 +337,8 @@ def render_merged_snapshot(data, out):
         # Flash loan — all providers per token, descending by liquidity
         fl_parts = []
         for sym, providers in c['flashLoan'].items():
-            sorted_provs = sorted(providers, key=lambda p: float(p['liquidity']), reverse=True)
-            prov_strs = [f'{fmt_liquidity(p["liquidity"])}({p["provider"]})' for p in sorted_provs if float(p['liquidity']) > 0]
+            sorted_provs = sorted(providers, key=lambda p: p.get('liquidityUsd') or 0, reverse=True)
+            prov_strs = [f'{fmt_usd(p["liquidityUsd"])}({p["provider"]})' for p in sorted_provs if p.get('liquidityUsd') and p['liquidityUsd'] > 0]
             if prov_strs:
                 fl_parts.append(f'{sym}: {", ".join(prov_strs)}')
         fl_str = '; '.join(fl_parts) if fl_parts else '-'
@@ -321,14 +381,14 @@ def render_merged_snapshot(data, out):
 
         if c['flashLoan']:
             out.write(f'\n**Flash Loan Liquidity:**\n\n')
-            out.write(f'| Token | Provider | Liquidity | Fee |\n')
-            out.write(f'|-------|----------|-----------|-----|\n')
+            out.write(f'| Token | Provider | Liquidity (USD) | Liquidity (tokens) | Fee |\n')
+            out.write(f'|-------|----------|-----------------|--------------------|----- |\n')
             for sym, providers in c['flashLoan'].items():
-                sorted_provs = sorted(providers, key=lambda p: float(p['liquidity']), reverse=True)
+                sorted_provs = sorted(providers, key=lambda p: p.get('liquidityUsd') or 0, reverse=True)
                 for p in sorted_provs:
                     if float(p['liquidity']) > 0:
                         fee_str = f'{p["fee"]*100:.2f}%' if p.get('fee') else 'free'
-                        out.write(f'| {sym} | {p["provider"]} | {fmt_liquidity(p["liquidity"])} | {fee_str} |\n')
+                        out.write(f'| {sym} | {p["provider"]} | {fmt_usd(p.get("liquidityUsd"))} | {fmt_liquidity(p["liquidity"])} | {fee_str} |\n')
 
         out.write('\n')
 
@@ -336,7 +396,7 @@ def render_merged_snapshot(data, out):
     if uncategorized:
         out.write(f'## Uncategorized Tokens ({len(uncategorized)})\n\n')
         out.write(f'These tokens appear in lending markets but are not in any correlation category.\n')
-        out.write(f'Add relevant ones to `discovery/correlation.js`.\n\n')
+        out.write(f'Add relevant ones to `discovery/token-categories.js`.\n\n')
         out.write(f'| Symbol | Address |\n')
         out.write(f'|--------|---------|\n')
         for t in uncategorized:
@@ -532,7 +592,23 @@ def main():
     if path.is_symlink():
         path = path.resolve()
 
-    out = open(args.output, 'w') if args.output else sys.stdout
+    # Pre-load JSON files once (used for both filter suffix and rendering)
+    json_data = None
+    output_path = args.output
+    if path.suffix == '.json':
+        try:
+            with open(path) as f:
+                json_data = json.load(f)
+            # Adjust output filename with filter criteria suffix
+            if output_path:
+                suffix = filter_filename_suffix(json_data.get('meta', {}))
+                if suffix:
+                    p = Path(output_path)
+                    output_path = str(p.with_stem(p.stem + suffix))
+        except (json.JSONDecodeError, KeyError):
+            pass
+
+    out = open(output_path, 'w') if output_path else sys.stdout
 
     try:
         if path.is_dir():
@@ -541,25 +617,22 @@ def main():
         elif path.suffix == '.ndjson':
             render_flash_loan_history(path, out, chain_filter=args.chain, token_filter=args.token)
 
-        elif path.suffix == '.json':
-            with open(path) as f:
-                data = json.load(f)
-
+        elif json_data is not None:
             # Detect type: merged snapshot has 'meta'+'candidates', per-protocol has 'meta'+'markets'
-            if 'candidates' in data:
-                render_merged_snapshot(data, out)
-            elif 'markets' in data:
-                render_protocol_snapshot(data, out)
+            if 'candidates' in json_data:
+                render_merged_snapshot(json_data, out)
+            elif 'markets' in json_data:
+                render_protocol_snapshot(json_data, out)
             else:
-                print(f'Unknown JSON format. Top-level keys: {list(data.keys())}', file=sys.stderr)
+                print(f'Unknown JSON format. Top-level keys: {list(json_data.keys())}', file=sys.stderr)
                 sys.exit(1)
         else:
             print(f'Unsupported file type: {path.suffix}', file=sys.stderr)
             sys.exit(1)
     finally:
-        if args.output:
+        if output_path:
             out.close()
-            print(f'Wrote {args.output}', file=sys.stderr)
+            print(f'Wrote {output_path}', file=sys.stderr)
 
 
 if __name__ == '__main__':

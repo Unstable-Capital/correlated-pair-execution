@@ -13,39 +13,39 @@
  *
  * Usage:
  *   # Lending protocols (single or all) — writes to raw/
- *   node discovery/discover.js --chain base --protocol aave
- *   node discovery/discover.js --chain base --protocol all
+ *   node discovery/run-pipeline.js --chain base --protocol aave
+ *   node discovery/run-pipeline.js --chain base --protocol all
  *
  *   # DEX pool discovery — writes to raw/
- *   node discovery/discover.js --chain base --dex uniswap-v3
- *   node discovery/discover.js --chain base --dex all
+ *   node discovery/run-pipeline.js --chain base --dex uniswap-v3
+ *   node discovery/run-pipeline.js --chain base --dex all
  *
  *   # Flash loan liquidity — writes to raw/
- *   node discovery/discover.js --chain base --flash-loan
+ *   node discovery/run-pipeline.js --chain base --flash-loan
  *
  *   # Cross-DEX enrichment — writes to raw/
- *   node discovery/discover.js --chain base --cross-dex all
+ *   node discovery/run-pipeline.js --chain base --cross-dex all
  *
  *   # Merge latest raw files into final snapshot — reads raw/, writes merged/
- *   node discovery/discover.js --chain base --merge [--timestamp $ts]
+ *   node discovery/run-pipeline.js --chain base --merge [--timestamp $ts]
  *
  *   # Generate markdown reports from merged snapshot
- *   node discovery/discover.js --chain base --report [--timestamp $ts]
+ *   node discovery/run-pipeline.js --chain base --report [--timestamp $ts]
  *
  *   # Query flash loan history
- *   node discovery/discover.js --query-flash-loan --chain base --token WETH
+ *   node discovery/run-pipeline.js --query-flash-loan --chain base --token WETH
  *
  * Multi-agent workflow:
  *   1. Launch parallel fetch agents (each writes to raw/ with auto-timestamp):
- *      node discovery/discover.js --chain base --protocol aave
- *      node discovery/discover.js --chain base --protocol morpho
- *      node discovery/discover.js --chain base --dex all
- *      node discovery/discover.js --chain base --flash-loan
- *      node discovery/discover.js --chain base --cross-dex all
+ *      node discovery/run-pipeline.js --chain base --protocol aave
+ *      node discovery/run-pipeline.js --chain base --protocol morpho
+ *      node discovery/run-pipeline.js --chain base --dex all
+ *      node discovery/run-pipeline.js --chain base --flash-loan
+ *      node discovery/run-pipeline.js --chain base --cross-dex all
  *   2. Merge latest raw data:
- *      node discovery/discover.js --chain base --merge
+ *      node discovery/run-pipeline.js --chain base --merge
  *   3. Generate reports:
- *      node discovery/discover.js --chain base --report
+ *      node discovery/run-pipeline.js --chain base --report
  */
 
 import 'dotenv/config';
@@ -57,7 +57,7 @@ import { chainId as chainIds } from '../config/chains.js';
 import { address } from '../config/addresses.js';
 import { rpcUrl } from '../config/urls.js';
 import { multicall } from '../services/multicall.js';
-import { findCorrelatedPairs, findUncategorizedTokens } from './correlation.js';
+import { findCorrelatedPairs, findUncategorizedTokens } from './token-categories.js';
 import { findDexPools, pairKey, getDexAdapter, getDexAdaptersForChain } from './dex/index.js';
 import { fetchDefiLlamaComparison } from './dex/defillama.js';
 import { fetchDexScreenerComparison } from './dex/dexscreener.js';
@@ -75,7 +75,7 @@ import {
   writeCrossDexOutput,
   readCrossDexOutputs,
   resolveMergedDir,
-} from './output.js';
+} from './snapshot-io.js';
 
 // ─── CLI Parsing ──────────────────────────────────────────────
 
@@ -138,13 +138,13 @@ function printUsage() {
 Pair Discovery Tool
 
 Usage:
-  node discovery/discover.js --chain <name> --protocol <name|all> [--timestamp <ts>]
-  node discovery/discover.js --chain <name> --dex <name|all> --timestamp <ts>
-  node discovery/discover.js --chain <name> --flash-loan <name|all> --timestamp <ts>
-  node discovery/discover.js --chain <name> --cross-dex <source|all> --timestamp <ts>
-  node discovery/discover.js --chain <name> --merge --timestamp <ts>
-  node discovery/discover.js --chain <name> --report --timestamp <ts>
-  node discovery/discover.js --query-flash-loan --chain <name> --token <symbol>
+  node discovery/run-pipeline.js --chain <name> --protocol <name|all> [--timestamp <ts>]
+  node discovery/run-pipeline.js --chain <name> --dex <name|all> --timestamp <ts>
+  node discovery/run-pipeline.js --chain <name> --flash-loan <name|all> --timestamp <ts>
+  node discovery/run-pipeline.js --chain <name> --cross-dex <source|all> --timestamp <ts>
+  node discovery/run-pipeline.js --chain <name> --merge --timestamp <ts>
+  node discovery/run-pipeline.js --chain <name> --report --timestamp <ts>
+  node discovery/run-pipeline.js --query-flash-loan --chain <name> --token <symbol>
 
 Options:
   --chain <name>       Chain to scan (base, mainnet, arbitrum)
@@ -237,10 +237,10 @@ function queryFlashLoan(chain, tokenSymbol) {
 // ─── Report Generation ────────────────────────────────────────
 
 const REPORT_DIR = path.resolve(new URL('.', import.meta.url).pathname, '..', 'docs', 'discovery');
-const VIEW_SCRIPT = path.resolve(new URL('.', import.meta.url).pathname, 'view-discovery.py');
+const VIEW_SCRIPT = path.resolve(new URL('.', import.meta.url).pathname, 'render-markdown.py');
 
 /**
- * Generate markdown reports from snapshot JSON using view-discovery.py.
+ * Generate markdown reports from snapshot JSON using render-markdown.py.
  *
  * Produces per-chain reports and, when multiple chain snapshots exist in the
  * same timestamp directory, a cross-chain overview.
@@ -462,21 +462,26 @@ async function loadLendingAndCorrelate(chain) {
  * @param {Map} geckoTerminalMap - pairKey → comparison data
  * @returns {Array} Sorted candidate array
  */
-function buildCandidates(correlated, poolMap, flashLoanByToken, defillamaMap, dexscreenerMap, geckoTerminalMap) {
+function buildCandidates(correlated, poolMap, flashLoanByToken, defillamaMap, dexscreenerMap, geckoTerminalMap, tokenPrices) {
   const candidates = correlated.map((pair) => {
     const key = pairKey(pair);
     const pools = poolMap.get(key) ?? [];
 
-    // Build flash loan summary for both tokens
+    // Build flash loan summary for both tokens (with USD conversion)
     const flashLoan = {};
     for (const token of [pair.token0, pair.token1]) {
       const tokenFlash = flashLoanByToken.get(token.address.toLowerCase());
       if (tokenFlash) {
-        flashLoan[token.symbol] = Object.values(tokenFlash).map((fl) => ({
-          provider: fl.provider,
-          liquidity: fl.liquidity,
-          liquidityWei: fl.liquidityWei.toString(),
-        }));
+        const priceUsd = tokenPrices.get(token.address.toLowerCase()) ?? null;
+        flashLoan[token.symbol] = Object.values(tokenFlash).map((fl) => {
+          const liq = parseFloat(fl.liquidity);
+          return {
+            provider: fl.provider,
+            liquidity: fl.liquidity,
+            liquidityUsd: priceUsd != null && Number.isFinite(liq) ? liq * priceUsd : null,
+            liquidityWei: fl.liquidityWei.toString(),
+          };
+        });
       }
     }
 
@@ -801,7 +806,7 @@ async function runMerge(opts) {
   }
 
   // Build candidates
-  const candidates = buildCandidates(correlated, poolMap, flashLoanByToken, defillamaMap, dexscreenerMap, geckoTerminalMap);
+  const candidates = buildCandidates(correlated, poolMap, flashLoanByToken, defillamaMap, dexscreenerMap, geckoTerminalMap, tokenPrices);
 
   // Derive adapter names from intermediate data
   const adapterNames = [...new Set(allMarkets.map((m) => m.protocol))];

@@ -398,6 +398,7 @@ export function writeChainSnapshot({
       totalMarketsScanned: allMarkets.length,
       correlatedPairsFound: candidates.length,
       uncategorizedTokenCount: uncategorizedTokens.length,
+      filterCriteria: {},
     },
     candidates,
     uncategorizedTokens,
