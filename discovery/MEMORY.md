@@ -80,6 +80,22 @@ Per-reserve eMode category extracted from Pool `getConfiguration()` bitmap (bits
 - Cat 2: ETH correlated — 93% LTV (WETH, wstETH, weETH)
 - Cat 7: wstETH/WETH — 94% LTV
 
+## Flash Loan Adapters (updated 2026-03-09)
+
+6 zero-fee adapters in `discovery/flash-loan/`, auto-discovered by `loadAdapters()`.
+
+| Provider | Adapter | Chains | Method |
+|----------|---------|--------|--------|
+| Balancer | `flash-loan/balancer.js` | ETH, Base, Arb | balanceOf(vault) |
+| Morpho | `flash-loan/morpho.js` | ETH, Base, Arb | balanceOf(morphoBlue) |
+| Uniswap V4 | `flash-loan/uniswapV4.js` | ETH, Base, Arb | balanceOf(PoolManager) |
+| SparkLend | `flash-loan/spark.js` | ETH | balanceOf(spToken) via DataProvider |
+| MakerDAO | `flash-loan/maker.js` | ETH | max() on DSS Flash (DAI only) |
+| Euler V2 | `flash-loan/euler.js` | ETH | Stub (needs vault aggregation) |
+
+Only zero-fee providers included. Aave V3 (0.05%) excluded.
+CLI: `--flash-loan <name|all>` (modular like `--protocol` and `--dex`).
+
 ## Storage Layout (updated 2026-03-09)
 
 ```

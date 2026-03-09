@@ -85,7 +85,7 @@ function parseArgs() {
     chain: null,
     protocol: null,     // lending adapter name or 'all'
     dex: null,          // DEX adapter name or 'all'
-    flashLoan: false,   // flash loan liquidity step
+    flashLoan: null,    // flash loan adapter name or 'all'
     crossDex: null,     // 'defillama', 'dexscreener', 'gecko', or 'all'
     merge: false,       // merge intermediate files into final snapshot
     report: false,      // generate markdown reports
@@ -102,7 +102,8 @@ function parseArgs() {
       case '--timestamp':
       case '--token':
       case '--dex':
-      case '--cross-dex': {
+      case '--cross-dex':
+      case '--flash-loan': {
         const key = {
           '--chain': 'chain',
           '--protocol': 'protocol',
@@ -110,6 +111,7 @@ function parseArgs() {
           '--token': 'token',
           '--dex': 'dex',
           '--cross-dex': 'crossDex',
+          '--flash-loan': 'flashLoan',
         }[args[i]];
         if (i + 1 >= args.length || args[i + 1].startsWith('--')) {
           console.error(`${args[i]} requires a value`);
@@ -119,7 +121,6 @@ function parseArgs() {
         break;
       }
       case '--merge':           opts.merge = true; break;
-      case '--flash-loan':      opts.flashLoan = true; break;
       case '--report':          opts.report = true; break;
       case '--query-flash-loan': opts.queryFlashLoan = true; break;
       case '--help': case '-h': opts.help = true; break;
@@ -139,7 +140,7 @@ Pair Discovery Tool
 Usage:
   node discovery/discover.js --chain <name> --protocol <name|all> [--timestamp <ts>]
   node discovery/discover.js --chain <name> --dex <name|all> --timestamp <ts>
-  node discovery/discover.js --chain <name> --flash-loan --timestamp <ts>
+  node discovery/discover.js --chain <name> --flash-loan <name|all> --timestamp <ts>
   node discovery/discover.js --chain <name> --cross-dex <source|all> --timestamp <ts>
   node discovery/discover.js --chain <name> --merge --timestamp <ts>
   node discovery/discover.js --chain <name> --report --timestamp <ts>
@@ -149,7 +150,7 @@ Options:
   --chain <name>       Chain to scan (base, mainnet, arbitrum)
   --protocol <name>    Run lending adapter(s): single name or 'all'
   --dex <name>         Run DEX adapter(s): single name or 'all'
-  --flash-loan         Run flash loan liquidity discovery
+  --flash-loan <name>  Run flash loan adapter(s): single name or 'all'
   --cross-dex <src>    Run cross-DEX enrichment: defillama, dexscreener, gecko, or 'all'
   --merge              Merge intermediate files into final chain snapshot (no fetching)
   --report             Generate markdown reports from merged snapshot
@@ -639,7 +640,7 @@ async function runDex(opts) {
  * Run flash loan liquidity discovery and write intermediate file.
  */
 async function runFlashLoan(opts) {
-  const { chain, timestamp: explicitTimestamp } = opts;
+  const { chain, flashLoan, timestamp: explicitTimestamp } = opts;
   const timestamp = explicitTimestamp || formatTimestamp();
 
   if (!rpcUrl[chain]) {
@@ -664,17 +665,42 @@ async function runFlashLoan(opts) {
 
   // Load and run flash loan adapters
   const flashLoanDir = new URL('./flash-loan/', import.meta.url).pathname;
-  const flashLoanAdapters = await loadAdapters(flashLoanDir);
-  const chainFlashAdapters = flashLoanAdapters.filter((a) => a.supportedChains.includes(chain));
+  const allFlashAdapters = await loadAdapters(flashLoanDir);
+  let chainFlashAdapters;
 
-  console.log(`[Discovery] Running ${chainFlashAdapters.length} flash loan provider(s) on ${chain}`);
+  if (flashLoan === 'all') {
+    chainFlashAdapters = allFlashAdapters.filter((a) => a.supportedChains.includes(chain));
+  } else {
+    const adapter = allFlashAdapters.find((a) => a.name === flashLoan);
+    if (!adapter) {
+      const available = allFlashAdapters.map((a) => a.name).join(', ');
+      console.error(`Unknown flash loan adapter: "${flashLoan}". Available: ${available}`);
+      process.exit(1);
+    }
+    if (!adapter.supportedChains.includes(chain)) {
+      console.error(`Flash loan adapter "${flashLoan}" does not support chain "${chain}"`);
+      process.exit(1);
+    }
+    chainFlashAdapters = [adapter];
+  }
 
-  const flashResults = await Promise.all(
-    chainFlashAdapters.map((a) => a.fetchLiquidity(chain, tokenList, provider))
+  console.log(`[Discovery] Running ${chainFlashAdapters.length} flash loan provider(s) on ${chain}: ${chainFlashAdapters.map((a) => a.name).join(', ')}`);
+
+  const allFlashLoanData = [];
+
+  await Promise.all(
+    chainFlashAdapters.map(async (a) => {
+      try {
+        console.log(`[Discovery] Running flash loan adapter: ${a.name}...`);
+        const results = await a.fetchLiquidity(chain, tokenList, provider);
+        allFlashLoanData.push(...results);
+        writeFlashLoanOutput(timestamp, chain, a.name, results);
+      } catch (err) {
+        console.error(`[Discovery] Flash loan adapter ${a.name} failed: ${err.message}`);
+      }
+    })
   );
-  const allFlashLoanData = flashResults.flat();
 
-  writeFlashLoanOutput(timestamp, chain, chainFlashAdapters.map((a) => a.name), allFlashLoanData);
   appendFlashLoanHistory(chain, allFlashLoanData);
 
   console.log(`[Discovery] Flash loan: ${allFlashLoanData.length} entries from ${chainFlashAdapters.map((a) => a.name).join(', ')}`);

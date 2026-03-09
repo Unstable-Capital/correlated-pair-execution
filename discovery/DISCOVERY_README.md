@@ -46,7 +46,7 @@ node discovery/discover.js --chain $CHAIN --protocol all
 node discovery/discover.js --chain $CHAIN --dex all
 
 # Step 3: Flash loan liquidity
-node discovery/discover.js --chain $CHAIN --flash-loan
+node discovery/discover.js --chain $CHAIN --flash-loan all
 
 # Step 4: Cross-DEX enrichment (optional)
 node discovery/discover.js --chain $CHAIN --cross-dex all
@@ -80,7 +80,13 @@ node discovery/discover.js --chain mainnet --merge
 
 ### Refresh only flash loan data
 ```bash
-node discovery/discover.js --chain mainnet --flash-loan
+node discovery/discover.js --chain mainnet --flash-loan all
+node discovery/discover.js --chain mainnet --merge
+```
+
+### Refresh a single flash loan adapter
+```bash
+node discovery/discover.js --chain mainnet --flash-loan spark
 node discovery/discover.js --chain mainnet --merge
 ```
 
@@ -149,16 +155,26 @@ node discovery/discover.js --chain <chain> --dex <name|all> [--timestamp <ts>]
 ### Step 3: Flash Loan Liquidity (`--flash-loan`)
 
 ```bash
-node discovery/discover.js --chain <chain> --flash-loan [--timestamp <ts>]
+node discovery/discover.js --chain <chain> --flash-loan <name|all> [--timestamp <ts>]
 ```
 
 **Prerequisites:** Step 1 must be complete (reads lending data for token list)
 
-**Inputs:** On-chain token balances at vault addresses
+**Inputs:** On-chain token balances at vault/pool addresses
 
 **Outputs:** `raw/{chain}_flash_{ts}.json` — per-token liquidity from each provider. Also appends to `flash_loan_history.ndjson` for time-series tracking.
 
-**Providers:** Balancer, Morpho
+**Available flash loan adapters (all zero-fee):**
+| Provider | Name | Chains | Notes |
+|----------|------|--------|-------|
+| Balancer | `balancer` | mainnet, base, arbitrum | Vault balance |
+| Morpho | `morpho` | mainnet, base, arbitrum | Blue contract balance |
+| Uniswap V4 | `uniswap-v4` | mainnet, base, arbitrum | PoolManager singleton balance |
+| SparkLend | `spark` | mainnet | Aave fork, fee set to 0 by governance |
+| MakerDAO | `maker` | mainnet | DAI flash mint only ($500M debt ceiling) |
+| Euler V2 | `euler` | mainnet | Stub — needs vault aggregation |
+
+Only zero-fee providers are included. Aave V3 (0.05% fee) is excluded — it has the deepest liquidity but the fee erodes arbitrage margins.
 
 ### Step 4: Cross-DEX Enrichment (`--cross-dex`)
 
@@ -204,7 +220,7 @@ node discovery/discover.js --chain <chain> --report [--timestamp <ts>]
 for chain in mainnet base arbitrum; do
   node discovery/discover.js --chain $chain --protocol all
   node discovery/discover.js --chain $chain --dex all
-  node discovery/discover.js --chain $chain --flash-loan
+  node discovery/discover.js --chain $chain --flash-loan all
   node discovery/discover.js --chain $chain --cross-dex all
 done
 
@@ -229,7 +245,7 @@ wait
 
 # Then DEX + flash loan in parallel
 node discovery/discover.js --chain mainnet --dex all &
-node discovery/discover.js --chain mainnet --flash-loan &
+node discovery/discover.js --chain mainnet --flash-loan all &
 wait
 
 # Then merge + report

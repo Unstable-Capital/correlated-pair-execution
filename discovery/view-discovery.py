@@ -274,11 +274,13 @@ def render_merged_snapshot(data, out):
         total_tvl = sum(p['tvlUsd'] for p in pools if p.get('tvlUsd'))
         tvl_str = fmt_usd(total_tvl) if total_tvl > 0 else '-'
         dex_str = _fmt_dex_pools(pools)
-        # Flash loan — best provider per token
+        # Flash loan — all providers per token, descending by liquidity
         fl_parts = []
         for sym, providers in c['flashLoan'].items():
-            best = max(providers, key=lambda p: float(p['liquidity']))
-            fl_parts.append(f'{sym}: {fmt_liquidity(best["liquidity"])} ({best["provider"]})')
+            sorted_provs = sorted(providers, key=lambda p: float(p['liquidity']), reverse=True)
+            prov_strs = [f'{fmt_liquidity(p["liquidity"])}({p["provider"]})' for p in sorted_provs if float(p['liquidity']) > 0]
+            if prov_strs:
+                fl_parts.append(f'{sym}: {", ".join(prov_strs)}')
         fl_str = '; '.join(fl_parts) if fl_parts else '-'
 
         dl_comp = c.get('defillamaComparison')
@@ -319,11 +321,14 @@ def render_merged_snapshot(data, out):
 
         if c['flashLoan']:
             out.write(f'\n**Flash Loan Liquidity:**\n\n')
-            out.write(f'| Token | Provider | Liquidity |\n')
-            out.write(f'|-------|----------|-----------|\n')
+            out.write(f'| Token | Provider | Liquidity | Fee |\n')
+            out.write(f'|-------|----------|-----------|-----|\n')
             for sym, providers in c['flashLoan'].items():
-                for p in providers:
-                    out.write(f'| {sym} | {p["provider"]} | {fmt_liquidity(p["liquidity"])} |\n')
+                sorted_provs = sorted(providers, key=lambda p: float(p['liquidity']), reverse=True)
+                for p in sorted_provs:
+                    if float(p['liquidity']) > 0:
+                        fee_str = f'{p["fee"]*100:.2f}%' if p.get('fee') else 'free'
+                        out.write(f'| {sym} | {p["provider"]} | {fmt_liquidity(p["liquidity"])} | {fee_str} |\n')
 
         out.write('\n')
 

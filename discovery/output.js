@@ -194,15 +194,15 @@ export function writeDexOutput(timestamp, chain, adapterName, poolMap) {
  * @param {import('./flash-loan/IFlashLoanAdapter.js').FlashLoanLiquidity[]} liquidity
  * @returns {string} Path to the written file
  */
-export function writeFlashLoanOutput(timestamp, chain, providers, liquidity) {
+export function writeFlashLoanOutput(timestamp, chain, adapterName, liquidity) {
   ensureDir(RAW_DIR);
-  const filePath = path.join(RAW_DIR, `${chain}_flash_${timestamp}.json`);
+  const filePath = path.join(RAW_DIR, `${chain}_flash_${adapterName}_${timestamp}.json`);
 
   const data = {
     meta: {
       timestamp: new Date().toISOString(),
       chain,
-      providers,
+      provider: adapterName,
       tokenCount: liquidity.length,
     },
     liquidity,
@@ -309,11 +309,15 @@ export function readDexOutputs(chain) {
  * @returns {import('./flash-loan/IFlashLoanAdapter.js').FlashLoanLiquidity[]}
  */
 export function readFlashLoanOutput(chain) {
-  const latest = findLatestRawFile(`${chain}_flash`);
-  if (!latest) return [];
+  const isFlash = (f) => f.includes('_flash_');
+  const files = findLatestRawFiles(chain, isFlash);
 
-  const data = JSON.parse(fs.readFileSync(latest, 'utf8'));
-  return data.liquidity || [];
+  const allLiquidity = [];
+  for (const filePath of files) {
+    const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    allLiquidity.push(...(data.liquidity || []));
+  }
+  return allLiquidity;
 }
 
 /**
