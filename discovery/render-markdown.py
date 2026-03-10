@@ -228,20 +228,60 @@ def _fmt_token_pair_tvl(val_t0, val_t1):
 
 def _best_ltv_overall(c):
     """Get the best LTV string across all markets for a candidate.
-    Prefers eMode over normal (same semantics as _best_ltv_label).
-    Returns 'E90.00%', '80.00%', or '-'."""
-    best_emode = None
-    best_normal = None
-    for m in c['lendingMarkets']:
-        emode = m.get('eModeLtv')
-        normal = m.get('ltv')
-        if emode is not None and (best_emode is None or emode > best_emode):
-            best_emode = emode
-        if normal is not None and (best_normal is None or normal > best_normal):
-            best_normal = normal
-    if best_emode is not None:
-        return f'E{fmt_pct(best_emode)}'
-    return fmt_pct(best_normal)
+    If qualifyingDirections is set, shows per-direction values (e.g., '→E90% ←96%').
+    Otherwise shows a single best value across all markets."""
+    dirs = c.get('qualifyingDirections')
+    if dirs:
+        return _directional_best_ltv(c)
+    # Non-filtered: single best across all markets
+    return _best_ltv_label(c['lendingMarkets'])
+
+
+def _directional_best_ltv(c):
+    """Compute best LTV per qualifying direction. Returns e.g., '→E90% ←96%'."""
+    t0_sym = c['token0']['symbol']
+    dirs = c.get('qualifyingDirections', [])
+    markets = c['lendingMarkets']
+    fwd_markets = [m for m in markets if _parse_direction(m, t0_sym, '') == 'fwd']
+    rev_markets = [m for m in markets if _parse_direction(m, t0_sym, '') == 'rev']
+    parts = []
+    if 'fwd' in dirs and fwd_markets:
+        parts.append(f'→{_best_ltv_label(fwd_markets)}')
+    if 'rev' in dirs and rev_markets:
+        parts.append(f'←{_best_ltv_label(rev_markets)}')
+    return ' '.join(parts) if parts else '-'
+
+
+def _best_borrow_apr(c):
+    """Get the best (lowest) borrow APR string for a candidate.
+    If qualifyingDirections is set, shows per-direction values."""
+    dirs = c.get('qualifyingDirections')
+    if dirs:
+        return _directional_best_apr(c)
+    aprs = [m['borrowApr'] for m in c['lendingMarkets']
+            if m.get('borrowApr') is not None and m['borrowApr'] > 0]
+    return fmt_apr(min(aprs)) if aprs else '-'
+
+
+def _directional_best_apr(c):
+    """Compute best (lowest) borrow APR per qualifying direction."""
+    t0_sym = c['token0']['symbol']
+    dirs = c.get('qualifyingDirections', [])
+    markets = c['lendingMarkets']
+    fwd_markets = [m for m in markets if _parse_direction(m, t0_sym, '') == 'fwd']
+    rev_markets = [m for m in markets if _parse_direction(m, t0_sym, '') == 'rev']
+    parts = []
+    if 'fwd' in dirs:
+        aprs = [m['borrowApr'] for m in fwd_markets
+                if m.get('borrowApr') is not None and m['borrowApr'] > 0]
+        if aprs:
+            parts.append(f'→{fmt_apr(min(aprs))}')
+    if 'rev' in dirs:
+        aprs = [m['borrowApr'] for m in rev_markets
+                if m.get('borrowApr') is not None and m['borrowApr'] > 0]
+        if aprs:
+            parts.append(f'←{fmt_apr(min(aprs))}')
+    return ' '.join(parts) if parts else '-'
 
 
 def _direction_label(c):
@@ -350,9 +390,7 @@ def render_merged_snapshot(data, out):
         pair_label = c['pair'] + _direction_label(c)
         proto_str, t0_supply, t0_borrow, t1_supply, t1_borrow = _build_protocol_summary(c)
         best_ltv_str = _best_ltv_overall(c)
-        # Best (lowest) borrow APR
-        aprs = [m['borrowApr'] for m in c['lendingMarkets'] if m['borrowApr'] is not None and m['borrowApr'] > 0]
-        best_apr = min(aprs) if aprs else None
+        best_apr_str = _best_borrow_apr(c)
         # Per-token supply/borrow TVL
         supply_str = _fmt_token_pair_tvl(t0_supply, t1_supply)
         borrow_str = _fmt_token_pair_tvl(t0_borrow, t1_borrow)
@@ -377,7 +415,7 @@ def render_merged_snapshot(data, out):
         gecko_tvl_str = fmt_usd(gecko_comp['totalTvlUsd']) if gecko_comp and gecko_comp.get('totalTvlUsd') is not None else '-'
         dexscr_comp = c.get('dexScreenerComparison')
         dexscr_tvl_str = fmt_usd(dexscr_comp['totalTvlUsd']) if dexscr_comp and dexscr_comp.get('totalTvlUsd') is not None else '-'
-        out.write(f'| {pair_label} | {c["category"]} | {proto_str} | {best_ltv_str} | {supply_str} | {borrow_str} | {fmt_apr(best_apr)} | {dex_str} | {tvl_str} | {dl_tvl_str} | {gecko_tvl_str} | {dexscr_tvl_str} | {fl_str} |\n')
+        out.write(f'| {pair_label} | {c["category"]} | {proto_str} | {best_ltv_str} | {supply_str} | {borrow_str} | {best_apr_str} | {dex_str} | {tvl_str} | {dl_tvl_str} | {gecko_tvl_str} | {dexscr_tvl_str} | {fl_str} |\n')
 
     out.write('\n')
 
@@ -579,8 +617,8 @@ def render_directory(dirpath, out, json_files=None):
     out.write('## All Correlated Pairs (by DEX TVL)\n\n')
     dir_note = ' Direction suffix (→/←/↔) shown when filters are applied.' if has_filters else ''
     out.write(f'> Pair is token0/token1 (sorted by address). All values in protocol brackets are token0/token1. → = collateralize token0 borrow token1, ← = reverse. Bidirectional protocols show both.{dir_note}\n\n')
-    out.write(f'| Chain | Pair | Cat | Protocols | Best LTV | Supply TVL (t0 / t1) | Borrow TVL (t0 / t1) | DEX Pools (>{tvl_threshold_label}) | Total DEX TVL | DeFiLlama TVL | Gecko TVL | DexScreener TVL |\n')
-    out.write(f'|-------|------|-----|-----------|----------|----------------------|----------------------|-----------|---------------|---------------|-----------|------------------|\n')
+    out.write(f'| Chain | Pair | Cat | Protocols | Best LTV | Supply TVL (t0 / t1) | Borrow TVL (t0 / t1) | Best Borrow APR | DEX Pools (>{tvl_threshold_label}) | Total DEX TVL | DeFiLlama TVL | Gecko TVL | DexScreener TVL |\n')
+    out.write(f'|-------|------|-----|-----------|----------|----------------------|----------------------|-----------------|-----------|---------------|---------------|-----------|------------------|\n')
 
     all_pairs = []
     for data in all_data:
@@ -597,6 +635,7 @@ def render_directory(dirpath, out, json_files=None):
         pair_label = c['pair'] + _direction_label(c)
         proto_str, t0_supply, t0_borrow, t1_supply, t1_borrow = _build_protocol_summary(c)
         best_ltv_str = _best_ltv_overall(c)
+        best_apr_str = _best_borrow_apr(c)
         supply_str = _fmt_token_pair_tvl(t0_supply, t1_supply)
         borrow_str = _fmt_token_pair_tvl(t0_borrow, t1_borrow)
         dex_str = _fmt_dex_pools(pools)
@@ -607,7 +646,7 @@ def render_directory(dirpath, out, json_files=None):
         gecko_tvl_str = fmt_usd(gecko_comp['totalTvlUsd']) if gecko_comp and gecko_comp.get('totalTvlUsd') is not None else '-'
         dexscr_comp = c.get('dexScreenerComparison')
         dexscr_tvl_str = fmt_usd(dexscr_comp['totalTvlUsd']) if dexscr_comp and dexscr_comp.get('totalTvlUsd') is not None else '-'
-        out.write(f'| {chain} | {pair_label} | {c["category"]} | {proto_str} | {best_ltv_str} | {supply_str} | {borrow_str} | {dex_str} | {tvl_str} | {dl_tvl_str} | {gecko_tvl_str} | {dexscr_tvl_str} |\n')
+        out.write(f'| {chain} | {pair_label} | {c["category"]} | {proto_str} | {best_ltv_str} | {supply_str} | {borrow_str} | {best_apr_str} | {dex_str} | {tvl_str} | {dl_tvl_str} | {gecko_tvl_str} | {dexscr_tvl_str} |\n')
 
     out.write('\n')
 
