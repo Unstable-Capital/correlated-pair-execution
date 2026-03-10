@@ -227,23 +227,20 @@ def _fmt_token_pair_tvl(val_t0, val_t1):
 
 
 def _best_ltv_overall(c):
-    """Get the best LTV string across all markets for a candidate.
-    If qualifyingDirections is set, shows per-direction values (e.g., '→E90% ←96%').
-    Otherwise shows a single best value across all markets."""
-    dirs = c.get('qualifyingDirections')
-    if dirs:
-        return _directional_best_ltv(c)
-    # Non-filtered: single best across all markets
-    return _best_ltv_label(c['lendingMarkets'])
-
-
-def _directional_best_ltv(c):
-    """Compute best LTV per qualifying direction. Returns e.g., '→E90% ←96%'."""
+    """Get the best LTV string per direction. Returns e.g., '→E90% ←96%'.
+    Uses qualifyingDirections if set, otherwise infers from market data."""
     t0_sym = c['token0']['symbol']
-    dirs = c.get('qualifyingDirections', [])
+    dirs = c.get('qualifyingDirections')
     markets = c['lendingMarkets']
     fwd_markets = [m for m in markets if _parse_direction(m, t0_sym, '') == 'fwd']
     rev_markets = [m for m in markets if _parse_direction(m, t0_sym, '') == 'rev']
+    # If no qualifyingDirections, show all directions that have markets
+    if not dirs:
+        dirs = []
+        if fwd_markets:
+            dirs.append('fwd')
+        if rev_markets:
+            dirs.append('rev')
     parts = []
     if 'fwd' in dirs and fwd_markets:
         parts.append(f'→{_best_ltv_label(fwd_markets)}')
@@ -253,23 +250,19 @@ def _directional_best_ltv(c):
 
 
 def _best_borrow_apr(c):
-    """Get the best (lowest) borrow APR string for a candidate.
-    If qualifyingDirections is set, shows per-direction values."""
-    dirs = c.get('qualifyingDirections')
-    if dirs:
-        return _directional_best_apr(c)
-    aprs = [m['borrowApr'] for m in c['lendingMarkets']
-            if m.get('borrowApr') is not None and m['borrowApr'] > 0]
-    return fmt_apr(min(aprs)) if aprs else '-'
-
-
-def _directional_best_apr(c):
-    """Compute best (lowest) borrow APR per qualifying direction."""
+    """Get the best (lowest) borrow APR string per direction.
+    Uses qualifyingDirections if set, otherwise infers from market data."""
     t0_sym = c['token0']['symbol']
-    dirs = c.get('qualifyingDirections', [])
+    dirs = c.get('qualifyingDirections')
     markets = c['lendingMarkets']
     fwd_markets = [m for m in markets if _parse_direction(m, t0_sym, '') == 'fwd']
     rev_markets = [m for m in markets if _parse_direction(m, t0_sym, '') == 'rev']
+    if not dirs:
+        dirs = []
+        if fwd_markets:
+            dirs.append('fwd')
+        if rev_markets:
+            dirs.append('rev')
     parts = []
     if 'fwd' in dirs:
         aprs = [m['borrowApr'] for m in fwd_markets
