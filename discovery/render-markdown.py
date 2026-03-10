@@ -226,6 +226,55 @@ def _fmt_token_pair_tvl(val_t0, val_t1):
     return '-'
 
 
+def _best_ltv_overall(c):
+    """Get the best LTV string across all markets for a candidate.
+    Prefers eMode over normal (same semantics as _best_ltv_label).
+    Returns 'E90.00%', '80.00%', or '-'."""
+    best_emode = None
+    best_normal = None
+    for m in c['lendingMarkets']:
+        emode = m.get('eModeLtv')
+        normal = m.get('ltv')
+        if emode is not None and (best_emode is None or emode > best_emode):
+            best_emode = emode
+        if normal is not None and (best_normal is None or normal > best_normal):
+            best_normal = normal
+    if best_emode is not None:
+        return f'E{fmt_pct(best_emode)}'
+    return fmt_pct(best_normal)
+
+
+def _direction_label(c):
+    """Get direction indicator for a filtered candidate.
+    Returns ' →', ' ←', ' ↔', or '' based on qualifyingDirections field."""
+    dirs = c.get('qualifyingDirections')
+    if not dirs:
+        return ''
+    has_fwd = 'fwd' in dirs
+    has_rev = 'rev' in dirs
+    if has_fwd and has_rev:
+        return ' ↔'
+    if has_fwd:
+        return ' →'
+    return ' ←'
+
+
+def _fmt_filter_criteria(fc):
+    """Format filter criteria dict into a human-readable string."""
+    parts = []
+    if 'minLtv' in fc:
+        parts.append(f'LTV ≥ {fc["minLtv"]*100:.0f}%')
+    if 'minSupplyTvl' in fc:
+        parts.append(f'Supply ≥ ${_fmt_filter_num(fc["minSupplyTvl"])}')
+    if 'minDexTvl' in fc:
+        parts.append(f'DEX TVL ≥ ${_fmt_filter_num(fc["minDexTvl"])}')
+    if 'minDexTvlShare' in fc:
+        parts.append(f'DEX share ≥ {fc["minDexTvlShare"]*100:.0f}%')
+    if 'minFlashLoanUsd' in fc:
+        parts.append(f'Flash loan ≥ ${_fmt_filter_num(fc["minFlashLoanUsd"])}')
+    return ', '.join(parts)
+
+
 def _fmt_dex_pools(pools):
     """Format all DEX pools in descending TVL order."""
     if not pools:
@@ -263,19 +312,8 @@ def render_merged_snapshot(data, out):
     fc = meta.get('filterCriteria', {})
     if fc:
         filtered_from = meta.get('filteredFrom')
-        parts = []
-        if 'minLtv' in fc:
-            parts.append(f'LTV ≥ {fc["minLtv"]*100:.0f}%')
-        if 'minSupplyTvl' in fc:
-            parts.append(f'Supply ≥ ${_fmt_filter_num(fc["minSupplyTvl"])}')
-        if 'minDexTvl' in fc:
-            parts.append(f'DEX TVL ≥ ${_fmt_filter_num(fc["minDexTvl"])}')
-        if 'minDexTvlShare' in fc:
-            parts.append(f'DEX share ≥ {fc["minDexTvlShare"]*100:.0f}%')
-        if 'minFlashLoanUsd' in fc:
-            parts.append(f'Flash loan ≥ ${_fmt_filter_num(fc["minFlashLoanUsd"])}')
-        if parts:
-            filter_str = ', '.join(parts)
+        filter_str = _fmt_filter_criteria(fc)
+        if filter_str:
             if filtered_from:
                 out.write(f'| **Filters** | {filter_str} ({len(candidates)}/{filtered_from} pairs) |\n')
             else:
@@ -303,25 +341,15 @@ def render_merged_snapshot(data, out):
     # Top pairs table — sorted by total lending TVL
     tvl_threshold_label = fmt_usd(MIN_POOL_TVL_USD).replace('$', '')
     out.write(f'## Correlated Pairs ({len(candidates)})\n\n')
-    out.write(f'> Pair is token0/token1 (sorted by address). All values in protocol brackets are token0/token1. → = collateralize token0 borrow token1, ← = reverse. Bidirectional protocols show both.\n\n')
+    dir_note = ' Direction suffix (→/←/↔) shown when filters are applied.' if fc else ''
+    out.write(f'> Pair is token0/token1 (sorted by address). All values in protocol brackets are token0/token1. → = collateralize token0 borrow token1, ← = reverse. Bidirectional protocols show both.{dir_note}\n\n')
     out.write(f'| Pair | Cat | Protocols | Best LTV | Supply TVL (t0 / t1) | Borrow TVL (t0 / t1) | Best Borrow APR | DEX Pools (>{tvl_threshold_label}) | Total DEX TVL | DeFiLlama TVL | Gecko TVL | DexScreener TVL | Flash Loan |\n')
     out.write(f'|------|-----|-----------|----------|----------------------|----------------------|-----------------|-----------|---------------|---------------|-----------|-----------------|------------|\n')
 
     for c in candidates:
+        pair_label = c['pair'] + _direction_label(c)
         proto_str, t0_supply, t0_borrow, t1_supply, t1_borrow = _build_protocol_summary(c)
-        # Use best (highest) LTV across markets — prefer eMode if available
-        best_ltv = None
-        best_from_emode = False
-        for m in c['lendingMarkets']:
-            emode_ltv = m.get('eModeLtv')
-            normal_ltv = m.get('ltv')
-            if emode_ltv and (best_ltv is None or emode_ltv > best_ltv):
-                best_ltv = emode_ltv
-                best_from_emode = True
-            if normal_ltv and (best_ltv is None or normal_ltv > best_ltv):
-                best_ltv = normal_ltv
-                best_from_emode = False
-        best_ltv_str = f'E{fmt_pct(best_ltv)}' if best_from_emode and best_ltv else fmt_pct(best_ltv)
+        best_ltv_str = _best_ltv_overall(c)
         # Best (lowest) borrow APR
         aprs = [m['borrowApr'] for m in c['lendingMarkets'] if m['borrowApr'] is not None and m['borrowApr'] > 0]
         best_apr = min(aprs) if aprs else None
@@ -349,7 +377,7 @@ def render_merged_snapshot(data, out):
         gecko_tvl_str = fmt_usd(gecko_comp['totalTvlUsd']) if gecko_comp and gecko_comp.get('totalTvlUsd') is not None else '-'
         dexscr_comp = c.get('dexScreenerComparison')
         dexscr_tvl_str = fmt_usd(dexscr_comp['totalTvlUsd']) if dexscr_comp and dexscr_comp.get('totalTvlUsd') is not None else '-'
-        out.write(f'| {c["pair"]} | {c["category"]} | {proto_str} | {best_ltv_str} | {supply_str} | {borrow_str} | {fmt_apr(best_apr)} | {dex_str} | {tvl_str} | {dl_tvl_str} | {gecko_tvl_str} | {dexscr_tvl_str} | {fl_str} |\n')
+        out.write(f'| {pair_label} | {c["category"]} | {proto_str} | {best_ltv_str} | {supply_str} | {borrow_str} | {fmt_apr(best_apr)} | {dex_str} | {tvl_str} | {dl_tvl_str} | {gecko_tvl_str} | {dexscr_tvl_str} | {fl_str} |\n')
 
     out.write('\n')
 
@@ -485,112 +513,159 @@ def render_flash_loan_history(filepath, out, chain_filter=None, token_filter=Non
         out.write('\n')
 
 
-def render_directory(dirpath, out):
-    """Render all merged chain snapshots in a directory."""
-    chain_files = sorted(Path(dirpath).glob('*.json'))
-    # Only merged files (no underscore = not per-protocol)
-    merged = [f for f in chain_files if '_' not in f.stem]
-    intermediate = [f for f in chain_files if '_' in f.stem]
+def render_directory(dirpath, out, json_files=None):
+    """Render all merged chain snapshots in a directory (or from explicit file list)."""
+    if json_files:
+        chain_files = sorted(json_files)
+        merged = chain_files  # explicit files are all treated as merged
+        intermediate = []
+    else:
+        chain_files = sorted(Path(dirpath).glob('*.json'))
+        # Only merged files (no underscore = not per-protocol)
+        merged = [f for f in chain_files if '_' not in f.stem]
+        intermediate = [f for f in chain_files if '_' in f.stem]
 
     if not merged and not intermediate:
         out.write('# Discovery Snapshot Directory\n\nNo JSON files found.\n')
         return
 
-    out.write(f'# Discovery Snapshot: {Path(dirpath).name}\n\n')
+    # Load all merged data
+    all_data = []
+    for f in merged:
+        with open(f) as fh:
+            all_data.append(json.load(fh))
+
+    # Check if any chain has filter criteria
+    has_filters = any(d.get('meta', {}).get('filterCriteria') for d in all_data)
+    title_suffix = ' (Filtered)' if has_filters else ''
+
+    out.write(f'# Discovery Snapshot: {Path(dirpath).name}{title_suffix}\n\n')
+
+    # Show filter criteria if present (from first chain that has them)
+    if has_filters:
+        fc = next((d['meta']['filterCriteria'] for d in all_data if d.get('meta', {}).get('filterCriteria')), {})
+        filter_str = _fmt_filter_criteria(fc)
+        if filter_str:
+            out.write(f'**Filters:** {filter_str}\n\n')
 
     # Cross-chain summary
-    if merged:
-        out.write('## Cross-Chain Summary\n\n')
+    out.write('## Cross-Chain Summary\n\n')
+    if has_filters:
+        out.write('| Chain | Lending Markets | Correlated Pairs | Filtered Pairs | → only | ← only | ↔ both |\n')
+        out.write('|-------|----------------|-----------------|----------------|--------|--------|--------|\n')
+    else:
         out.write('| Chain | Lending Markets | Lending Market Correlated Pairs | Has DEX Pools | Uncategorized Tokens |\n')
         out.write('|-------|----------------|-------------------------------|---------------|----------------------|\n')
 
-        for f in merged:
-            with open(f) as fh:
-                data = json.load(fh)
-            meta = data['meta']
-            dex_count = sum(1 for c in data['candidates']
+    for data in all_data:
+        meta = data['meta']
+        candidates = data['candidates']
+        if has_filters:
+            filtered_from = meta.get('filteredFrom', len(candidates))
+            fwd_only = sum(1 for c in candidates if (dirs := set(c.get('qualifyingDirections', []))) == {'fwd'})
+            rev_only = sum(1 for c in candidates if (dirs := set(c.get('qualifyingDirections', []))) == {'rev'})
+            bidir = sum(1 for c in candidates if {'fwd', 'rev'} <= set(c.get('qualifyingDirections', [])))
+            out.write(f'| {meta["chain"]} | {meta["totalMarketsScanned"]} | {filtered_from} | {len(candidates)} | {fwd_only} | {rev_only} | {bidir} |\n')
+        else:
+            dex_count = sum(1 for c in candidates
                            if any(p.get('tvlUsd', 0) >= MIN_POOL_TVL_USD
                                   for p in c.get('dexPools', c.get('uniswapV3Pools', []))))
             out.write(f'| {meta["chain"]} | {meta["totalMarketsScanned"]} | {meta["correlatedPairsFound"]} | {dex_count} | {meta["uncategorizedTokenCount"]} |\n')
 
-        out.write('\n')
+    out.write('\n')
 
     # Top pairs across all chains
-    if merged:
-        tvl_threshold_label = fmt_usd(MIN_POOL_TVL_USD).replace('$', '')
-        out.write('## All Correlated Pairs (by DEX TVL)\n\n')
-        out.write(f'> Pair is token0/token1 (sorted by address). All values in protocol brackets are token0/token1. → = collateralize token0 borrow token1, ← = reverse. Bidirectional protocols show both.\n\n')
-        out.write(f'| Chain | Pair | Cat | Protocols | Best LTV | Supply TVL (t0 / t1) | Borrow TVL (t0 / t1) | DEX Pools (>{tvl_threshold_label}) | Total DEX TVL | DeFiLlama TVL | Gecko TVL | DexScreener TVL |\n')
-        out.write(f'|-------|------|-----|-----------|----------|----------------------|----------------------|-----------|---------------|---------------|-----------|------------------|\n')
+    tvl_threshold_label = fmt_usd(MIN_POOL_TVL_USD).replace('$', '')
+    out.write('## All Correlated Pairs (by DEX TVL)\n\n')
+    dir_note = ' Direction suffix (→/←/↔) shown when filters are applied.' if has_filters else ''
+    out.write(f'> Pair is token0/token1 (sorted by address). All values in protocol brackets are token0/token1. → = collateralize token0 borrow token1, ← = reverse. Bidirectional protocols show both.{dir_note}\n\n')
+    out.write(f'| Chain | Pair | Cat | Protocols | Best LTV | Supply TVL (t0 / t1) | Borrow TVL (t0 / t1) | DEX Pools (>{tvl_threshold_label}) | Total DEX TVL | DeFiLlama TVL | Gecko TVL | DexScreener TVL |\n')
+    out.write(f'|-------|------|-----|-----------|----------|----------------------|----------------------|-----------|---------------|---------------|-----------|------------------|\n')
 
-        all_pairs = []
-        for f in merged:
-            with open(f) as fh:
-                data = json.load(fh)
-            chain = data['meta']['chain']
-            for c in data['candidates']:
-                pools = [p for p in c.get('dexPools', c.get('uniswapV3Pools', []))
-                         if p.get('tvlUsd', 0) >= MIN_POOL_TVL_USD]
-                total_tvl = sum(p['tvlUsd'] for p in pools if p.get('tvlUsd'))
-                all_pairs.append((chain, c, pools, total_tvl))
+    all_pairs = []
+    for data in all_data:
+        chain = data['meta']['chain']
+        for c in data['candidates']:
+            pools = [p for p in c.get('dexPools', c.get('uniswapV3Pools', []))
+                     if p.get('tvlUsd', 0) >= MIN_POOL_TVL_USD]
+            total_tvl = sum(p['tvlUsd'] for p in pools if p.get('tvlUsd'))
+            all_pairs.append((chain, c, pools, total_tvl))
 
-        all_pairs.sort(key=lambda x: x[3], reverse=True)
+    all_pairs.sort(key=lambda x: x[3], reverse=True)
 
-        for chain, c, pools, total_tvl in all_pairs:
-            proto_str, t0_supply, t0_borrow, t1_supply, t1_borrow = _build_protocol_summary(c)
-            best_ltv = None
-            best_from_emode = False
-            for m in c['lendingMarkets']:
-                emode_ltv = m.get('eModeLtv')
-                normal_ltv = m.get('ltv')
-                if emode_ltv and (best_ltv is None or emode_ltv > best_ltv):
-                    best_ltv = emode_ltv
-                    best_from_emode = True
-                if normal_ltv and (best_ltv is None or normal_ltv > best_ltv):
-                    best_ltv = normal_ltv
-                    best_from_emode = False
-            best_ltv_str = f'E{fmt_pct(best_ltv)}' if best_from_emode and best_ltv else fmt_pct(best_ltv)
-            supply_str = _fmt_token_pair_tvl(t0_supply, t1_supply)
-            borrow_str = _fmt_token_pair_tvl(t0_borrow, t1_borrow)
-            dex_str = _fmt_dex_pools(pools)
-            tvl_str = fmt_usd(total_tvl) if total_tvl > 0 else '-'
-            dl_comp = c.get('defillamaComparison')
-            dl_tvl_str = fmt_usd(dl_comp['totalTvlUsd']) if dl_comp and dl_comp.get('totalTvlUsd') is not None else '-'
-            gecko_comp = c.get('geckoTerminalComparison')
-            gecko_tvl_str = fmt_usd(gecko_comp['totalTvlUsd']) if gecko_comp and gecko_comp.get('totalTvlUsd') is not None else '-'
-            dexscr_comp = c.get('dexScreenerComparison')
-            dexscr_tvl_str = fmt_usd(dexscr_comp['totalTvlUsd']) if dexscr_comp and dexscr_comp.get('totalTvlUsd') is not None else '-'
-            out.write(f'| {chain} | {c["pair"]} | {c["category"]} | {proto_str} | {best_ltv_str} | {supply_str} | {borrow_str} | {dex_str} | {tvl_str} | {dl_tvl_str} | {gecko_tvl_str} | {dexscr_tvl_str} |\n')
+    for chain, c, pools, total_tvl in all_pairs:
+        pair_label = c['pair'] + _direction_label(c)
+        proto_str, t0_supply, t0_borrow, t1_supply, t1_borrow = _build_protocol_summary(c)
+        best_ltv_str = _best_ltv_overall(c)
+        supply_str = _fmt_token_pair_tvl(t0_supply, t1_supply)
+        borrow_str = _fmt_token_pair_tvl(t0_borrow, t1_borrow)
+        dex_str = _fmt_dex_pools(pools)
+        tvl_str = fmt_usd(total_tvl) if total_tvl > 0 else '-'
+        dl_comp = c.get('defillamaComparison')
+        dl_tvl_str = fmt_usd(dl_comp['totalTvlUsd']) if dl_comp and dl_comp.get('totalTvlUsd') is not None else '-'
+        gecko_comp = c.get('geckoTerminalComparison')
+        gecko_tvl_str = fmt_usd(gecko_comp['totalTvlUsd']) if gecko_comp and gecko_comp.get('totalTvlUsd') is not None else '-'
+        dexscr_comp = c.get('dexScreenerComparison')
+        dexscr_tvl_str = fmt_usd(dexscr_comp['totalTvlUsd']) if dexscr_comp and dexscr_comp.get('totalTvlUsd') is not None else '-'
+        out.write(f'| {chain} | {pair_label} | {c["category"]} | {proto_str} | {best_ltv_str} | {supply_str} | {borrow_str} | {dex_str} | {tvl_str} | {dl_tvl_str} | {gecko_tvl_str} | {dexscr_tvl_str} |\n')
 
-        out.write('\n')
+    out.write('\n')
 
     # File listing
-    out.write('## Files\n\n')
-    out.write('| File | Size |\n|------|------|\n')
-    for f in chain_files:
-        size = f.stat().st_size
-        if size >= 1_000_000:
-            size_str = f'{size / 1e6:.1f}M'
-        elif size >= 1_000:
-            size_str = f'{size / 1e3:.0f}K'
-        else:
-            size_str = f'{size}B'
-        label = 'merged' if '_' not in f.stem else 'intermediate'
-        out.write(f'| `{f.name}` ({label}) | {size_str} |\n')
-    out.write('\n')
+    if not json_files:
+        out.write('## Files\n\n')
+        out.write('| File | Size |\n|------|------|\n')
+        for f in chain_files:
+            size = f.stat().st_size
+            if size >= 1_000_000:
+                size_str = f'{size / 1e6:.1f}M'
+            elif size >= 1_000:
+                size_str = f'{size / 1e3:.0f}K'
+            else:
+                size_str = f'{size}B'
+            label = 'merged' if '_' not in f.stem else 'intermediate'
+            out.write(f'| `{f.name}` ({label}) | {size_str} |\n')
+        out.write('\n')
 
 
 def main():
     parser = argparse.ArgumentParser(description='Render discovery snapshots as markdown')
-    parser.add_argument('path', help='Path to snapshot JSON, NDJSON, or snapshot directory')
+    parser.add_argument('path', nargs='+', help='Path(s) to snapshot JSON, NDJSON, or snapshot directory. Multiple JSON files → cross-chain overview.')
     parser.add_argument('-o', '--output', help='Write to file instead of stdout')
     parser.add_argument('--chain', help='Filter flash loan history by chain')
     parser.add_argument('--token', help='Filter flash loan history by token symbol')
     args = parser.parse_args()
 
-    path = Path(args.path)
-    if path.is_symlink():
-        path = path.resolve()
+    paths = [Path(p).resolve() if Path(p).is_symlink() else Path(p) for p in args.path]
+
+    # Multiple JSON files → cross-chain overview
+    if len(paths) > 1:
+        json_files = [p for p in paths if p.suffix == '.json']
+        if not json_files:
+            print('When passing multiple paths, all must be JSON files.', file=sys.stderr)
+            sys.exit(1)
+        output_path = args.output
+        # Auto-name with filter suffix from first file
+        if output_path:
+            try:
+                with open(json_files[0]) as f:
+                    first_data = json.load(f)
+                suffix = filter_filename_suffix(first_data.get('meta', {}))
+                if suffix:
+                    p = Path(output_path)
+                    output_path = str(p.with_stem(p.stem + suffix))
+            except (json.JSONDecodeError, KeyError):
+                pass
+        out = open(output_path, 'w') if output_path else sys.stdout
+        try:
+            render_directory(json_files[0].parent, out, json_files=json_files)
+        finally:
+            if output_path:
+                out.close()
+                print(f'Wrote {output_path}', file=sys.stderr)
+        return
+
+    path = paths[0]
 
     # Pre-load JSON files once (used for both filter suffix and rendering)
     json_data = None

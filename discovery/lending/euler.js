@@ -355,6 +355,9 @@ export class EulerLendingAdapter extends ILendingAdapter {
           continue;
         }
 
+        // Skip self-referencing markets (same underlying for collateral and loan)
+        if (collateralAsset.toLowerCase() === info.asset.toLowerCase()) continue;
+
         const marketId = `euler-v2-${borrowVault.slice(0, 10)}-${collateralVault.slice(0, 10)}`;
 
         markets.push({

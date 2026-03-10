@@ -4,21 +4,29 @@
  * Discovery Filter — filters merged snapshot candidates by configurable criteria.
  *
  * Reads a merged snapshot JSON, keeps only candidates that satisfy ALL provided
- * criteria, and writes the filtered snapshot (same schema) to a new file.
- * The output can be passed directly to render-markdown.py for markdown reports.
+ * criteria in at least one DIRECTION, and writes the filtered snapshot (same schema)
+ * to a new file. The output can be passed directly to render-markdown.py.
  *
- * A candidate passes if it has at least one lending market, DEX pool, and/or
- * flash loan entry (as applicable) that satisfies ALL criteria in that category.
- * Categories are AND'd together: if both --min-ltv and --min-dex-tvl are given,
- * the candidate must have a qualifying lending market AND a qualifying DEX pool.
+ * Directional filtering:
+ *   For a direction to be viable, ALL three protocol types must satisfy their
+ *   respective criteria in that SAME direction:
+ *     - Lending: at least one market in that direction passes all lending criteria
+ *     - DEX: at least one pool passes all DEX criteria (pools are bidirectional)
+ *     - Flash loan: at least one zero-fee provider for the DEBT token of that
+ *       direction passes flash loan criteria
+ *       - Forward (→): collateralize token0, borrow token1 → flash loan for token1
+ *       - Reverse (←): collateralize token1, borrow token0 → flash loan for token0
+ *
+ *   A candidate passes if at least one direction is viable. The output includes
+ *   a `qualifyingDirections` field (array of 'fwd'/'rev') for display.
  *
  * Usage:
  *   node discovery/filter-pairs.js --input snapshots/merged/latest/mainnet.json \
- *     --min-ltv 90 \
- *     --min-supply-tvl 100000 \
- *     --min-dex-tvl 100000 \
- *     --min-dex-tvl-share 50 \
- *     --min-flash-loan-usd 100000
+ *     --lending-min-ltv 90 \
+ *     --lending-min-supply-usd 1000000 \
+ *     --dex-min-pool-usd 1000000 \
+ *     --dex-min-pool-share 50 \
+ *     --flashloan-min-liquidity-usd 1000000
  *
  *   # Generate markdown from filtered output:
  *   python3 discovery/render-markdown.py filtered/mainnet.json -o filtered-report.md
@@ -89,7 +97,7 @@ function parseArgs() {
 
 function printHelp() {
   console.log(`
-Discovery Filter — filter merged snapshot by configurable criteria
+Discovery Filter — filter merged snapshot by directional criteria
 
 Usage:
   node discovery/filter-pairs.js --input <merged.json> [options]
@@ -98,41 +106,54 @@ Options:
   --input, -i <path>                   Merged snapshot JSON (required)
   --output, -o <path>                  Output file (default: auto-named alongside input)
 
-  Lending criteria (at least one market must satisfy ALL):
+  Lending criteria (at least one market in the qualifying direction must satisfy ALL):
     --lending-min-ltv <percent>        Min LTV % (e.g., 90). Uses eMode LTV if available.
     --lending-min-supply-usd <usd>     Min lending supply TVL in USD (e.g., 1000000)
 
-  DEX criteria (at least one pool must satisfy ALL):
+  DEX criteria (at least one pool must satisfy ALL — pools are bidirectional):
     --dex-min-pool-usd <usd>           Min DEX pool TVL in USD (e.g., 1000000)
     --dex-min-pool-share <percent>     Min DEX pool share of pair's total DEX TVL (e.g., 50)
 
-  Flash loan criteria (at least one zero-fee provider must satisfy ALL):
+  Flash loan criteria (at least one zero-fee provider for the DEBT token must satisfy ALL):
     --flashloan-min-liquidity-usd <usd>  Min flash loan liquidity in USD (e.g., 1000000)
 
   --help, -h                           Show this help
 
-Criteria within a category are AND'd: a single market/pool/provider must
-satisfy all criteria in its category. Categories are also AND'd: if both
-lending and DEX criteria are provided, the candidate must have qualifying
-entries in both.
+Directional filtering:
+  For a direction to be viable, lending + DEX + flash loan must ALL qualify
+  in the SAME direction. Flash loan is checked for the debt token:
+    → (forward): collateralize token0, borrow token1 → flash loan for token1
+    ← (reverse): collateralize token1, borrow token0 → flash loan for token0
 
-Output is the same JSON schema as the merged snapshot, so render-markdown.py
-can render it directly:
+Output includes a 'qualifyingDirections' field per candidate for display:
   python3 discovery/render-markdown.py <filtered.json> -o report.md
 `);
 }
 
-// ─── Filters ─────────────────────────────────────────────────
+// ─── Direction Helpers ───────────────────────────────────────
 
 /**
- * Check if a candidate has at least one lending market satisfying all lending criteria.
+ * Parse a lending market's direction relative to the pair's token0/token1.
+ * direction format: "TOKEN0_collateral_TOKEN1_debt"
+ * Returns 'fwd' (collateralize token0) or 'rev' (collateralize token1).
  */
-function passesLendingFilter(candidate, opts) {
-  const { minLtv, minSupplyTvl } = opts;
-  if (minLtv == null && minSupplyTvl == null) return true; // no lending filter
+function parseDirection(market, token0Symbol) {
+  if (!token0Symbol) return 'rev';
+  const dir = market.direction ?? '';
+  const collSym = dir.split('_collateral_')[0] ?? '';
+  return collSym.toLowerCase() === token0Symbol.toLowerCase() ? 'fwd' : 'rev';
+}
 
-  return candidate.lendingMarkets.some((m) => {
-    // Use eMode LTV if available (it's the effective max)
+// ─── Directional Filters ─────────────────────────────────────
+
+/**
+ * Check if any lending markets in a specific direction satisfy all lending criteria.
+ */
+function hasQualifyingLending(markets, opts) {
+  const { minLtv, minSupplyTvl } = opts;
+  if (minLtv == null && minSupplyTvl == null) return true;
+
+  return markets.some((m) => {
     const effectiveLtv = m.eModeLtv ?? m.ltv;
     if (minLtv != null && (effectiveLtv == null || effectiveLtv < minLtv)) return false;
     if (minSupplyTvl != null && (m.totalSupplyUsd == null || m.totalSupplyUsd < minSupplyTvl)) return false;
@@ -141,13 +162,13 @@ function passesLendingFilter(candidate, opts) {
 }
 
 /**
- * Check if a candidate has at least one DEX pool satisfying all DEX criteria.
+ * Check if any DEX pool satisfies all DEX criteria (bidirectional).
  */
-function passesDexFilter(candidate, opts) {
+function hasQualifyingDex(candidate, opts) {
   const { minDexTvl, minDexTvlShare } = opts;
-  if (minDexTvl == null && minDexTvlShare == null) return true; // no DEX filter
+  if (minDexTvl == null && minDexTvlShare == null) return true;
 
-  const pools = candidate.dexPools || [];
+  const pools = candidate.dexPools ?? [];
   const totalDexTvl = pools.reduce((sum, p) => sum + (p.tvlUsd ?? 0), 0);
 
   return pools.some((p) => {
@@ -162,27 +183,56 @@ function passesDexFilter(candidate, opts) {
 }
 
 /**
- * Check if a candidate has at least one flash loan provider satisfying all flash loan criteria.
- * Only considers zero-fee providers (all current providers are zero-fee).
+ * Check if any flash loan provider for a specific token satisfies criteria.
  */
-function passesFlashLoanFilter(candidate, opts) {
+function hasQualifyingFlashLoan(flashEntries, opts) {
   const { minFlashLoanUsd } = opts;
-  if (minFlashLoanUsd == null) return true; // no flash loan filter
+  if (minFlashLoanUsd == null) return true;
+  if (!flashEntries || flashEntries.length === 0) return false;
 
+  return flashEntries.some((entry) => {
+    if (entry.fee && entry.fee > 0) return false; // zero-fee only
+    const usd = entry.liquidityUsd;
+    return usd != null && usd >= minFlashLoanUsd;
+  });
+}
+
+/**
+ * Determine which directions (fwd/rev) qualify for a candidate.
+ * A direction qualifies only if ALL three protocol types pass in that direction.
+ *
+ * @returns {string[]} Array of qualifying directions ('fwd' and/or 'rev'), or empty
+ */
+function getQualifyingDirections(candidate, opts) {
+  const token0Sym = candidate.token0?.symbol;
+  const token1Sym = candidate.token1?.symbol;
   const flashLoan = candidate.flashLoan || {};
+  const markets = candidate.lendingMarkets || [];
 
-  // Check across both tokens — at least one provider for either token must qualify
-  for (const entries of Object.values(flashLoan)) {
-    for (const entry of entries) {
-      // Skip providers with non-zero fees (future-proofing)
-      if (entry.fee && entry.fee > 0) continue;
+  // Split markets by direction
+  const fwdMarkets = markets.filter((m) => parseDirection(m, token0Sym) === 'fwd');
+  const revMarkets = markets.filter((m) => parseDirection(m, token0Sym) === 'rev');
 
-      const usd = entry.liquidityUsd;
-      if (usd != null && usd >= minFlashLoanUsd) return true;
-    }
+  // DEX is bidirectional — compute once
+  const dexOk = hasQualifyingDex(candidate, opts);
+
+  const directions = [];
+
+  // Forward (→): collateralize token0, borrow token1 → flash loan for token1
+  if (dexOk
+    && hasQualifyingLending(fwdMarkets, opts)
+    && hasQualifyingFlashLoan(flashLoan[token1Sym], opts)) {
+    directions.push('fwd');
   }
 
-  return false;
+  // Reverse (←): collateralize token1, borrow token0 → flash loan for token0
+  if (dexOk
+    && hasQualifyingLending(revMarkets, opts)
+    && hasQualifyingFlashLoan(flashLoan[token0Sym], opts)) {
+    directions.push('rev');
+  }
+
+  return directions;
 }
 
 // ─── Main ────────────────────────────────────────────────────
@@ -209,19 +259,22 @@ function main() {
   const hasLendingFilter = opts.minLtv != null || opts.minSupplyTvl != null;
   const hasDexFilter = opts.minDexTvl != null || opts.minDexTvlShare != null;
   const hasFlashLoanFilter = opts.minFlashLoanUsd != null;
+  const hasAnyFilter = hasLendingFilter || hasDexFilter || hasFlashLoanFilter;
 
-  if (!hasLendingFilter && !hasDexFilter && !hasFlashLoanFilter) {
+  if (!hasAnyFilter) {
     console.error('Warning: no filter criteria provided — output will match input');
   }
 
-  // Apply filters
-  const filtered = candidates.filter((c) =>
-    passesLendingFilter(c, opts) &&
-    passesDexFilter(c, opts) &&
-    passesFlashLoanFilter(c, opts)
-  );
+  // Apply directional filters
+  const filtered = [];
+  for (const c of candidates) {
+    const dirs = hasAnyFilter ? getQualifyingDirections(c, opts) : ['fwd', 'rev'];
+    if (dirs.length > 0) {
+      filtered.push({ ...c, qualifyingDirections: dirs });
+    }
+  }
 
-  // Build output (same schema)
+  // Build output (same schema + qualifyingDirections per candidate)
   const output = {
     ...data,
     candidates: filtered,
@@ -270,20 +323,26 @@ function main() {
     console.log(`  DEX:         ${parts.join(', ')}`);
   }
   if (hasFlashLoanFilter) {
-    console.log(`  Flash loan:  liquidity ≥ $${formatNum(opts.minFlashLoanUsd)} (zero-fee only)`);
+    console.log(`  Flash loan:  liquidity ≥ $${formatNum(opts.minFlashLoanUsd)} (zero-fee, per debt token direction)`);
   }
 
   console.log('  ' + '─'.repeat(45));
   console.log(`  Candidates:  ${totalBefore} → ${filtered.length} (${totalBefore - filtered.length} removed)`);
   console.log(`  Output:      ${outputPath}`);
 
-  // Per-category breakdown
+  // Per-category and direction breakdown
   const byCat = {};
+  let fwdOnly = 0, revOnly = 0, bidir = 0;
   for (const c of filtered) {
     byCat[c.category] = (byCat[c.category] || 0) + 1;
+    const dirs = c.qualifyingDirections;
+    if (dirs.includes('fwd') && dirs.includes('rev')) bidir++;
+    else if (dirs.includes('fwd')) fwdOnly++;
+    else revOnly++;
   }
   if (Object.keys(byCat).length > 0) {
     console.log(`  By category: ${Object.entries(byCat).map(([k, v]) => `${k}:${v}`).join(', ')}`);
+    console.log(`  Directions:  → only: ${fwdOnly}, ← only: ${revOnly}, ↔ both: ${bidir}`);
   }
   console.log('');
 }
