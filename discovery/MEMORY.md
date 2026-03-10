@@ -132,7 +132,7 @@ The merge step (`--merge`) enriches these via `enrichNullUsdValues()` + `fetchOr
 2. **Aave oracle fallback** (1 multicall = 26 CU): Queries `AaveOracle.getAssetPrice()` for remaining tokens.
    Only works for tokens with Chainlink feeds — exotic tokens (PT, small DeFi) may remain unpriced.
 
-## Analysis Scripts (updated 2026-03-09)
+## Analysis Scripts (updated 2026-03-10)
 
 | Script | Location | Purpose |
 |--------|----------|---------|
@@ -140,8 +140,16 @@ The merge step (`--merge`) enriches these via `enrichNullUsdValues()` + `fetchOr
 | `filter-pairs.js` | `discovery/filter-pairs.js` | Filters merged snapshot by LTV, TVL, DEX, flash loan criteria |
 | `render-markdown.py` | `discovery/render-markdown.py` | Renders merged/filtered snapshot as markdown tables |
 | `snapshot-io.js` | `discovery/snapshot-io.js` | Read/write helpers for raw and merged snapshot files |
-| `token-categories.js` | `discovery/token-categories.js` | Token classification (ETH/USD/BTC) and correlated pair finding |
+| `token-categories.js` | `discovery/token-categories.js` | Reads from versioned JSON, exports classification functions |
+| `extract-uncategorized.js` | `discovery/extract-uncategorized.js` | Scans raw lending files, appends new tokens to categories JSON |
 | `dex-gap-analysis.js` | `discovery/dex/dex-gap-analysis.js` | Compares our DEX TVL vs 3 external providers |
+
+## Token Categorization (added 2026-03-10)
+- **Data-driven**: Categories stored in versioned JSON at `discovery/token-categories/`, symlink `latest` → current
+- **No hardcoded arrays**: `token-categories.js` reads from JSON, exports `classifyToken()`, `findCorrelatedPairs()`
+- **Workflow**: `extract-uncategorized.js` → `/categorize-tokens` skill (LLM) → human review → re-run pipeline
+- **PT regex**: Supports 1-2 digit days (`\d{1,2}`), auto-classifies PT tokens by underlying
+- **Incremental**: LLM skill only processes `category: null` entries by default, supports `--min-supply-usd` filter
 
 ## Architecture Notes
 - **ILendingAdapter interface**: `name`, `supportedChains`, `discoverMarkets(chain, provider)`

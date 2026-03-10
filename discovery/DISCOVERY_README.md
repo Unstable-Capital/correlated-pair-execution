@@ -300,6 +300,45 @@ node discovery/run-pipeline.js --query-flash-loan --chain base --token WETH
 
 Shows historical flash loan availability from `flash_loan_history.ndjson`.
 
+## Token Categorization
+
+Tokens are classified into categories (ETH, USD, BTC) via `discovery/token-categories.js`, which reads from versioned JSON files in `discovery/token-categories/`. The `latest` symlink always points to the current version.
+
+### Workflow
+
+```bash
+# 1. Extract uncategorized tokens from raw lending data (no RPC calls)
+node discovery/extract-uncategorized.js --chain all
+
+# 2. LLM categorization (in Claude Code)
+/categorize-tokens                          # all uncategorized
+/categorize-tokens --min-supply-usd 1000000 # only high-TVL tokens
+
+# 3. Human reviews discovery/token-categories/latest
+
+# 4. Re-run pipeline to pick up new pairs
+for chain in mainnet base arbitrum; do
+  node discovery/run-pipeline.js --chain $chain --dex all
+  node discovery/run-pipeline.js --chain $chain --flash-loan all
+  node discovery/run-pipeline.js --chain $chain --merge
+  node discovery/run-pipeline.js --chain $chain --report
+done
+```
+
+### Token Categories JSON Format
+
+Each token entry contains:
+
+| Field | Description |
+|-------|-------------|
+| `symbol` | Lowercase token symbol |
+| `chains` | Per-chain data: `{ mainnet: { address, supplyUsd, borrowUsd, protocols }, base: null, arbitrum: ... }` |
+| `category` | `ETH`, `USD`, `BTC`, `-` (skip), or `null` (uncategorized) |
+| `confidence` | `high`, `medium`, `low`, or `null` |
+| `reason` | Why this classification (e.g., "Elixir USD stablecoin") |
+| `source` | Info source (e.g., "coingecko", "manual") |
+| `reviewFlag` | `skip`, `glance`, `review`, `careful-review`, or `null` |
+
 ## Analysis Scripts
 
 ### Filter Pairs (`filter-pairs.js`)

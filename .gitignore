@@ -20,6 +20,10 @@ lib/
 
 # Discovery output
 discovery/snapshots/
+docs/discovery/
+
+# Python cache
+__pycache__/
 
 # WASM build artifacts
 wasm/compute-stats/target/

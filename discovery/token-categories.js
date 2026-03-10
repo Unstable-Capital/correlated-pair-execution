@@ -5,45 +5,49 @@
  * Two tokens in the same category are considered "correlated" — i.e., they
  * trade in a tight range and are candidates for mean-reversion arbitrage.
  *
- * To add a new token: add its lowercase symbol to the appropriate category.
- * To add a new category: add a new key to CATEGORIES.
+ * Categories are loaded from the versioned JSON file at
+ * `discovery/token-categories/latest` (symlink to timestamped snapshot).
+ * To update categories, edit the JSON and create a new snapshot.
  */
 
-// ─── Token Categories ─────────────────────────────────────────
+import { readFileSync, realpathSync } from 'fs';
+import { fileURLToPath } from 'url';
 
-export const CATEGORIES = {
-  ETH: [
-    'eth', 'weth', 'wsteth', 'steth', 'cbeth', 'weeth', 'ezeth', 'rseth',
-    'reth', 'meth', 'oseth', 'sweth', 'ankreth', 'sfrxeth', 'frxeth',
-    'pufeth', 'eeth', 'wrseth', 'bsdeth', 'mseth', 'lseth',
-    'superoethb', 'wsuperoethb', 'yoeth', 'teth', 'hgeth',
-    'ethx', 'woeth', 'eth+', 'ynethx', 'saveth',
-    'mhypereth',
-  ],
-  USD: [
-    'usdc', 'usdt', 'dai', 'usde', 'usds', 'frax', 'pyusd', 'gho',
-    'crvusd', 'lusd', 'mkusd', 'susd', 'tusd', 'gusd', 'usdbc',
-    'susde', 'sdai', 'susds', 'dola', 'eusd', 'hyusd', 'satusd',
-    'fxusd', 'usr', 'wstrusr', 'aprusr', 'yousd',
-    'srusd', 'wsrusd', 'cusdo',
-    // Mainnet / Arbitrum additions
-    'rlusd', 'usdtb', 'musd', 'usdg', 'bold', 'frxusd', 'ausd',
-    'usd0', 'usd0++', 'busd0', 'usd3', 'stusds', 'susdai', 'ssusd',
-    'usdf', 'susdf', 'usdcv', 'usdq', 'siusd', 'savusd',
-    'syrupusdt', 'syrupusdc',
-    // Arbitrum-specific (USD₮0 is USDT rebrand)
-    'usd₮0',
-    // Yield wrappers and vault receipt tokens
-    'eusde', 'steakusdc', 'stcusd', 'cusd', 'csusdl',
-    // Additional USD stablecoins
-    'mai', 'reusd', 'lvlusd',
-  ],
-  BTC: [
-    'wbtc', 'cbbtc', 'tbtc', 'lbtc', 'sbtc', 'renbtc', 'hbtc', 'tbbtc',
-    'unibtc', 'fbtc', 'ebtc',
-    'mhyperbtc',
-  ],
-};
+// ─── Load categories from versioned JSON ────────────────────────
+
+function loadCategoriesFromJSON() {
+  try {
+    const latestPath = fileURLToPath(new URL('./token-categories/latest', import.meta.url));
+    const resolvedPath = realpathSync(latestPath);
+    const data = JSON.parse(readFileSync(resolvedPath, 'utf8'));
+    const categories = {};
+    const symbolToCategory = {};
+
+    for (const entry of data.tokens) {
+      const cat = entry.category;
+      if (!cat || cat === '-') continue;
+
+      const sym = entry.symbol.toLowerCase();
+      if (!categories[cat]) categories[cat] = [];
+      categories[cat].push(sym);
+      symbolToCategory[sym] = cat;
+    }
+
+    return { categories, symbolToCategory };
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      console.warn(`[token-categories] token-categories/latest not found. Using empty categories.`);
+      return { categories: {}, symbolToCategory: {} };
+    }
+    throw err;
+  }
+}
+
+const { categories: _cats, symbolToCategory: SYMBOL_TO_CATEGORY } = loadCategoriesFromJSON();
+
+// ─── Token Categories (derived from JSON, exported for backward compat) ──
+
+export const CATEGORIES = _cats;
 
 /** Tokens that are rebasing (not directly usable — need wrapped version) */
 export const REBASING_TOKENS = new Set(['steth', 'superoethb']);
@@ -58,17 +62,9 @@ const PT_UNDERLYING_OVERRIDES = {
   'wsteth': 'ETH',
 };
 
-// Build reverse lookup: lowercase symbol → category name
-const SYMBOL_TO_CATEGORY = {};
-for (const [category, symbols] of Object.entries(CATEGORIES)) {
-  for (const sym of symbols) {
-    SYMBOL_TO_CATEGORY[sym] = category;
-  }
-}
-
 // ─── Classification ────────────────────────────────────────────
 
-const PENDLE_PT_RE = /^(?:wrapped-lp-|pt-)(.+?)-\d{2}[a-z]{3}\d{4}(?:-\(.+\))?$/i;
+const PENDLE_PT_RE = /^(?:wrapped-lp-|pt-)(.+?)-\d{1,2}[a-z]{3}\d{4}(?:-\(.+\))?$/i;
 
 function classifyPrefixedToken(lower) {
   const m = lower.match(PENDLE_PT_RE);
@@ -138,8 +134,9 @@ export function findCorrelatedPairs(markets) {
     const key = `${t0.address.toLowerCase()}-${t1.address.toLowerCase()}`;
 
     if (!pairMap.has(key)) {
-      const t0Cat = classifyToken(t0.symbol);
-      const t1Cat = classifyToken(t1.symbol);
+      // Reuse classification results — t0/t1 are sorted versions of collateral/loan
+      const t0Cat = t0 === market.collateral ? collCat : loanCat;
+      const t1Cat = t1 === market.collateral ? collCat : loanCat;
       pairMap.set(key, {
         category: collCat.category,
         token0: { ...t0, isRebasing: t0Cat.isRebasing, isPendlePT: t0Cat.isPendlePT },
