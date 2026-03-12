@@ -512,10 +512,11 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       console.log(`[Main] Flash loan mode: ${cfg.flashLoan}`);
 
       // Initialize flash loan executor if configured
-      const flashLoanExecutorAddress = config.flashLoanExecutorAddress[i] || getFlashLoanExecutorAddress(cfg.chain);
+      const walletIndex = config.walletIndex[i];
+      const flashLoanExecutorAddress = config.flashLoanExecutorAddress[i] || getFlashLoanExecutorAddress(cfg.chain, walletIndex);
       if (!flashLoanExecutorAddress) {
-        console.error(`[Main] No FlashLoanExecutor address for chain "${cfg.chain}". ` +
-          `Set FLASH_LOAN_EXECUTOR_ADDRESS_${cfg.chain.toUpperCase()} (or legacy FLASH_LOAN_EXECUTOR_ADDRESS).`);
+        console.error(`[Main] No FlashLoanExecutor address for chain "${cfg.chain}" wallet ${walletIndex}. ` +
+          `Set FLASH_LOAN_EXECUTOR_ADDRESS_${cfg.chain.toUpperCase()}_WALLET${walletIndex} or FLASH_LOAN_EXECUTOR_ADDRESS_${cfg.chain.toUpperCase()}.`);
         process.exit(1);
       }
 

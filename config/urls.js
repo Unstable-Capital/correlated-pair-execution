@@ -39,11 +39,21 @@ export const flashLoanExecutorAddress = {
 };
 
 /**
- * Get FlashLoanExecutor address for a given chain, with legacy fallback.
+ * Get FlashLoanExecutor address for a given chain and wallet index.
+ * Resolution order:
+ *   1. FLASH_LOAN_EXECUTOR_ADDRESS_<CHAIN>_WALLET<INDEX> (per-wallet)
+ *   2. FLASH_LOAN_EXECUTOR_ADDRESS_<CHAIN> (per-chain, legacy)
+ *   3. FLASH_LOAN_EXECUTOR_ADDRESS (global legacy fallback)
  * @param {string} chain - Chain name (base, mainnet, arbitrum)
+ * @param {number} [walletIndex] - Wallet index for per-wallet lookup
  * @returns {string|null} Executor address or null if not configured
  */
-export function getFlashLoanExecutorAddress(chain) {
+export function getFlashLoanExecutorAddress(chain, walletIndex) {
+  const chainKey = chain.toUpperCase();
+  if (walletIndex != null) {
+    const perWallet = process.env[`FLASH_LOAN_EXECUTOR_ADDRESS_${chainKey}_WALLET${walletIndex}`];
+    if (perWallet) return perWallet;
+  }
   return flashLoanExecutorAddress[chain]
     || process.env.FLASH_LOAN_EXECUTOR_ADDRESS
     || null;
