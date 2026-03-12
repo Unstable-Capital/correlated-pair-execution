@@ -679,6 +679,8 @@ export function parseConfig() {
     configCsvPath: 'config.csv',
     // run-level type (global, not per-pair; defaults to 'test')
     runType: 'test',
+    // command file for automated test runs (global)
+    commandFile: null,
     // derived values
     provider: [], wallet: [],
   };
@@ -831,6 +833,16 @@ export function parseConfig() {
           config.runType = v;
         }
         break;
+      case '--command-file':
+        {
+          const v = args[++i];
+          if (v == null || v.startsWith('--')) {
+            console.error('[Main] --command-file requires a file path');
+            process.exit(1);
+          }
+          config.commandFile = v;
+        }
+        break;
       case '--help':
         console.log(`
 Usage: node index.js [options]
@@ -865,6 +877,7 @@ Options:
   --window-blocks <number>                      Number of blocks for lookback (repeat per pair, required for blockLastPrice)
   --manual-signal <true|false>                  Start in manual signal mode (repeat per pair, default: false)
   --run-type <test|dc|live>     Run type; appended to folder name, creates latest_<type> symlink (default: test)
+  --command-file <path>        JSON file with commands to execute automatically (exits when done)
   --config-csv [path]          Read pairs from CSV (default: ./config.csv); no other args allowed
   --help                       Show this help message
 

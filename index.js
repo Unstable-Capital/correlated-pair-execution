@@ -243,13 +243,17 @@ async function main() {
   // Start interactive REPL terminal (if there are trade pairs or DC executors registered)
   if (repl.pairs.length > 0 || repl.dcExecutors.length > 0) {
     repl.start();
+    // If command file specified, execute it instead of interactive REPL
+    if (config.commandFile) {
+      repl.executeCommandFile(config.commandFile, runRootDir);
+    }
   } else {
     console.log('[Main] No pairs registered, REPL disabled.');
   }
 }
 
 // Graceful shutdown handler
-async function shutdown() {
+async function shutdown(exitCode = 0) {
   // Prevent multiple shutdown calls
   if (isShuttingDown) {
     return;
@@ -315,7 +319,7 @@ async function shutdown() {
     }
   } finally {
     clearTimeout(forceExitTimeout);
-    process.exit(0);
+    process.exit(exitCode);
   }
 }
 

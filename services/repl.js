@@ -30,6 +30,8 @@
  *   help             - Show available commands
  */
 
+import fs from 'fs';
+import path from 'path';
 import readline from 'readline';
 import { ethers } from 'ethers';
 import { Signal, isMeanRevertSignal } from './constants.js';
@@ -66,6 +68,7 @@ export class ReplTerminal {
     this.onStop = options.onStop || (() => process.exit(0));
     this.rl = null;
     this.started = false;
+    this.commandFileMode = false;
   }
 
   /**
@@ -152,11 +155,15 @@ export class ReplTerminal {
 
     this.rl.on('line', async (line) => {
       await this.handleCommand(line.trim());
-      this.rl.setPrompt(this.getPrompt());
-      this.rl.prompt();
+      if (!this.commandFileMode) {
+        this.rl.setPrompt(this.getPrompt());
+        this.rl.prompt();
+      }
     });
 
     this.rl.on('close', () => {
+      // In command-file mode, stdin EOF is expected (non-interactive) — don't shut down
+      if (this.commandFileMode) return;
       print('\n[REPL] Terminal closed');
       this.onStop();
     });
@@ -2772,6 +2779,228 @@ Examples:
         print(`  ${JSON.stringify(rec)}`);
       }
     }
+  }
+
+  /**
+   * Execute a JSON command file for automated test runs.
+   *
+   * Command file format:
+   * [
+   *   { "pair": 0, "command": "signal arm TOKEN0_BUY" },
+   *   { "pair": 0, "command": "signal arm TOKEN0_MEAN_REVERT" }
+   * ]
+   *
+   * Each command with "signal arm" or "signal inject" waits for completion before proceeding.
+   * Other commands (pair, pause, resume, etc.) execute immediately.
+   * Entries with "skip": true are logged but not executed.
+   *
+   * @param {string} filePath - Path to JSON command file
+   * @param {string} [runDir] - Run directory for writing the test report
+   */
+  async executeCommandFile(filePath, runDir) {
+    this.commandFileMode = true;
+
+    let commands;
+    try {
+      const raw = fs.readFileSync(filePath, 'utf8');
+      commands = JSON.parse(raw);
+    } catch (err) {
+      console.error(`[CommandFile] Failed to read command file ${filePath}: ${err.message}`);
+      process.exit(1);
+    }
+
+    if (!Array.isArray(commands) || commands.length === 0) {
+      console.error('[CommandFile] Command file must be a non-empty JSON array');
+      process.exit(1);
+    }
+
+    print(`\n[CommandFile] Executing ${commands.length} command(s) from ${path.basename(filePath)}`);
+
+    const startedAt = new Date().toISOString();
+    const results = [];
+    const TIMEOUT_MS = 120_000;
+
+    for (let i = 0; i < commands.length; i++) {
+      const entry = commands[i];
+      const { pair: pairIndex, command, skip } = entry;
+
+      // Skip entries marked with "skip": true (allows commenting out commands in JSON)
+      if (skip) {
+        print(`[CommandFile] [${i + 1}/${commands.length}] SKIPPED: ${command} (${entry._comment ?? 'skip=true'})`);
+        results.push({ index: i, command, skipped: true });
+        continue;
+      }
+
+      if (command == null || typeof command !== 'string') {
+        console.error(`[CommandFile] Command ${i}: missing or invalid "command" field`);
+        results.push({ index: i, command: String(command), success: false, error: 'Invalid command field' });
+        continue;
+      }
+
+      // Switch pair if specified and different from current
+      if (pairIndex != null && pairIndex !== this.activePairIndex) {
+        this.handlePairSwitch([String(pairIndex)]);
+      }
+
+      const pair = this.getActivePair();
+      if (!pair) {
+        console.error(`[CommandFile] Command ${i}: no active pair`);
+        results.push({ index: i, command, success: false, error: 'No active pair' });
+        continue;
+      }
+
+      const cmdLower = command.toLowerCase();
+      const isSignalArm = cmdLower.startsWith('signal arm');
+      const isSignalInject = cmdLower.startsWith('signal inject');
+      print(`\n[CommandFile] [${i + 1}/${commands.length}] pair=${this.activePairIndex} cmd="${command}"`);
+
+      if (isSignalArm || isSignalInject) {
+        // Common validation
+        if (!pair.executor.isPaused()) {
+          results.push({ index: i, command, pair: this.activePairIndex, success: false, error: 'Executor not paused (manualSignal must be true)' });
+          continue;
+        }
+
+        // Determine which method to call and which event to wait for
+        let eventName, startFn;
+
+        if (isSignalArm) {
+          const armParts = command.split(/\s+/);
+          const signalArg = armParts[2]?.toUpperCase() ?? null;
+          const signalToArm = signalArg && VALID_SIGNALS.includes(signalArg) ? signalArg : null;
+          if (signalArg && !signalToArm) {
+            results.push({ index: i, command, pair: this.activePairIndex, success: false, error: `Invalid signal: ${signalArg}` });
+            continue;
+          }
+          if (!pair.executor?.armSignal) {
+            results.push({ index: i, command, pair: this.activePairIndex, success: false, error: 'Executor does not support armSignal' });
+            continue;
+          }
+          eventName = 'armedSignalComplete';
+          startFn = () => {
+            pair.executor.armSignal(signalToArm);
+            print(`[CommandFile] Armed${signalToArm ? ` signal: ${signalToArm}` : ' for computed signal'} — waiting for next block...`);
+          };
+        } else {
+          // signal inject <BPS>
+          const injectParts = command.split(/\s+/);
+          const bpsArg = injectParts[2];
+          const bpsDiff = Number(bpsArg);
+          if (!Number.isFinite(bpsDiff)) {
+            results.push({ index: i, command, pair: this.activePairIndex, success: false, error: `Invalid BPS value: ${bpsArg}` });
+            continue;
+          }
+          if (!pair.executor?.injectSignal) {
+            results.push({ index: i, command, pair: this.activePairIndex, success: false, error: 'Executor does not support injectSignal' });
+            continue;
+          }
+          eventName = 'injectedSignalComplete';
+          startFn = () => {
+            const info = pair.executor.injectSignal(bpsDiff);
+            if (!info) {
+              return new Error('injectSignal failed (insufficient data or mean not available)');
+            }
+            const sign = bpsDiff >= 0 ? '+' : '';
+            print(`[CommandFile] Injected ${sign}${bpsDiff} BPS — expected signal: ${info.expectedSignal}, waiting for next block...`);
+            return null;
+          };
+        }
+
+        // Wait for completion event with timeout
+        try {
+          const result = await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+              pair.executor.removeListener(eventName, onComplete);
+              reject(new Error(`Timed out after ${TIMEOUT_MS / 1000}s`));
+            }, TIMEOUT_MS);
+
+            const onComplete = (res) => {
+              clearTimeout(timer);
+              resolve(res);
+            };
+
+            pair.executor.once(eventName, onComplete);
+
+            // Start the operation (armSignal or injectSignal)
+            const err = startFn();
+            if (err) {
+              clearTimeout(timer);
+              pair.executor.removeListener(eventName, onComplete);
+              reject(err);
+            }
+          });
+
+          const success = result != null;
+          results.push({
+            index: i,
+            command,
+            pair: this.activePairIndex,
+            label: pair.label,
+            success,
+            position: result?.position ?? null,
+            error: success ? null : 'Pipeline returned null',
+          });
+
+          if (!success) {
+            print(`[CommandFile] Command ${i} pipeline returned null (failed)`);
+          }
+        } catch (err) {
+          console.error(`[CommandFile] Command ${i} failed: ${err.message}`);
+          results.push({
+            index: i,
+            command,
+            pair: this.activePairIndex,
+            label: pair.label,
+            success: false,
+            error: err.message,
+          });
+        }
+      } else {
+        // Non-arm command: execute immediately
+        try {
+          await this.handleCommand(command);
+          results.push({ index: i, command, pair: this.activePairIndex, success: true });
+        } catch (err) {
+          console.error(`[CommandFile] Command ${i} failed: ${err.message}`);
+          results.push({ index: i, command, pair: this.activePairIndex, success: false, error: err.message });
+        }
+      }
+    }
+
+    // Write test report
+    const report = {
+      commandFile: path.basename(filePath),
+      startedAt,
+      completedAt: new Date().toISOString(),
+      totalCommands: commands.length,
+      skipped: results.filter(r => r.skipped).length,
+      succeeded: results.filter(r => !r.skipped && r.success).length,
+      failed: results.filter(r => !r.skipped && !r.success).length,
+      results,
+    };
+
+    const reportDir = runDir ?? process.cwd();
+    const reportPath = path.join(reportDir, '_test_report.json');
+    try {
+      fs.writeFileSync(reportPath, JSON.stringify(report, null, 2), 'utf8');
+      print(`\n[CommandFile] Report written to ${reportPath}`);
+    } catch (err) {
+      console.error(`[CommandFile] Failed to write report: ${err.message}`);
+    }
+
+    // Summary
+    print(`\n[CommandFile] Done: ${report.succeeded}/${report.totalCommands} succeeded, ${report.failed} failed`);
+
+    if (report.failed > 0) {
+      print('[CommandFile] Failed commands:');
+      for (const r of results.filter(r => !r.skipped && !r.success)) {
+        print(`  [${r.index}] "${r.command}" — ${r.error}`);
+      }
+    }
+
+    // Exit with appropriate code via shutdown (flushes loggers, stops WS, then exits)
+    const exitCode = report.failed > 0 ? 1 : 0;
+    this.onStop(exitCode);
   }
 
   /**
