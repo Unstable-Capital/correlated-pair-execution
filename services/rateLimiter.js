@@ -235,8 +235,12 @@ export function wrapProviderSend(provider, { queueName, sendUrl } = {}) {
     // Push the task to the shared queue, not necessarily running immediately.
     // onSuccess/onError close over THIS provider's cache vars (chainIdHex, cachedNonce)
     // so drain() updates the correct provider even when processing a shared queue.
-    // Route eth_sendRawTransaction through sendDelegate (MEV-protected RPC if configured).
-    const send = method === 'eth_sendRawTransaction' ? sendDelegate : originalSend;
+    // Route eth_sendRawTransaction and eth_getTransactionCount through sendDelegate
+    // (MEV-protected RPC if configured). Nonce queries must use the same provider
+    // that submitted the TX, since private mempools (e.g., MEV Blocker) are not
+    // visible to other RPCs — causing stale nonce on 'pending' tag.
+    const send = (method === 'eth_sendRawTransaction' || method === 'eth_getTransactionCount')
+      ? sendDelegate : originalSend;
     q.pending.push({ method, params, resolve, reject, send, onSuccess: cacheOnSuccess, onError: cacheOnError });
     scheduleDrain();
   });

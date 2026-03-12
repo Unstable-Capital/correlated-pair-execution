@@ -235,12 +235,11 @@ export class SignalExecutor {
       lendingProviderManager.invalidateAllCaches();
     }
 
-    // Note: nonce cache is NOT invalidated here. After a successful
-    // eth_sendRawTransaction, cachedNonce++ (rateLimiter.js:104) already holds
-    // the correct next nonce. Invalidating it forces a refetch that can return
-    // stale values when using a private mempool (e.g., MEV Blocker) with a
-    // separate read RPC. _refetchNonce() still runs fire-and-forget as a
-    // correction after the cycle completes.
+    // Invalidate nonce cache
+    const provider = signer?.provider;
+    if (provider && typeof provider.invalidateCachedNonce === 'function') {
+      provider.invalidateCachedNonce();
+    }
 
     console.log('[SignalExecutor] Lower-level caches invalidated');
   }
