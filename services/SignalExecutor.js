@@ -165,7 +165,9 @@ export class SignalExecutor {
         if (successfulTxHashes.length > 0) {
           this._invalidateLowerCaches(config);
           positionRefreshAttempted = true;
-          const refreshedData = await this.getPositionData(config);
+          const refreshedData = await this.getPositionData(config, {
+            blockTag: result?.confirmedBlockNumber,
+          });
           const refreshedPosition = this._determinePositionState(refreshedData, config);
           console.log(`[SignalExecutor] Position after ${action}: ${refreshedPosition}`);
           result = { ...result, position: refreshedPosition };
@@ -233,11 +235,12 @@ export class SignalExecutor {
       lendingProviderManager.invalidateAllCaches();
     }
 
-    // Invalidate nonce cache
-    const provider = signer?.provider;
-    if (provider && typeof provider.invalidateCachedNonce === 'function') {
-      provider.invalidateCachedNonce();
-    }
+    // Note: nonce cache is NOT invalidated here. After a successful
+    // eth_sendRawTransaction, cachedNonce++ (rateLimiter.js:104) already holds
+    // the correct next nonce. Invalidating it forces a refetch that can return
+    // stale values when using a private mempool (e.g., MEV Blocker) with a
+    // separate read RPC. _refetchNonce() still runs fire-and-forget as a
+    // correction after the cycle completes.
 
     console.log('[SignalExecutor] Lower-level caches invalidated');
   }
@@ -389,9 +392,11 @@ export class SignalExecutor {
    * Respects caching - only fetches data that isn't already cached.
    *
    * @param {Object} config - Config with tokenService, signer, lendingProviderManager
+   * @param {Object} [options] - Options
+   * @param {number} [options.blockTag] - Read at a specific block number
    * @returns {Promise<Object>} Merged position data
    */
-  async getPositionData(config) {
+  async getPositionData(config, { blockTag } = {}) {
     const { tokenService, signer, lendingProviderManager } = config;
 
     if (!tokenService) {
@@ -412,6 +417,7 @@ export class SignalExecutor {
       providers,
       signer,
       lendingProviderManager,
+      blockTag,
     });
   }
 

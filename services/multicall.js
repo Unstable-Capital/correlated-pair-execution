@@ -94,6 +94,7 @@ const MULTICALL3_ABI = [
  * @param {string} [options.context='Multicall'] - Context for logging
  * @param {boolean} [options.logErrors=true] - Whether to log individual call errors
  * @param {string} [options.multicallAddress] - Override Multicall3 address
+ * @param {number} [options.blockTag] - Read at a specific block number (avoids stale "latest" reads after tx confirmation)
  * @returns {Promise<MulticallSummary>} Results summary
  *
  * @example
@@ -128,6 +129,7 @@ export async function multicall(provider, calls, options = {}) {
     context = 'Multicall',
     logErrors = true,
     multicallAddress = MULTICALL3_ADDRESS,
+    blockTag,
   } = options;
 
   if (!calls || calls.length === 0) {
@@ -167,10 +169,13 @@ export async function multicall(provider, calls, options = {}) {
   let rawResults;
   let blockNumber = 0;
   try {
+    // When blockTag is provided (e.g., after tx confirmation), read at that specific block
+    // to avoid stale "latest" reads on L2s where the RPC may lag behind the sequencer.
+    const callOverrides = blockTag != null ? { blockTag } : {};
     // Get block number along with results for consistency info
     [rawResults, blockNumber] = await Promise.all([
-      multicallContract.aggregate3(encodedCalls),
-      multicallContract.getBlockNumber(),
+      multicallContract.aggregate3(encodedCalls, callOverrides),
+      blockTag != null ? Promise.resolve(Number(blockTag)) : multicallContract.getBlockNumber(),
     ]);
   } catch (err) {
     // Multicall itself failed (e.g., contract not deployed, network error)

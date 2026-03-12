@@ -22,9 +22,10 @@ import { chainlinkEthUsdFeed } from '../config/addresses.js';
  * @param {Array} params.providers - List of providers to fetch from (e.g., getBestMarkets() or all providers)
  * @param {import('ethers').Signer} [params.signer] - Signer for multicall (uses tokenService.signer if not provided)
  * @param {Object} [params.lendingProviderManager] - LendingProviderManager for flash loan liquidity specs
+ * @param {number} [params.blockTag] - Read at a specific block number (avoids stale reads after tx confirmation)
  * @returns {Promise<Object>} Merged position with wallet + protocol data
  */
-export async function fetchPosition({ tokenService, userAddress, providers, signer, lendingProviderManager }) {
+export async function fetchPosition({ tokenService, userAddress, providers, signer, lendingProviderManager, blockTag }) {
   if (!tokenService) {
     throw new Error('[Position] fetchPosition requires tokenService');
   }
@@ -63,6 +64,7 @@ export async function fetchPosition({ tokenService, userAddress, providers, sign
     const result = await multicall(ethersProvider, allSpecs, {
       context: 'Position Fetch',
       logErrors: true,
+      blockTag,
     });
 
     // Handle failed specs

@@ -111,7 +111,10 @@ export class LeverageHandler extends ActionHandler {
     if (lastHash && context.successfulTxHashes) {
       context.successfulTxHashes.push(lastHash);
     }
-    return { lastHash };
+    const confirmedBlockNumber = txResult?.receipt?.blockNumber
+      ? Number(txResult.receipt.blockNumber)
+      : undefined;
+    return { lastHash, confirmedBlockNumber };
   }
 
   /**
