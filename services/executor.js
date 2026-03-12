@@ -66,10 +66,10 @@ export class Executor extends EventEmitter {
     //
     // Event flow:
     //   1. User runs "signal arm TOKEN0_BUY" → sets armedSignal = { signal, armed: true }
-    //   2. Next newBlock event → injects dummy Swap via pool.emit("Swap", ...)
-    //      This enters the full subscribeSwaps path (including getBlock RPC latency).
+    //   2. Next newBlock event → injects dummy Swap via swapConsumer.emitDummySwap()
+    //      This delivers only to this consumer's onSwap (timestamp resolved from cache).
     //      armedSignal.armed set to false (one-shot).
-    //   3. subscribeSwaps handler → newSwap → dataStore.appendSwap → strategy.onSwap
+    //   3. consumer onSwap → newSwap → dataStore.appendSwap → strategy.onSwap
     //   4. strategy emits 'dataReady' → executor detects armedSignal with armed=false
     //      → runs pipeline with forced signal, then resets armedSignal to null.
     //
@@ -79,7 +79,7 @@ export class Executor extends EventEmitter {
     this.armedSignal = null;         // { signal, armed } or null (signal can be null for computed)
     this.injectedSignal = null;      // { bpsDiff, sqrtPriceX96, tick, targetMidPrice, armed } or null
 
-    this.swapSubscription = null;    // { pool, provider } set by pairInitializer
+    this.swapConsumer = null;        // consumer handle from shared swap subscription (set by pairInitializer)
 
     // LidoFetcher (optional, required if requireLido=true)
     this.lidoFetcher = config.lidoFetcher ?? null;
@@ -127,18 +127,7 @@ export class Executor extends EventEmitter {
             const nowSecs = Math.floor(Date.now() / 1000);
             scheduleSerialDebounced(this.queueName, nowSecs, async () => {
               const result = await this.runPipeline({ forcedSignal });
-              // endCycle inside ALS so CYCLE_ANALYSIS sinks to the correct pair's NDJSON
-              const endCycleWork = () => {
-                const cycleResult = endCycle();
-                if (cycleResult) {
-                  printCycleAnalysis(cycleResult);
-                }
-              };
-              if (this.loggerContext) {
-                await runWithLoggerContext(this.loggerContext, endCycleWork);
-              } else {
-                endCycleWork();
-              }
+              await this._endCycleInContext();
               this.emit('armedSignalComplete', result);
             });
           } else if (this.injectedSignal && !this.injectedSignal.armed) {
@@ -147,18 +136,7 @@ export class Executor extends EventEmitter {
             const nowSecs = Math.floor(Date.now() / 1000);
             scheduleSerialDebounced(this.queueName, nowSecs, async () => {
               const result = await this.runPipeline();
-              // endCycle inside ALS so CYCLE_ANALYSIS sinks to the correct pair's NDJSON
-              const endCycleWork = () => {
-                const cycleResult = endCycle();
-                if (cycleResult) {
-                  printCycleAnalysis(cycleResult);
-                }
-              };
-              if (this.loggerContext) {
-                await runWithLoggerContext(this.loggerContext, endCycleWork);
-              } else {
-                endCycleWork();
-              }
+              await this._endCycleInContext();
               this.emit('injectedSignalComplete', result);
             });
           }
@@ -199,90 +177,34 @@ export class Executor extends EventEmitter {
         }
 
         // ── Manual signal mode: step 2 (see event flow above) ────────
-        // Inject dummy Swap into subscribeSwaps to benchmark the full pipeline.
-        // Uses pool.emit("Swap") so the event traverses the real handler path
-        // (getBlock RPC → newSwap → dataStore → strategy → dataReady → pipeline).
+        // Inject dummy Swap via swapConsumer.emitDummySwap() to benchmark the full pipeline.
+        // Delivers ONLY to this consumer's onSwap (not other consumers sharing the pool).
         if (this.armedSignal?.armed) {
           startCycle('ARMED_SIGNAL', this.config.pairIndex);
 
-          if (!this.swapSubscription) {
-            console.warn('[Executor] Cannot inject dummy swap: swapSubscription not set');
-            return;
-          }
-          const { pool } = this.swapSubscription;
           const lastSwap = this.dataStore.getSwaps().at(-1);
-
           if (lastSwap) {
             if (!lastSwap.sqrtPriceX96) {
               console.error('[Executor] Cannot inject dummy swap: lastSwap missing sqrtPriceX96');
               return;
             }
-
-            const signal = this.armedSignal.signal;
             this.armedSignal.armed = false; // One-shot: mark as triggered
-
-            const fakeEvent = {
-              blockNumber,
-              transactionHash: null,
-              dummy: true,
-            };
-
-            console.log(`[Executor] Injecting dummy Swap event for block ${blockNumber}, armed signal: ${signal}`);
-            pool.emit(
-              "Swap",
-              lastSwap.sender,
-              lastSwap.recipient,
-              0n,                              // amount0 (zero; signal is forced)
-              0n,                              // amount1
-              BigInt(lastSwap.sqrtPriceX96),   // real price data for valid midPrice
-              lastSwap.liquidity != null ? BigInt(lastSwap.liquidity) : 0n, // historical swaps lack liquidity
-              Number(lastSwap.tick),
-              fakeEvent
-            );
+            console.log(`[Executor] Injecting dummy Swap event for block ${blockNumber}, armed signal: ${this.armedSignal.signal}`);
+            await this._emitDummySwap(blockNumber, BigInt(lastSwap.sqrtPriceX96), Number(lastSwap.tick));
           }
         }
-        // ── End manual signal mode ───────────────────────────────────
-
-        // ── Injected signal mode: inject swap at BPS offset from mean ──
-        // Similar to armed signal, but injects at a COMPUTED price and lets
-        // the pipeline determine the signal naturally (no forced signal).
+        // ── Injected signal mode: inject swap at COMPUTED price ──
         else if (this.injectedSignal?.armed) {
           startCycle('INJECTED_SIGNAL', this.config.pairIndex);
 
-          if (!this.swapSubscription) {
-            console.warn('[Executor] Cannot inject swap: swapSubscription not set');
-            return;
-          }
-          const { pool } = this.swapSubscription;
-          const lastSwap = this.dataStore.getSwaps().at(-1);
-
-          if (lastSwap) {
-            this.injectedSignal.armed = false; // One-shot: mark as triggered
-
-            const fakeEvent = {
-              blockNumber,
-              transactionHash: null,
-              dummy: true,
-            };
-
-            console.log(
-              `[Executor] Injecting swap at ${this.injectedSignal.bpsDiff > 0 ? '+' : ''}${this.injectedSignal.bpsDiff} BPS ` +
-              `from mean for block ${blockNumber}, target midPrice=${this.injectedSignal.targetMidPrice.toFixed(8)}`
-            );
-            pool.emit(
-              "Swap",
-              lastSwap.sender,
-              lastSwap.recipient,
-              0n,
-              0n,
-              this.injectedSignal.sqrtPriceX96,   // computed price at BPS offset
-              lastSwap.liquidity != null ? BigInt(lastSwap.liquidity) : 0n,
-              this.injectedSignal.tick,
-              fakeEvent
-            );
-          }
+          const { bpsDiff, targetMidPrice, sqrtPriceX96, tick } = this.injectedSignal;
+          this.injectedSignal.armed = false; // One-shot: mark as triggered
+          console.log(
+            `[Executor] Injecting swap at ${bpsDiff > 0 ? '+' : ''}${bpsDiff} BPS ` +
+            `from mean for block ${blockNumber}, target midPrice=${targetMidPrice.toFixed(8)}`
+          );
+          await this._emitDummySwap(blockNumber, sqrtPriceX96, tick);
         }
-        // ── End injected signal mode ───────────────────────────────
       } catch (error) {
         console.error(`[Executor] newBlock failed @${blockNumber}:`, error);
         // Non-breaking: continue
@@ -541,6 +463,47 @@ export class Executor extends EventEmitter {
   /**
    * Stop all background processes (strategy timers, Lido polling, etc.).
    */
+  /**
+   * End cycle analysis in the correct logger context (ALS).
+   * @private
+   */
+  async _endCycleInContext() {
+    const work = () => {
+      const cycleResult = endCycle();
+      if (cycleResult) printCycleAnalysis(cycleResult);
+    };
+    if (this.loggerContext) {
+      await runWithLoggerContext(this.loggerContext, work);
+    } else {
+      work();
+    }
+  }
+
+  /**
+   * Inject a dummy swap event via the consumer.
+   * @private
+   */
+  async _emitDummySwap(blockNumber, sqrtPriceX96, tick) {
+    if (!this.swapConsumer) {
+      console.warn('[Executor] Cannot inject dummy swap: swapConsumer not set');
+      return false;
+    }
+    const lastSwap = this.dataStore.getSwaps().at(-1);
+    if (!lastSwap) return false;
+
+    await this.swapConsumer.emitDummySwap({
+      sender: lastSwap.sender,
+      recipient: lastSwap.recipient,
+      amount0: 0n,
+      amount1: 0n,
+      sqrtPriceX96,
+      liquidity: lastSwap.liquidity != null ? BigInt(lastSwap.liquidity) : 0n,
+      tick,
+      blockNumber,
+    });
+    return true;
+  }
+
   stop() {
     // Stop strategy timers
     if (this.strategy.stopBinTick) {
