@@ -11,7 +11,6 @@ import path from 'path';
 import fs from 'fs';
 import { fetchHistoricalByBlock } from '../fetchHistorical.js';
 import { fetchHistoricalLido } from '../fetchHistoricalLido.js';
-import { subscribeSwaps } from '../subscribeSwap.js';
 import { DataStore } from '../dataStore.js';
 import { CleanDataManager } from '../cleanDataManager.js';
 import { BlockLastPriceStrategy } from '../strategies/aggregation/BlockLastPriceStrategy.js';
@@ -281,12 +280,11 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
   try { if (executor.ready) await executor.ready; }
   catch (err) { console.error(`${pairPrefix} Failed to init DC executor:`, err); throw err; }
 
-  // Subscribe to swaps
-  const wsSub = config.wsBlockSubscriptions[i];
-  const blockTimestampCache = wsSub ? wsSub.blockTimestampCache : null;
-  await subscribeSwaps(async swap => {
-    executor.emit('newSwap', swap);
-  }, poolAddress, chain, { blockTimestampCache });
+  // Use shared swap subscription from config (one WSS per chain+pool)
+  const sharedSwapSub = config.swapSubscriptions[i];
+  sharedSwapSub.addConsumer(
+    async (swap) => { executor.emit('newSwap', swap); }
+  );
 
   // Subscribe to block events for BlockLastPriceStrategy
   provider.on('block', (blockNumber) => {

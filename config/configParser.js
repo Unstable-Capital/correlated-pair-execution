@@ -12,6 +12,7 @@ import { address } from "./addresses.js";
 import { wrapProviderSend } from "../services/rateLimiter.js";
 import { parseWalletsFromEnv } from "../services/wallets.js";
 import { subscribeBlocks } from "../services/subscribeBlocks.js";
+import { createSwapSubscription } from "../services/subscribeSwap.js";
 
 // ---- Required keys and CSV header mapping ----
 // Always-required keys (must be provided for every pair regardless of mode)
@@ -1106,6 +1107,23 @@ Examples:
     // All pairs on the same chain share one subscription instance (same reference).
     // This gives every pair access to the shared blockTimestampCache for subscribeSwap.
     config.wsBlockSubscriptions[i] = entry.subscription;
+  }
+
+  // Set up one swap subscription per (chain, poolAddress), shared across all pairs on the same pool.
+  const poolSwapSubs = new Map(); // `${chain}|${poolAddress}` → subscription handle
+  config.swapSubscriptions = new Array(config.chain.length).fill(null);
+  for (let i = 0; i < config.chain.length; i++) {
+    const chain = config.chain[i];
+    const poolAddress = config.poolAddress[i];
+    const key = `${chain}|${poolAddress.toLowerCase()}`;
+
+    if (!poolSwapSubs.has(key)) {
+      const wsSub = config.wsBlockSubscriptions[i];
+      const blockTimestampCache = wsSub ? wsSub.blockTimestampCache : null;
+      const subscription = createSwapSubscription(poolAddress, chain, { blockTimestampCache });
+      poolSwapSubs.set(key, subscription);
+    }
+    config.swapSubscriptions[i] = poolSwapSubs.get(key);
   }
 
   // Validate wallet index

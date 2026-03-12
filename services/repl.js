@@ -61,10 +61,8 @@ export class ReplTerminal {
    * @param {Function} options.onStop - Callback for graceful shutdown
    */
   constructor(options) {
-    this.pairs = [];  // Array of { executor, logStream, label }
-    this.dcExecutors = []; // Array of { executor, label } for DC mode
+    this.pairs = [];  // Array of { executor, logStream, label, startupConfig, structuredLogger, mode }
     this.activePairIndex = 0;
-    this.activeDCIndex = 0;
     this.onStop = options.onStop || (() => process.exit(0));
     this.rl = null;
     this.started = false;
@@ -74,31 +72,15 @@ export class ReplTerminal {
   /**
    * Register a pair with the REPL.
    * @param {Object} executor - Executor instance
-   * @param {WriteStream} logStream - Log file stream for this pair
+   * @param {WriteStream} logStream - Log file stream for this pair (null for DC)
    * @param {string} label - Display label (e.g., "WETH/wstETH")
-   * @param {import('./NdjsonLogger.js').NdjsonLogger} [structuredLogger] - Structured NDJSON logger
+   * @param {import('./NdjsonLogger.js').NdjsonLogger} [structuredLogger] - Structured NDJSON logger (null for DC)
+   * @param {string} [mode='trade'] - Pair mode: 'trade' or 'dataCollection'
    */
-  registerPair(executor, logStream, label, structuredLogger) {
+  registerPair(executor, logStream, label, structuredLogger, mode = 'trade') {
     // Store a snapshot of startup config for restore functionality
     const startupConfig = executor?.config ? { ...executor.config } : {};
-    this.pairs.push({ executor, logStream, label, startupConfig, structuredLogger });
-  }
-
-  /**
-   * Register a DC executor with the REPL.
-   * @param {Object} executor - DataCollectionExecutor instance
-   * @param {string} label - Display label
-   */
-  registerDCExecutor(executor, label) {
-    this.dcExecutors.push({ executor, label });
-  }
-
-  /**
-   * Whether any DC executors are registered.
-   * @returns {boolean}
-   */
-  hasDC() {
-    return this.dcExecutors.length > 0;
+    this.pairs.push({ executor, logStream, label, startupConfig, structuredLogger, mode });
   }
 
   /**
@@ -107,14 +89,6 @@ export class ReplTerminal {
    */
   getActivePair() {
     return this.pairs[this.activePairIndex] || null;
-  }
-
-  /**
-   * Get the currently active DC executor.
-   * @returns {Object|null} { executor, label } or null
-   */
-  getActiveDC() {
-    return this.dcExecutors[this.activeDCIndex] || null;
   }
 
   /**
@@ -143,11 +117,11 @@ export class ReplTerminal {
       prompt: this.getPrompt(),
     });
 
-    const pairCount = this.pairs.length;
-    const dcCount = this.dcExecutors.length;
+    const tradeCount = this.pairs.filter(p => p.mode === 'trade').length;
+    const dcCount = this.pairs.filter(p => p.mode === 'dataCollection').length;
     const pairLabel = this.getActivePair()?.label || 'no pairs';
-    print(`\n[REPL] Interactive terminal ready (quiet mode). ${pairCount} trade pair(s), ${dcCount} DC executor(s) loaded.`);
-    if (pairCount > 0) {
+    print(`\n[REPL] Interactive terminal ready (quiet mode). ${tradeCount} trade pair(s), ${dcCount} DC pair(s) loaded.`);
+    if (this.pairs.length > 0) {
       print(`[REPL] Active pair: ${this.activePairIndex} (${pairLabel})`);
     }
     print('[REPL] Type "help" for commands.');
@@ -175,11 +149,10 @@ export class ReplTerminal {
   getPrompt() {
     const pair = this.getActivePair();
     if (pair) {
+      if (pair.mode === 'dataCollection') {
+        return `\n[${this.activePairIndex}:DC ${pair.label}]> `;
+      }
       return `\n[${this.activePairIndex}:${pair.label}]> `;
-    }
-    if (this.hasDC()) {
-      const dc = this.getActiveDC();
-      return `\n[DC:${this.activeDCIndex} ${dc?.label || '?'}]> `;
     }
     return `\n[?]> `;
   }
@@ -205,10 +178,6 @@ export class ReplTerminal {
 
         case 'pair':
           this.handlePairSwitch(args);
-          break;
-
-        case 'dc':
-          this.handleDCSwitch(args);
           break;
 
         case 'pairs':
@@ -341,9 +310,9 @@ Available commands:
   recompute        - Recompute best markets from current position
                      Use after unwinding orphan positions to restore optimal selection
                      Aliases: rc
-  pause            - Pause automatic cycles (active pair only)
+  pause            - Pause active pair only
                      Aliases: p
-  resume           - Resume automatic cycles (active pair only)
+  resume           - Resume active pair only
                      Aliases: r
   quiet            - Enable quiet mode (suppress system logs, default)
   verbose          - Disable quiet mode (show all system logs)
@@ -369,33 +338,28 @@ Available commands:
   help             - Show this help message
                      Aliases: h, ?
 
-DC Mode (operates on active DC pair, use 'dc <N>' to switch):
-  dc <N>              - Switch to DC pair N (0-indexed)
-  signal inject <BPS> - Inject synthetic swap at BPS offset from mean
-  signal              - Display threshold info for active DC pair
-  pos                 - Show virtual positions for active DC pair
-  status              - Show DC stats for ALL DC executors
-  pause / resume      - Control active DC pair
-  signal arm          - Not supported for DC (use signal inject)
+Note: DC pairs are part of the regular pair index. Use 'pair <N>' to switch.
+  DC pairs support: signal, signal inject, position, status, pause, resume
+  DC pairs do NOT support: signal arm, signal run, markets, unwind, setmarket, recompute, config, quote
 
 Examples:
   > pairs                 # List all pairs (trade + DC)
   > pair 1                # Switch to pair 1
   > signal                # Show current threshold info
-  > signal run            # Run cycle with computed signal
-  > signal run TOKEN1_BUY # Run cycle with forced signal
-  > signal arm TOKEN0_BUY # Arm signal, triggers on next block (manual mode)
-  > signal inject 5       # Inject +5 BPS from mean (trade + DC)
+  > signal run            # Run cycle with computed signal (trade only)
+  > signal run TOKEN1_BUY # Run cycle with forced signal (trade only)
+  > signal arm TOKEN0_BUY # Arm signal, triggers on next block (trade only)
+  > signal inject 5       # Inject +5 BPS from mean (active pair only)
   > signal inject -5      # Inject -5 BPS from mean
-  > position              # Show position (trade + DC virtual)
-  > position refresh      # Fetch fresh from chain
-  > markets               # Show all available markets
-  > unwind                # List positions to unwind
+  > position              # Show position (active pair only)
+  > position refresh      # Fetch fresh from chain (trade only)
+  > markets               # Show all available markets (trade only)
+  > unwind                # List positions to unwind (trade only)
   > unwind 0              # Unwind first position
   > setmarket             # Show current market selections
   > setmarket token0_borrow morpho:base:0x...  # Change borrow market for token0
   > recompute             # Recompute best markets after unwinding positions
-  > pause                 # Pause automatic cycles (trade + DC)
+  > pause                 # Pause active pair only
   > quote TOKEN0_BUY      # Test quotes for TOKEN0_BUY signal (all + UniswapDirect)
   > quote TOKEN0_BUY uniswap 0.5   # UniswapDirect only, 0.5 from-token
   > quote TOKEN0_BUY paraswap 0.5  # ParaSwap only, 0.5 from-token
@@ -422,67 +386,28 @@ Examples:
 
     this.activePairIndex = index;
     const pair = this.getActivePair();
-    print(`[REPL] Switched to pair ${index} (${pair?.label || 'unknown'})`);
-  }
-
-  /**
-   * Handle DC pair switch command.
-   * @param {string[]} args - Command arguments
-   */
-  handleDCSwitch(args) {
-    if (!this.hasDC()) {
-      print('[REPL] No DC executors registered');
-      return;
-    }
-
-    if (args.length === 0) {
-      const dc = this.getActiveDC();
-      print(`[REPL] Usage: dc <N>`);
-      print(`       Current: dc${this.activeDCIndex} (${dc?.label || 'unknown'})`);
-      print(`       Range: 0-${this.dcExecutors.length - 1}`);
-      return;
-    }
-
-    const index = parseInt(args[0], 10);
-    if (isNaN(index) || index < 0 || index >= this.dcExecutors.length) {
-      print(`[REPL] Invalid DC index: ${args[0]}`);
-      print(`       Valid range: 0-${this.dcExecutors.length - 1}`);
-      return;
-    }
-
-    this.activeDCIndex = index;
-    const dc = this.getActiveDC();
-    print(`[REPL] Switched to DC ${index} (${dc?.label || 'unknown'})`);
+    print(`[REPL] Switched to pair ${index} (${pair?.label || 'unknown'}) [${pair?.mode}]`);
   }
 
   /**
    * Handle list pairs command.
    */
   handleListPairs() {
-    if (this.pairs.length === 0 && this.dcExecutors.length === 0) {
+    if (this.pairs.length === 0) {
       print('[REPL] No pairs registered');
       return;
     }
-
-    if (this.pairs.length > 0) {
-      print('[REPL] Trade pairs:');
-      for (let i = 0; i < this.pairs.length; i++) {
-        const pair = this.pairs[i];
-        const active = i === this.activePairIndex ? ' (active)' : '';
-        const paused = pair.executor?.isPaused?.() ? ' [PAUSED]' : '';
-        print(`  ${i}: ${pair.label}${active}${paused}`);
-      }
-    }
-
-    if (this.hasDC()) {
-      print('[REPL] DC executors:');
-      for (let i = 0; i < this.dcExecutors.length; i++) {
-        const dc = this.dcExecutors[i];
-        const e = dc.executor;
+    print('[REPL] Pairs:');
+    for (let i = 0; i < this.pairs.length; i++) {
+      const pair = this.pairs[i];
+      const active = i === this.activePairIndex ? ' (active)' : '';
+      const paused = pair.executor?.isPaused?.() ? ' [PAUSED]' : '';
+      if (pair.mode === 'dataCollection') {
+        const e = pair.executor;
         const combos = e.dcWindowBlocks.length * e.dcBpsValues.length;
-        const active = i === this.activeDCIndex ? ' (active)' : '';
-        const paused = e.isPaused?.() ? ' [PAUSED]' : '';
-        print(`  dc${i}: ${dc.label} (${e.dcWindowBlocks.length} windows x ${e.dcBpsValues.length} BPS = ${combos} combos)${active}${paused}`);
+        print(`  ${i}: [DC] ${pair.label} (${e.dcWindowBlocks.length} windows x ${e.dcBpsValues.length} BPS = ${combos} combos)${active}${paused}`);
+      } else {
+        print(`  ${i}: ${pair.label}${active}${paused}`);
       }
     }
   }
@@ -500,32 +425,28 @@ Examples:
    */
   async handleSignal(args) {
     const pair = this.getActivePair();
-    const hasTradePair = !!pair;
+    if (!pair) {
+      print('[REPL] No active pair');
+      return;
+    }
 
     // Check subcommand
     const subcommand = args[0]?.toLowerCase();
 
-    // Display threshold info (trade pair first, then DC) — skip for inject (shown post-inject)
+    // Display threshold info — skip for inject (shown post-inject)
     if (!subcommand || subcommand === 'run' || subcommand === 'arm') {
-      if (hasTradePair) {
-        const thresholdInfo = pair.executor?.getThresholdInfo?.();
-        this.displayThresholdInfo(thresholdInfo, pair);
-      } else if (this.hasDC()) {
+      if (pair.mode === 'dataCollection') {
         this.displayDCThresholds();
       } else {
-        print('[REPL] No active pair');
-        return;
+        const thresholdInfo = pair.executor?.getThresholdInfo?.();
+        this.displayThresholdInfo(thresholdInfo, pair);
       }
     }
 
     // Handle 'arm' subcommand (for manual signal mode)
     if (subcommand === 'arm') {
-      if (!hasTradePair) {
-        if (this.hasDC()) {
-          print('\n[REPL] signal arm is not supported for DC pairs - use signal inject <BPS>');
-        } else {
-          print('[REPL] No active pair');
-        }
+      if (pair.mode === 'dataCollection') {
+        print('\n[REPL] signal arm is not supported for DC pairs - use signal inject <BPS>');
         return;
       }
 
@@ -581,8 +502,19 @@ Examples:
         return;
       }
 
-      // Trade pair inject (existing behavior)
-      if (hasTradePair) {
+      if (pair.mode === 'dataCollection') {
+        // DC inject
+        const result = await pair.executor.injectSignal(bpsDiff);
+        if (result) {
+          this.displayDCInjectResults(pair.label, result, bpsDiff, pair.executor.injectLogger.outputPath);
+          if (result.cycleResult) {
+            printCycleAnalysis(result.cycleResult);
+          }
+        } else {
+          print(`\n[DC: ${pair.label}] Inject failed (insufficient data)`);
+        }
+      } else {
+        // Trade pair inject
         if (!pair.executor?.injectSignal) {
           print('\n[REPL] Error: executor does not support injectSignal');
         } else if (!pair.executor.isPaused()) {
@@ -610,30 +542,15 @@ Examples:
           }
         }
       }
-
-      // DC inject (active DC executor only)
-      if (this.hasDC()) {
-        const dc = this.getActiveDC();
-        if (dc) {
-          const result = await dc.executor.injectSignal(bpsDiff);
-          if (result) {
-            this.displayDCInjectResults(dc.label, result, bpsDiff, dc.executor.injectLogger.outputPath);
-            if (result.cycleResult) {
-              printCycleAnalysis(result.cycleResult);
-            }
-          } else {
-            print(`\n[DC: ${dc.label}] Inject failed (insufficient data)`);
-          }
-        }
-      }
-
-      if (!hasTradePair && !this.hasDC()) {
-        print('[REPL] No active pair');
-      }
       return;
     }
 
     if (subcommand === 'run') {
+      if (pair.mode === 'dataCollection') {
+        print('\n[REPL] signal run is not supported for DC pairs - use signal inject <BPS>');
+        return;
+      }
+
       // Parse optional forced signal
       const forcedSignal = args[1]?.toUpperCase() || null;
       if (forcedSignal && !VALID_SIGNALS.includes(forcedSignal)) {
@@ -642,48 +559,40 @@ Examples:
         return;
       }
 
-      // Trade pair run (existing behavior)
-      if (hasTradePair) {
-        const thresholdInfo = pair.executor?.getThresholdInfo?.();
-        let result = null;
-        startCycle('SIGNAL_RUN');
+      const thresholdInfo = pair.executor?.getThresholdInfo?.();
+      let result = null;
+      startCycle('SIGNAL_RUN');
 
-        try {
-          if (forcedSignal) {
-            print(`\n[REPL] Running cycle with FORCED signal: ${forcedSignal}`);
-            this.logToActivePair(`[REPL] Running cycle with forced signal: ${forcedSignal}`);
-            if (pair.executor?.runPipelineWithSignal) {
-              result = await pair.executor.runPipelineWithSignal(forcedSignal);
-            }
-          } else {
-            const computedSignal = thresholdInfo?.computedSignal || 'UNKNOWN';
-            print(`\n[REPL] Running cycle with COMPUTED signal: ${computedSignal}`);
-            this.logToActivePair(`[REPL] Running cycle with computed signal: ${computedSignal}`);
-            if (pair.executor?.runPipeline) {
-              result = await pair.executor.runPipeline();
-            }
+      try {
+        if (forcedSignal) {
+          print(`\n[REPL] Running cycle with FORCED signal: ${forcedSignal}`);
+          this.logToActivePair(`[REPL] Running cycle with forced signal: ${forcedSignal}`);
+          if (pair.executor?.runPipelineWithSignal) {
+            result = await pair.executor.runPipelineWithSignal(forcedSignal);
           }
-        } finally {
-          const cycleResult = endCycle();
-          print('[REPL] Cycle complete');
-          this.logToActivePair('[REPL] Cycle complete');
-          if (cycleResult) {
-            printCycleAnalysis(cycleResult);
+        } else {
+          const computedSignal = thresholdInfo?.computedSignal || 'UNKNOWN';
+          print(`\n[REPL] Running cycle with COMPUTED signal: ${computedSignal}`);
+          this.logToActivePair(`[REPL] Running cycle with computed signal: ${computedSignal}`);
+          if (pair.executor?.runPipeline) {
+            result = await pair.executor.runPipeline();
           }
         }
-
-        if (result?.positionData) {
-          this.displayPositionData(pair, result.positionData, result.position);
-        } else if (result?.action === 'NO_ACTION') {
-          print(`\n[REPL] Position: ${result.position} (unchanged, used cached data)`);
-        } else {
-          print('\n[REPL] No position data returned from pipeline');
+      } finally {
+        const cycleResult = endCycle();
+        print('[REPL] Cycle complete');
+        this.logToActivePair('[REPL] Cycle complete');
+        if (cycleResult) {
+          printCycleAnalysis(cycleResult);
         }
       }
 
-
-      if (!hasTradePair && !this.hasDC()) {
-        print('[REPL] No active pair');
+      if (result?.positionData) {
+        this.displayPositionData(pair, result.positionData, result.position);
+      } else if (result?.action === 'NO_ACTION') {
+        print(`\n[REPL] Position: ${result.position} (unchanged, used cached data)`);
+      } else {
+        print('\n[REPL] No position data returned from pipeline');
       }
       return;
     }
@@ -826,25 +735,11 @@ Examples:
    */
   handlePause() {
     const pair = this.getActivePair();
-    if (pair) {
-      if (pair.executor?.pause) {
-        pair.executor.pause();
-      }
-      print(`[REPL] Paused automatic cycles for pair ${this.activePairIndex} (${pair.label})`);
-      this.logToActivePair('[REPL] Automatic cycles paused');
-    }
-
-    if (this.hasDC()) {
-      const dc = this.getActiveDC();
-      if (dc?.executor?.pause) {
-        dc.executor.pause();
-        print(`[REPL] Paused DC ${this.activeDCIndex} (${dc.label})`);
-      }
-    }
-
-    if (!pair && !this.hasDC()) {
-      print('[REPL] No active pair');
-    }
+    if (!pair) { print('[REPL] No active pair'); return; }
+    if (pair.executor?.pause) pair.executor.pause();
+    const modeLabel = pair.mode === 'dataCollection' ? 'DC ' : '';
+    print(`[REPL] Paused ${modeLabel}pair ${this.activePairIndex} (${pair.label})`);
+    this.logToActivePair('[REPL] Paused');
   }
 
   /**
@@ -852,25 +747,11 @@ Examples:
    */
   handleResume() {
     const pair = this.getActivePair();
-    if (pair) {
-      if (pair.executor?.resume) {
-        pair.executor.resume();
-      }
-      print(`[REPL] Resumed automatic cycles for pair ${this.activePairIndex} (${pair.label})`);
-      this.logToActivePair('[REPL] Automatic cycles resumed');
-    }
-
-    if (this.hasDC()) {
-      const dc = this.getActiveDC();
-      if (dc?.executor?.resume) {
-        dc.executor.resume();
-        print(`[REPL] Resumed DC ${this.activeDCIndex} (${dc.label})`);
-      }
-    }
-
-    if (!pair && !this.hasDC()) {
-      print('[REPL] No active pair');
-    }
+    if (!pair) { print('[REPL] No active pair'); return; }
+    if (pair.executor?.resume) pair.executor.resume();
+    const modeLabel = pair.mode === 'dataCollection' ? 'DC ' : '';
+    print(`[REPL] Resumed ${modeLabel}pair ${this.activePairIndex} (${pair.label})`);
+    this.logToActivePair('[REPL] Resumed');
   }
 
   /**
@@ -900,13 +781,13 @@ Examples:
   async handlePosition(args = []) {
     const pair = this.getActivePair();
 
-    if (!pair && !this.hasDC()) {
+    if (!pair) {
       print('[REPL] No active pair');
       return;
     }
 
-    // Show DC virtual positions if DC executors exist
-    if (!pair) {
+    // DC pairs show virtual positions
+    if (pair.mode === 'dataCollection') {
       this.displayDCPositions();
       return;
     }
@@ -916,12 +797,7 @@ Examples:
     const lendingProviderManager = cfg.lendingProviderManager;
 
     if (!signalExecutor || !lendingProviderManager) {
-      // If no lending but DC exists, show DC positions
-      if (this.hasDC()) {
-        this.displayDCPositions();
-      } else {
-        print('[REPL] Position not available for this pair');
-      }
+      print('[REPL] Position not available for this pair');
       return;
     }
 
@@ -1107,11 +983,6 @@ Examples:
     } catch (error) {
       print(`[REPL] Failed to get position: ${error.message}`);
     }
-
-    // Also show DC virtual positions if DC executors exist
-    if (this.hasDC()) {
-      this.displayDCPositions();
-    }
   }
 
   /**
@@ -1230,30 +1101,25 @@ Examples:
    */
   async handleStatus() {
     const pair = this.getActivePair();
+    if (!pair) { print('[REPL] No active pair'); return; }
 
-    if (pair) {
+    if (pair.mode === 'dataCollection') {
+      const e = pair.executor;
+      const combos = e.dcWindowBlocks.length * e.dcBpsValues.length;
+      const dispT0 = e.dcDisplayAmountsToken0?.join(',') ?? 'none';
+      const dispT1 = e.dcDisplayAmountsToken1?.join(',') ?? 'none';
+      const qBlocks = e.dcQuoteBlocksDefault ?? 1;
+      const pendingQ = e._pendingQuoteBlocks?.length ?? 0;
+      print(`[REPL] Status for DC pair ${this.activePairIndex} (${pair.label}):`);
+      print(`  Cycles: ${e.cycleCount} | Records: ${e.totalRecordsLogged} | ${e.dcWindowBlocks.length}x${e.dcBpsValues.length}=${combos} combos`);
+      print(`  Amounts T0: [${dispT0}] T1: [${dispT1}]`);
+      print(`  Quote blocks: ${qBlocks} | Pending: ${pendingQ}`);
+      print(`  Paused: ${e.isPaused() ? 'YES' : 'NO'}`);
+    } else {
       print(`[REPL] Status for pair ${this.activePairIndex} (${pair.label}):`);
-      print(`  Cycles run: ${pair.executor?.cycleCount || 0}`);
+      print(`  Cycles run: ${pair.executor?.cycleCount ?? 0}`);
       print(`  Paused: ${pair.executor?.isPaused?.() ? 'YES' : 'NO'}`);
       print(`  Quiet mode: ${isQuietMode() ? 'ON' : 'OFF'}`);
-    }
-
-    if (this.hasDC()) {
-      print('[REPL] DC Status:');
-      for (let i = 0; i < this.dcExecutors.length; i++) {
-        const dc = this.dcExecutors[i];
-        const e = dc.executor;
-        const combos = e.dcWindowBlocks.length * e.dcBpsValues.length;
-        const dispT0 = e.dcDisplayAmountsToken0?.join(',') || 'none';
-        const dispT1 = e.dcDisplayAmountsToken1?.join(',') || 'none';
-        const qBlocks = e.dcQuoteBlocksDefault ?? 1;
-        const pendingQ = e._pendingQuoteBlocks?.length ?? 0;
-        print(`  dc${i}: ${dc.label} | cycles=${e.cycleCount} | records=${e.totalRecordsLogged} | ${e.dcWindowBlocks.length}x${e.dcBpsValues.length}=${combos} combos | amountsT0=[${dispT0}] amountsT1=[${dispT1}] | quoteBlocks=${qBlocks} pending=${pendingQ} | paused=${e.isPaused() ? 'YES' : 'NO'}`);
-      }
-    }
-
-    if (!pair && !this.hasDC()) {
-      print('[REPL] No active pair');
     }
   }
 
@@ -1264,6 +1130,10 @@ Examples:
     const pair = this.getActivePair();
     if (!pair) {
       print('[REPL] No active pair');
+      return;
+    }
+    if (pair.mode === 'dataCollection') {
+      print('[REPL] This command is only available for trade pairs');
       return;
     }
 
@@ -1540,6 +1410,10 @@ Examples:
       print('[REPL] No active pair');
       return;
     }
+    if (pair.mode === 'dataCollection') {
+      print('[REPL] This command is only available for trade pairs');
+      return;
+    }
 
     const lendingProviderManager = pair.executor?.config?.lendingProviderManager;
     const signalExecutor = pair.executor?.signalExecutor;
@@ -1809,6 +1683,10 @@ Examples:
       print('[REPL] No active pair');
       return;
     }
+    if (pair.mode === 'dataCollection') {
+      print('[REPL] This command is only available for trade pairs');
+      return;
+    }
 
     const lendingProviderManager = pair.executor?.config?.lendingProviderManager;
     if (!lendingProviderManager) {
@@ -2000,6 +1878,10 @@ Examples:
       print('[REPL] No active pair');
       return;
     }
+    if (pair.mode === 'dataCollection') {
+      print('[REPL] This command is only available for trade pairs');
+      return;
+    }
 
     const cfg = pair.executor?.config || {};
     const lendingProviderManager = cfg.lendingProviderManager;
@@ -2057,6 +1939,10 @@ Examples:
     const pair = this.getActivePair();
     if (!pair) {
       print('[REPL] No active pair');
+      return;
+    }
+    if (pair.mode === 'dataCollection') {
+      print('[REPL] This command is only available for trade pairs');
       return;
     }
 
@@ -2229,6 +2115,10 @@ Examples:
     const pair = this.getActivePair();
     if (!pair) {
       print('[REPL] No active pair');
+      return;
+    }
+    if (pair.mode === 'dataCollection') {
+      print('[REPL] This command is only available for trade pairs');
       return;
     }
 
@@ -2685,11 +2575,11 @@ Examples:
    */
   displayDCThresholds() {
     const fmt = (n) => n?.toFixed(8) ?? 'N/A';
-    const dc = this.getActiveDC();
-    if (!dc) return;
+    const pair = this.getActivePair();
+    if (!pair || pair.mode !== 'dataCollection') return;
 
-    const e = dc.executor;
-    print(`\n[REPL] DC Signal Analysis for ${dc.label} (dc${this.activeDCIndex}):`);
+    const e = pair.executor;
+    print(`\n[REPL] DC Signal Analysis for ${pair.label} (pair ${this.activePairIndex}):`);
     print('─'.repeat(90));
     print(`  ${'window'.padEnd(10)} ${'bps'.padEnd(6)} ${'mean'.padEnd(14)} ${'high'.padEnd(14)} ${'low'.padEnd(14)} ${'value'.padEnd(14)} ${'signal'.padEnd(22)}`);
 
@@ -2707,11 +2597,11 @@ Examples:
   }
 
   displayDCPositions() {
-    const dc = this.getActiveDC();
-    if (!dc) return;
+    const pair = this.getActivePair();
+    if (!pair || pair.mode !== 'dataCollection') return;
 
-    const e = dc.executor;
-    print(`\n[REPL] Virtual Positions for ${dc.label} (dc${this.activeDCIndex}):`);
+    const e = pair.executor;
+    print(`\n[REPL] Virtual Positions for ${pair.label} (pair ${this.activePairIndex}):`);
     print(`  ${'window'.padEnd(10)} ${'bps'.padEnd(6)} ${'position'.padEnd(18)} ${'last_signal'.padEnd(22)} ${'block'.padEnd(12)}`);
     for (const w of e.dcWindowBlocks) {
       for (const bps of e.dcBpsValues) {
@@ -2790,9 +2680,8 @@ Examples:
    *   { "pair": 0, "command": "signal arm TOKEN0_MEAN_REVERT" }
    * ]
    *
-   * Each command with "signal arm" or "signal inject" waits for completion before proceeding.
+   * Each command with "signal arm" waits for `armedSignalComplete` before proceeding.
    * Other commands (pair, pause, resume, etc.) execute immediately.
-   * Entries with "skip": true are logged but not executed.
    *
    * @param {string} filePath - Path to JSON command file
    * @param {string} [runDir] - Run directory for writing the test report

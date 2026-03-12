@@ -36,12 +36,15 @@ import { ReplTerminal } from "./services/repl.js";
 let repl = null;
 let isShuttingDown = false;
 let wsBlockSubscriptions = [];
+let wsSwapSubscriptions = [];
 
 async function main() {
   const config = parseConfig();
 
   // Store WebSocket subscriptions for shutdown (call .stop() on each)
   wsBlockSubscriptions = config.wsBlockSubscriptions || [];
+  // Deduplicate swap subscriptions (multiple pairs may share the same one)
+  wsSwapSubscriptions = [...new Set((config.swapSubscriptions || []).filter(Boolean))];
 
   // Validate config structure
   if (!config || !Array.isArray(config.chain) || config.chain.length === 0) {
@@ -207,9 +210,9 @@ async function main() {
     const { mode, captured } = result.value;
     if (!captured) continue;
     if (mode === 'dataCollection') {
-      repl.registerDCExecutor(captured.executor, captured.label);
+      repl.registerPair(captured.executor, null, captured.label, null, 'dataCollection');
     } else {
-      repl.registerPair(captured.executor, captured.logStream, captured.label, captured.structuredLogger);
+      repl.registerPair(captured.executor, captured.logStream, captured.label, captured.structuredLogger, 'trade');
     }
   }
 
@@ -240,8 +243,8 @@ async function main() {
     }, durationSeconds * 1000);
   }
 
-  // Start interactive REPL terminal (if there are trade pairs or DC executors registered)
-  if (repl.pairs.length > 0 || repl.dcExecutors.length > 0) {
+  // Start interactive REPL terminal (if there are any pairs registered)
+  if (repl.pairs.length > 0) {
     repl.start();
     // If command file specified, execute it instead of interactive REPL
     if (config.commandFile) {
@@ -282,29 +285,34 @@ async function shutdown(exitCode = 0) {
         }
       }
 
-      // Flush structured loggers for trade pairs
+      // Flush structured loggers and DC executor buffers
       for (const pair of repl.pairs) {
         try {
           if (pair.structuredLogger?.flush) await pair.structuredLogger.flush();
         } catch (err) {
           console.error('[Main] Error flushing structured logger:', err);
         }
-      }
-
-      // Stop DC executors
-      for (const dc of repl.dcExecutors) {
-        try {
-          if (dc.executor?.stop) {
-            const stopResult = dc.executor.stop();
-            if (stopResult instanceof Promise) await stopResult;
+        if (pair.mode === 'dataCollection') {
+          try {
+            if (pair.executor?.flush) await pair.executor.flush();
+          } catch (err) {
+            console.error('[Main] Error flushing DC executor:', err);
           }
-          if (dc.executor?.flush) await dc.executor.flush();
-        } catch (err) {
-          console.error('[Main] Error stopping DC executor:', err);
         }
       }
 
       repl.stop();
+    }
+
+    // Stop WebSocket swap subscriptions
+    for (const subscription of wsSwapSubscriptions) {
+      if (subscription?.stop) {
+        try {
+          subscription.stop();
+        } catch (err) {
+          console.error('[Main] Error stopping swap WebSocket subscription:', err);
+        }
+      }
     }
 
     // Stop WebSocket block subscriptions
@@ -313,7 +321,7 @@ async function shutdown(exitCode = 0) {
         try {
           subscription.stop();
         } catch (err) {
-          console.error('[Main] Error stopping WebSocket subscription:', err);
+          console.error('[Main] Error stopping block WebSocket subscription:', err);
         }
       }
     }

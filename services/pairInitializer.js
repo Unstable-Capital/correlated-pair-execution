@@ -10,7 +10,6 @@ import { fileURLToPath } from "url";
 import readline from "readline";
 import { fetchHistorical, fetchHistoricalByBlock } from "./fetchHistorical.js";
 import { fetchHistoricalLido } from "./fetchHistoricalLido.js";
-import { subscribeSwaps } from "./subscribeSwap.js";
 import { Executor } from "./executor.js";
 import { DataStore } from "./dataStore.js";
 import { CleanDataManager } from "./cleanDataManager.js";
@@ -866,21 +865,24 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
     }
 
     const wsSub = config.wsBlockSubscriptions[i];
-    const blockTimestampCache = wsSub ? wsSub.blockTimestampCache : null;
     // Register per-pair structured logger with the shared block subscription
     if (wsSub?.structuredLoggers) {
       wsSub.structuredLoggers.push(structuredLogger);
     }
-    const swapSubscription = await subscribeSwaps(async swap => {
-      executor.emit("newSwap", swap);
-    }, cfg.poolAddress, cfg.chain, { blockTimestampCache, structuredLogger });
 
-    // Store subscription handle for dummy swap injection (manual signal mode)
-    executor.swapSubscription = swapSubscription;
+    // Use shared swap subscription from config (one WSS per chain+pool)
+    const sharedSwapSub = config.swapSubscriptions[i];
+    const swapConsumer = sharedSwapSub.addConsumer(
+      async (swap) => { executor.emit("newSwap", swap); },
+      { structuredLogger }
+    );
+
+    // Store consumer handle for dummy swap injection (manual signal mode)
+    executor.swapConsumer = swapConsumer;
 
     // In manual mode, pause real swaps - only dummy swaps will be processed
     if (cfg.manualSignal) {
-      swapSubscription.paused = true;
+      swapConsumer.paused = true;
     }
 
     // For block-based strategies, listen on HTTP provider for block events

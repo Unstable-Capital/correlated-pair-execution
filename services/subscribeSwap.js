@@ -6,30 +6,72 @@ import { wrapProviderSend } from './rateLimiter.js';
 import { logStructured } from './logger.js';
 
 /**
- * Subscribes to Uniswap Swap events via WebSocket.
- * Returns a mutable handle — on reconnect, handle.pool and handle.provider
- * are updated in place so the caller's reference stays valid.
+ * Creates a shared swap subscription for a Uniswap pool.
+ * Multiple consumers can attach to a single WSS connection via addConsumer().
+ * Each consumer has independent onSwap, paused state, and structured logger.
  *
- * @param {Function} onSwap - callback invoked with a parsed swap object
  * @param {string} poolAddress - Uniswap pool address
  * @param {string} chain - Chain name
  * @param {Object} [options] - Optional configuration
  * @param {import('./BlockTimestampCache.js').BlockTimestampCache} [options.blockTimestampCache] - Cache for block timestamps from newHeads
- * @param {Object} [options.structuredLogger] - Per-pair structured logger (bypasses ALS fallback for multi-pair)
+ * @returns {{pool: Contract|null, provider: WebSocketProvider|null, addConsumer: Function, stop: Function}}
  */
-export async function subscribeSwaps(onSwap, poolAddress, chain, options = {}) {
-  const { blockTimestampCache, structuredLogger } = options;
-  const handle = { pool: null, provider: null, paused: false };
+export function createSwapSubscription(poolAddress, chain, options = {}) {
+  const { blockTimestampCache } = options;
+  const handle = { pool: null, provider: null };
+  const consumers = [];
   let stopped = false;
   let reconnectTimeout = null;
 
-  /** Log structured event — use injected per-pair logger if available, else global fallback. */
-  function logEvent(event, data) {
-    if (structuredLogger) {
-      try { structuredLogger.log({ t: Date.now(), event, ...data }); } catch (_) {}
+  /** Log structured event for a specific consumer — use injected per-pair logger if available, else global fallback. */
+  function logEventForConsumer(consumer, event, data) {
+    if (consumer.structuredLogger) {
+      try { consumer.structuredLogger.log({ t: Date.now(), event, ...data }); } catch (_) {}
     } else {
       logStructured(event, data);
     }
+  }
+
+  /**
+   * Build a swap object from raw event parameters and resolved timestamp/blockNumber.
+   * Shared between the real Swap handler and emitDummySwap.
+   */
+  function buildSwapObject(sender, recipient, amount0, amount1, sqrtPriceX96, liquidity, tick, blockNumber, transactionHash, timestamp, isDummy) {
+    return {
+      sender,
+      recipient,
+      amount0:      amount0.toString(),
+      amount1:      amount1.toString(),
+      sqrtPriceX96: sqrtPriceX96.toString(),
+      liquidity:    liquidity.toString(),
+      tick:         tick.toString(),
+      transactionHash,
+      blockNumber,
+      timestamp,
+      ...(isDummy && { dummy: true }),
+    };
+  }
+
+  /**
+   * Deliver a swap to a consumer (calls onSwap + structured log).
+   */
+  function deliverSwap(consumer, swap, sqrtPriceX96, tick, blockNumber, logIndex, transactionHash, isDummy) {
+    const swapArrivalMs = Date.now();
+    const sqrtPriceNum = Number(sqrtPriceX96) / (2 ** 96);
+    const midPrice = sqrtPriceNum * sqrtPriceNum;
+
+    logEventForConsumer(consumer, 'SWAP_ARRIVAL', {
+      poolAddress,
+      blockNumber,
+      logIndex,
+      txHash: transactionHash,
+      tick: Number(tick),
+      midPrice,
+      swapArrivalMs,
+      ...(isDummy && { dummy: true }),
+    });
+
+    consumer.onSwap(swap);
   }
 
   function connect() {
@@ -49,12 +91,17 @@ export async function subscribeSwaps(onSwap, poolAddress, chain, options = {}) {
     if (provider.websocket) {
       provider.websocket.on("open", () => {
         console.log("[SubscribeSwap] WS connected, listening for Swap events...");
-        logEvent('WS_RECONNECT', { poolAddress, service: 'swaps' });
+        // Log reconnect for all consumers
+        for (const c of consumers) {
+          logEventForConsumer(c, 'WS_RECONNECT', { poolAddress, service: 'swaps' });
+        }
       });
       provider.websocket.on("close", () => {
         if (stopped) return;
         console.warn("[SubscribeSwap] WS closed - reconnecting in 1s...");
-        logEvent('WS_DISCONNECT', { poolAddress, service: 'swaps' });
+        for (const c of consumers) {
+          logEventForConsumer(c, 'WS_DISCONNECT', { poolAddress, service: 'swaps' });
+        }
         reconnectTimeout = setTimeout(connect, 1000);
       });
     } else {
@@ -75,11 +122,6 @@ export async function subscribeSwaps(onSwap, poolAddress, chain, options = {}) {
         tick,
         event
       ) => {
-        // In manual mode (paused), skip real swaps - only process dummy swaps
-        if (handle.paused && !event.dummy) {
-          return;
-        }
-
         const log = event.log ?? event;
         let blockNumber = log.blockNumber;
         const transactionHash = log.transactionHash ?? null;
@@ -102,40 +144,64 @@ export async function subscribeSwaps(onSwap, poolAddress, chain, options = {}) {
           if (blockNumber == null) blockNumber = block.number;
         }
 
-        const swapArrivalMs = Date.now();
-        // Compute midPrice from sqrtPriceX96 for structured logging
-        const sqrtPriceNum = Number(sqrtPriceX96) / (2 ** 96);
-        const midPrice = sqrtPriceNum * sqrtPriceNum;
+        const swap = buildSwapObject(sender, recipient, amount0, amount1, sqrtPriceX96, liquidity, tick, blockNumber, transactionHash, timestamp, false);
 
-        const swap = {
-          sender,
-          recipient,
-          amount0:      amount0.toString(),
-          amount1:      amount1.toString(),
-          sqrtPriceX96: sqrtPriceX96.toString(),
-          liquidity:    liquidity.toString(),
-          tick:         tick.toString(),
-          transactionHash,
-          blockNumber,
-          timestamp,
-          ...(event.dummy && { dummy: true }),
-        };
-
-        logEvent('SWAP_ARRIVAL', {
-          poolAddress,
-          blockNumber,
-          logIndex: log.index ?? null,
-          txHash: transactionHash,
-          tick: Number(tick),
-          midPrice,
-          swapArrivalMs,
-          ...(event.dummy && { dummy: true }),
-        });
-
-        onSwap(swap);
+        // Fan out to all consumers that are not paused
+        for (const consumer of consumers) {
+          if (!consumer.paused) {
+            deliverSwap(consumer, swap, sqrtPriceX96, tick, blockNumber, log.index ?? null, transactionHash, false);
+          }
+        }
       }
     );
   }
+
+  /**
+   * Add a consumer to this shared subscription.
+   * @param {Function} onSwap - callback invoked with a parsed swap object
+   * @param {Object} [opts] - Optional consumer configuration
+   * @param {Object} [opts.structuredLogger] - Per-pair structured logger
+   * @returns {{ paused: boolean, emitDummySwap: Function }}
+   */
+  handle.addConsumer = (onSwap, opts = {}) => {
+    const consumer = {
+      onSwap,
+      paused: false,
+      structuredLogger: opts.structuredLogger ?? null,
+
+      /**
+       * Inject a dummy swap ONLY to this consumer's onSwap callback.
+       * Bypasses pool.emit entirely so other consumers are not affected.
+       *
+       * @param {Object} params
+       * @param {string} params.sender
+       * @param {string} params.recipient
+       * @param {bigint} params.amount0
+       * @param {bigint} params.amount1
+       * @param {bigint} params.sqrtPriceX96
+       * @param {bigint} params.liquidity
+       * @param {number} params.tick
+       * @param {number} params.blockNumber
+       */
+      async emitDummySwap({ sender, recipient, amount0, amount1, sqrtPriceX96, liquidity, tick, blockNumber }) {
+        // Resolve timestamp from cache; fallback to Date.now() / 1000 for dummy swaps
+        // (dummy swaps are injected on newBlock so the block should already be cached).
+        let timestamp;
+        if (blockTimestampCache && blockNumber != null) {
+          timestamp = await blockTimestampCache.get(blockNumber);
+        }
+        if (timestamp == null) {
+          timestamp = Math.floor(Date.now() / 1000);
+        }
+
+        const swap = buildSwapObject(sender, recipient, amount0, amount1, sqrtPriceX96, liquidity, tick, blockNumber, null, timestamp, true);
+        deliverSwap(consumer, swap, sqrtPriceX96, tick, blockNumber, null, null, true);
+      },
+    };
+
+    consumers.push(consumer);
+    return consumer;
+  };
 
   handle.stop = () => {
     stopped = true;
@@ -154,3 +220,4 @@ export async function subscribeSwaps(onSwap, poolAddress, chain, options = {}) {
   connect();
   return handle;
 }
+
