@@ -1048,8 +1048,102 @@ export class DataCollectionExecutor extends EventEmitter {
     this._pendingQuoteBlocks = [];
   }
 
-  /** Flush pending NDJSON writes (for clean shutdown). */
+  /**
+   * Restore state from a session_stop record, filtering to only current combos.
+   * Combos not in the saved state start NEUTRAL. Stale combos are ignored.
+   * @param {Object} stopRecord - A session_stop NDJSON record
+   * @returns {{ restoredCombos: number, newCombos: number, droppedCombos: number }}
+   */
+  restoreState(stopRecord) {
+    if (!stopRecord || stopRecord.version !== 1) {
+      return { restoredCombos: 0, newCombos: 0, droppedCombos: 0 };
+    }
+
+    // Build set of current combo keys
+    const currentComboKeys = new Set();
+    for (const w of this.dcWindowBlocks) {
+      for (const bps of this.dcBpsValues) {
+        currentComboKeys.add(`${w}|${bps}`);
+      }
+    }
+    const currentWindowBlocks = new Set(this.dcWindowBlocks);
+
+    // Per-combo position restore — only matching combos
+    const savedPositions = stopRecord.virtualPositions ?? {};
+    const filteredPositions = {};
+    let restoredCombos = 0;
+    let droppedCombos = 0;
+    for (const [key, value] of Object.entries(savedPositions)) {
+      if (currentComboKeys.has(key)) {
+        filteredPositions[key] = value;
+        restoredCombos++;
+      } else {
+        droppedCombos++;
+      }
+    }
+    this.virtualPositionTracker.deserialize(filteredPositions);
+    const newCombos = currentComboKeys.size - restoredCombos;
+
+    // Restore _prevAbsBps — filter to current combos (keyed "windowBlocks:signalBps")
+    const prevAbsBpsEntries = Object.entries(stopRecord.prevAbsBps ?? {})
+      .filter(([k]) => {
+        const [w, bps] = k.split(':');
+        return currentComboKeys.has(`${w}|${bps}`);
+      });
+    this._prevAbsBps = new Map(prevAbsBpsEntries);
+
+    // Restore _lastSampleBlock — filter to current windowBlocks, keys back to numbers
+    this._lastSampleBlock = new Map(
+      Object.entries(stopRecord.lastSampleBlock ?? {})
+        .filter(([k]) => currentWindowBlocks.has(Number(k)))
+        .map(([k, v]) => [Number(k), v])
+    );
+
+    this.totalRecordsLogged = stopRecord.totalRecordsLogged ?? 0;
+    this.cycleCount = stopRecord.cycleCount ?? 0;
+
+    console.log(
+      `[DCExecutor] Restored state: ${restoredCombos} combos resumed, ${newCombos} new, ${droppedCombos} dropped | ` +
+      `${this.cycleCount} cycles, ${this.totalRecordsLogged} records logged`
+    );
+
+    return { restoredCombos, newCombos, droppedCombos };
+  }
+
+  /**
+   * Write a session_start record to the NDJSON log.
+   * @param {Object} resumeInfo - { resumed, restoredCombos, newCombos, droppedCombos }
+   */
+  writeSessionStart(resumeInfo) {
+    this.ndjsonLogger.log({
+      type: 'session_start',
+      version: 1,
+      timestamp: Math.floor(Date.now() / 1000),
+      pool: this.poolAddress,
+      chain: this.chain,
+      ...resumeInfo,
+    });
+  }
+
+  /** Flush pending NDJSON writes and write session_stop record (for clean shutdown). */
   async flush() {
+    // Write session_stop with full state before flushing
+    try {
+      this.ndjsonLogger.log({
+        type: 'session_stop',
+        version: 1,
+        timestamp: Math.floor(Date.now() / 1000),
+        pool: this.poolAddress,
+        chain: this.chain,
+        virtualPositions: this.virtualPositionTracker.serialize(),
+        prevAbsBps: Object.fromEntries(this._prevAbsBps),
+        lastSampleBlock: Object.fromEntries(this._lastSampleBlock),
+        totalRecordsLogged: this.totalRecordsLogged,
+        cycleCount: this.cycleCount,
+      });
+    } catch (err) {
+      console.error('[DCExecutor] Failed to write session_stop:', err.message);
+    }
     await this.ndjsonLogger.flush();
     await this.injectLogger.flush();
   }

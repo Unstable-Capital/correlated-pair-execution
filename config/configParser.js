@@ -682,6 +682,8 @@ export function parseConfig() {
     runType: 'test',
     // command file for automated test runs (global)
     commandFile: null,
+    // skip DC state resume (global, not per-pair)
+    dcNoResume: false,
     // derived values
     provider: [], wallet: [],
   };
@@ -844,6 +846,9 @@ export function parseConfig() {
           config.commandFile = v;
         }
         break;
+      case '--dc-no-resume':
+        config.dcNoResume = true;
+        break;
       case '--help':
         console.log(`
 Usage: node index.js [options]
@@ -879,6 +884,7 @@ Options:
   --manual-signal <true|false>                  Start in manual signal mode (repeat per pair, default: false)
   --run-type <test|dc|live>     Run type; appended to folder name, creates latest_<type> symlink (default: test)
   --command-file <path>        JSON file with commands to execute automatically (exits when done)
+  --dc-no-resume               Start DC pairs fresh, ignoring any saved state
   --config-csv [path]          Read pairs from CSV (default: ./config.csv); no other args allowed
   --help                       Show this help message
 

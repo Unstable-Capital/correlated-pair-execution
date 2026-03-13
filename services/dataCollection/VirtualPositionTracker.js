@@ -96,6 +96,22 @@ export class VirtualPositionTracker {
   }
 
   /**
+   * Serialize positions to a plain object for JSON persistence.
+   * @returns {Object} Map entries as { key: value } pairs
+   */
+  serialize() {
+    return Object.fromEntries(this.positions);
+  }
+
+  /**
+   * Restore positions from a serialized object (from loadState).
+   * @param {Object} obj - Serialized positions from serialize()
+   */
+  deserialize(obj) {
+    this.positions = new Map(Object.entries(obj));
+  }
+
+  /**
    * Reset all virtual positions to NEUTRAL.
    */
   reset() {

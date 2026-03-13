@@ -19,6 +19,7 @@ import { ArithmeticMeanStrategy } from '../strategies/mean/ArithmeticMeanStrateg
 import { retry } from '../retry.js';
 import { chainId as chainIds, avgBlockTimeMs } from '../../config/chains.js';
 import { wstethAddresses } from '../../config/addresses.js';
+import { loadNdjson } from '../rawDataCache/helpers.js';
 
 import { erc20Abi } from '../../config/abis/index.js';
 
@@ -279,6 +280,29 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
 
   try { if (executor.ready) await executor.ready; }
   catch (err) { console.error(`${pairPrefix} Failed to init DC executor:`, err); throw err; }
+
+  // Resume state from prior run (unless --dc-no-resume)
+  let resumeInfo = { resumed: false, restoredCombos: 0, newCombos: 0, droppedCombos: 0 };
+  if (!config.dcNoResume) {
+    try {
+      const records = await loadNdjson(dcOutputFile);
+      // Find the last session_stop record
+      let lastStop = null;
+      for (let j = records.length - 1; j >= 0; j--) {
+        if (records[j].type === 'session_stop') {
+          lastStop = records[j];
+          break;
+        }
+      }
+      if (lastStop) {
+        const result = executor.restoreState(lastStop);
+        resumeInfo = { resumed: true, ...result };
+      }
+    } catch (err) {
+      console.warn(`${pairPrefix} Failed to load prior DC state, starting fresh:`, err.message);
+    }
+  }
+  executor.writeSessionStart(resumeInfo);
 
   // Use shared swap subscription from config (one WSS per chain+pool)
   const sharedSwapSub = config.swapSubscriptions[i];

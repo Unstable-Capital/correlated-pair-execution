@@ -288,10 +288,14 @@ await testAsync('_sweepCombos with logger=null does not write NDJSON', async () 
   const result = await executor._sweepCombos({ logger: null });
   await executor.flush();
 
-  // File should not exist or be empty since logger=null
+  // File should only contain the session_stop record from flush (no signal/legend records)
   let fileContent = '';
   try { fileContent = fs.readFileSync(outputFile, 'utf8'); } catch { /* file doesn't exist */ }
-  assert.strictEqual(fileContent.trim(), '', 'NDJSON file should be empty when logger=null');
+  const lines = fileContent.trim().split(os.EOL).filter(l => l.trim());
+  for (const line of lines) {
+    const rec = JSON.parse(line);
+    assert.strictEqual(rec.type, 'session_stop', 'Only session_stop should be written when logger=null');
+  }
 
   // But result should still have triggered combos
   assert.ok(result.totalCombos > 0);
@@ -314,16 +318,18 @@ await testAsync('_sweepCombos with logger writes legend + signal NDJSON records'
     assert.strictEqual(legend.type, 'legend');
     assert.ok(Array.isArray(legend.combos));
 
-    // Remaining lines should be signal records
-    for (let i = 1; i < lines.length; i++) {
+    // Middle lines should be signal records (last line is session_stop from flush)
+    for (let i = 1; i < lines.length - 1; i++) {
       const record = JSON.parse(lines[i]);
       assert.strictEqual(record.type, 'signal');
       assert.ok(record.windowBlocks);
       assert.ok(record.signalBps);
     }
+    const lastRecord = JSON.parse(lines[lines.length - 1]);
+    assert.strictEqual(lastRecord.type, 'session_stop');
 
-    // Total lines: 1 legend + triggeredCombos
-    assert.strictEqual(lines.length, 1 + result.triggeredCombos.length);
+    // Total lines: 1 legend + triggeredCombos + 1 session_stop
+    assert.strictEqual(lines.length, 1 + result.triggeredCombos.length + 1);
   }
 
   executor.stop();

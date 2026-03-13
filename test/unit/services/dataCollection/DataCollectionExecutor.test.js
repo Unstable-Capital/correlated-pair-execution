@@ -155,8 +155,8 @@ if (await testAsync('runDCPipeline logs triggered signals', async () => {
   await executor.flush();
 
   const lines = fs.readFileSync(outputFile, 'utf8').trim().split(os.EOL);
-  // legend + 2 signal records + 2 threshold_entry + 1 in_threshold
-  assert.strictEqual(lines.length, 6);
+  // legend + 2 signal records + 2 threshold_entry + 1 in_threshold + 1 session_stop
+  assert.strictEqual(lines.length, 7);
 
   const legend = JSON.parse(lines[0]);
   assert.strictEqual(legend.type, 'legend');
@@ -248,7 +248,8 @@ if (await testAsync('runDCPipeline skips when no position change (same signal zo
   const lines = fs.readFileSync(outputFile, 'utf8').trim().split(os.EOL);
   // legend + 1 signal + 1 threshold_entry + 1 in_threshold (first cycle)
   // Second cycle: no position change, no new threshold crossing (already above), no sample (period not elapsed)
-  assert.strictEqual(lines.length, 4);
+  // + 2 session_stop records (one per flush)
+  assert.strictEqual(lines.length, 6);
 
   executor.stop();
 })) passed++; else failed++;
