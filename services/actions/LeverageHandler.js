@@ -99,6 +99,8 @@ export class LeverageHandler extends ActionHandler {
       quoteNetGas: cfg.quoteNetGas,
       // Uniswap pool address for informational direct quote comparison
       poolAddress: cfg.poolAddress,
+      // Pair index for IP pool binding
+      pairIndex: cfg.pairIndex,
     };
   }
 

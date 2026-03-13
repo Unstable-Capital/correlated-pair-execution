@@ -8,6 +8,7 @@ import { chainlinkEthUsdFeed } from '../config/addresses.js';
 import { getBaselineSlippage } from './slippageConfig.js';
 import { getSlippageHistoryManager } from './slippageHistory.js';
 import { isMeanRevertSignal } from '../services/constants.js';
+import { getNextIp, recordResult } from './ipPool.js';
 
 // Import shared utilities from services/swap
 import {
@@ -213,6 +214,7 @@ export async function getComparedQuotes({
   signalThresholdPrice = null,
   action = null,
   signal = null,
+  pairIndex = null,
 }) {
   const historyManager = getSlippageHistoryManager();
 
@@ -314,6 +316,9 @@ export async function getComparedQuotes({
       // Wrap quote fetch with timeout to prevent hanging on unresponsive APIs
       let priceCompleteTime = null;
 
+      // IP binding for this quote invocation (resolved before try so catch can access it)
+      const ipBinding = pairIndex != null ? getNextIp(pairIndex) : null;
+
       // targetBps mode slippage calculation:
       //
       // KyberSwap & ParaSwap: Use getSlippage callback to calculate slippage AFTER getting
@@ -356,6 +361,7 @@ export async function getComparedQuotes({
             slippage: adapterSlippage.toString(),
             onPriceComplete: () => { priceCompleteTime = Date.now(); },
             getSlippage: getSlippageCallback,
+            ...(ipBinding && { dispatcher: ipBinding.dispatcher, httpsAgent: ipBinding.httpsAgent }),
           }
         }),
         QUOTE_TIMEOUT_MS,
@@ -371,6 +377,7 @@ export async function getComparedQuotes({
           logFetchPrice(logName, priceCompleteTime - quoteStart, quoteStart);
         }
         logFetchTimeout(logName, totalDuration, quoteStart);
+        if (ipBinding?.ip) recordResult(ipBinding.ip, adapter.name, false);
         return null;
       }
       const priceDuration = priceCompleteTime ? priceCompleteTime - quoteStart : null;
@@ -385,6 +392,7 @@ export async function getComparedQuotes({
           console.warn(`[Quote] ${adapter.name} returned no amountReturned, skipping`);
         }
         logFetchFail(logName, totalDuration, 'no amountReturned', quoteStart);
+        if (ipBinding?.ip) recordResult(ipBinding.ip, adapter.name, false);
         return null;
       }
 
@@ -511,6 +519,7 @@ export async function getComparedQuotes({
           if (logComparison) {
             console.log(`[Quote] ${adapter.name} quote price ${effectiveQuotePrice.toFixed(10)} doesn't meet target ${targetPrice.toFixed(10)} (token1/token0), filtering out`);
           }
+          if (ipBinding?.ip) recordResult(ipBinding.ip, adapter.name, true);
           return null;
         }
 
@@ -526,6 +535,8 @@ export async function getComparedQuotes({
         ? historyManager.getHistoricalSlippage(adapter.name, chain, fromToken, toToken, amountInUsd)
         : null; // Don't use historical slippage in targetBps mode
 
+      if (ipBinding?.ip) recordResult(ipBinding.ip, adapter.name, true);
+
       return {
         protocol: adapter.name,
         quote: quote,
@@ -536,8 +547,10 @@ export async function getComparedQuotes({
         estimatedGas,
         gasCostWei,
         fetchDurationMs: totalDuration,
+        usedIp: ipBinding?.ip ?? null,
       };
     } catch (error) {
+      if (ipBinding?.ip) recordResult(ipBinding.ip, adapter.name, false);
       const totalDuration = Date.now() - quoteStart;
       if (logComparison) {
         console.warn(`[Quote] Failed to get quote from ${adapter.name}:`, error.message);
@@ -749,6 +762,7 @@ export async function executeSwap(chain, fromToken, toToken, amount, signingWall
       signalThresholdPrice,
       action,
       signal,
+      pairIndex: meta.pairIndex ?? null,
     });
 
     // Try each quote in order until one succeeds

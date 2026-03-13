@@ -72,7 +72,8 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 		{
 			headers: {
 				'x-client-id': clientId
-			}
+			},
+			...(extra.dispatcher && { dispatcher: extra.dispatcher }),
 		}
 	);
 
@@ -104,6 +105,7 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 					'x-client-id': clientId
 				},
 				method: "POST",
+				...(extra.dispatcher && { dispatcher: extra.dispatcher }),
 				body: JSON.stringify({
 					routeSummary: quote.data.routeSummary,
 					sender: extra.userAddress,

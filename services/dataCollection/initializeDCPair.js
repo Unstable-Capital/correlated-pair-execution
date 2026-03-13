@@ -275,6 +275,7 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
     token0Address: token0,
     token1Address: token1,
     pairConfig,
+    pairIndex: i,
     manualSignal: config.manualSignal[i] ?? false,
   });
 

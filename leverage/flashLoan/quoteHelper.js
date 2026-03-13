@@ -52,6 +52,7 @@ import { getComparedQuotes } from '../../aggregator/swapUtils.js';
  * @param {number} [params.signalThresholdPrice=null] - Signal threshold price for percentile mode
  * @param {string} [params.signal=null] - Signal type (TOKEN0_BUY, TOKEN1_MEAN_REVERT, etc.) for slippage calculation
  * @param {string} [params.action=null] - Trading action for directional target (LONG_TOKEN0, LONG_TOKEN1, CLOSE_LONG_TOKEN0, CLOSE_LONG_TOKEN1)
+ * @param {number|null} [params.pairIndex=null] - Pair index for IP pool binding
  * @returns {Promise<OptimizedQuoteResult>}
  */
 export async function getOptimizedQuote({
@@ -72,6 +73,7 @@ export async function getOptimizedQuote({
   signalThresholdPrice = null,
   signal = null,
   action = null,
+  pairIndex = null,
 }) {
   console.log(`[FlashLoan Quote] Getting optimized quote for ${amount} wei ${fromToken} → ${toToken} on ${chain}${slippageMethod === 'targetBps' ? ` (targetBps mode)` : ''}`);
 
@@ -95,6 +97,7 @@ export async function getOptimizedQuote({
     signalThresholdPrice,
     signal,
     action,
+    pairIndex,
   });
 
   // Transform quotes to flash-loan-specific format with calldata

@@ -308,6 +308,7 @@ export class FlashLoanExecutor {
       signalThresholdPrice,
       signal,
       action,
+      pairIndex: swapMeta.pairIndex ?? null,
     });
     const ranking = quoteResult.all.map(q => q.protocol);
     logQuoteFetchComplete(ranking, quoteResult.pendingCount);
@@ -531,6 +532,7 @@ export class FlashLoanExecutor {
       signalThresholdPrice,
       signal,
       action,
+      pairIndex: swapMeta.pairIndex ?? null,
     });
     const ranking = quoteResult.all.map(q => q.protocol);
     logQuoteFetchComplete(ranking, quoteResult.pendingCount);
@@ -755,6 +757,7 @@ export class FlashLoanExecutor {
       signalThresholdPrice,
       signal,
       action,
+      pairIndex: swapMeta.pairIndex ?? null,
     });
     const ranking = quoteResult.all.map(q => q.protocol);
     logQuoteFetchComplete(ranking, quoteResult.pendingCount);
@@ -960,6 +963,7 @@ export class FlashLoanExecutor {
       signalThresholdPrice,
       signal,
       action,
+      pairIndex: swapMeta.pairIndex ?? null,
     });
     const ranking = quoteResult.all.map(q => q.protocol);
     logQuoteFetchComplete(ranking, quoteResult.pendingCount);
@@ -1130,7 +1134,8 @@ export async function simulateLeverage({
     protocols,
     slippage,
     provider,
-    meta: swapMeta
+    meta: swapMeta,
+    pairIndex: swapMeta?.pairIndex ?? null,
   });
 
   const swapParams = getContractSwapParams(quoteResult.best);

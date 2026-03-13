@@ -252,6 +252,10 @@ export const CONFIG_FIELDS = {
     modifiable: false,
     description: 'Manual signal mode (use pause/resume commands instead)',
   },
+  quoteIpIndices: {
+    modifiable: false,
+    description: 'Quote IP pool indices (use ip command instead)',
+  },
 };
 
 /**

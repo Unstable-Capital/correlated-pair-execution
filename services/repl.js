@@ -40,6 +40,7 @@ import { CONFIG_FIELDS, getModifiableConfigs, validateConfigUpdate } from '../co
 import { ActionContext } from './actions/ActionContext.js';
 import { fetchPosition, fetchChainlinkEthUsd } from './utils.js';
 import { getComparedQuotes } from '../aggregator/swapUtils.js';
+import { getPoolStatus, getIpStats, addIp, removeIp, swapIp, setPairBinding } from '../aggregator/ipPool.js';
 import { getQuote as getUniswapDirectQuote } from '../aggregator/adapters/uniswapDirect.js';
 import { adapters } from '../aggregator/list.js';
 import { actionToSwapDirection, TradeDirection, calculateTargetPrice } from './swap/swapConstants.js';
@@ -258,6 +259,10 @@ export class ReplTerminal {
           await this.handleQuote(args);
           break;
 
+        case 'ip':
+          this.handleIp(args);
+          break;
+
         case 'stop':
         case 'exit':
         case 'quit':
@@ -333,6 +338,13 @@ Available commands:
                      Fetches quotes from aggregators using production settings
                      Displays timing and slippage for each API call phase
                      Aliases: qt
+  ip               - Show pool IPs and per-pair assignments
+  ip add <ip>      - Add IP to pool (new index)
+  ip remove <ip>   - Remove IP from pool
+  ip swap <idx> <ip> - Replace IP at index (pairs auto-update)
+  ip assign <pair> <indices> - Set pair's IP index rotation
+  ip unassign <pair> - Return pair to full-pool round-robin
+  ip stats         - Show success/failure rates by IP and adapter
   stop             - Stop the system gracefully
                      Aliases: exit, quit, q
   help             - Show this help message
@@ -363,6 +375,10 @@ Examples:
   > quote TOKEN0_BUY      # Test quotes for TOKEN0_BUY signal (all + UniswapDirect)
   > quote TOKEN0_BUY uniswap 0.5   # UniswapDirect only, 0.5 from-token
   > quote TOKEN0_BUY paraswap 0.5  # ParaSwap only, 0.5 from-token
+  > ip                    # Show pool IPs and pair assignments
+  > ip stats              # Show success/failure rates by IP and adapter
+  > ip swap 2 192.0.2.10    # Replace IP at index 2
+  > ip assign 2 1,2,3     # Set pair 2 to rotate indices 1,2,3
 `);
   }
 
@@ -2328,6 +2344,7 @@ Examples:
             slippage: null, // Let it use baseline
             meta,
             logComparison: false, // We'll log our own format
+            minQuotes: Infinity, // REPL: wait for all adapters
             slippageMethod,
             meanPrice,
             executionSignalBpsDiff,
@@ -2336,6 +2353,7 @@ Examples:
             signalThresholdPrice: thresholdInfo.thresholds?.thresholdLow ?? thresholdInfo.thresholds?.thresholdHigh,
             action,
             signal: signalArg,
+            pairIndex: cfg.pairIndex ?? this.activePairIndex,
           }),
           uniswapPromise,
           slot0Promise,
@@ -2409,9 +2427,11 @@ Examples:
       return 0;
     });
 
-    // Header
-    print(`\n  ${'Adapter'.padEnd(12)} ${'Price'.padStart(8)} ${'Build'.padStart(8)} ${'Slip1'.padStart(10)} ${'Slip2'.padStart(10)} ${'BpsMean'.padStart(9)} ${'BpsTarget'.padStart(10)} ${'Gross'.padStart(14)} ${'Gas'.padStart(20)} ${'Net'.padStart(10)}`);
-    print('  ' + '─'.repeat(139));
+    // Header — include IP column if any quote has usedIp
+    const hasIps = quotes.some(q => q.usedIp);
+    const ipHdr = hasIps ? ` ${'IP'.padEnd(16)}` : '';
+    print(`\n  ${'Adapter'.padEnd(12)} ${'Price'.padStart(8)} ${'Build'.padStart(8)}${ipHdr} ${'Slip1'.padStart(10)} ${'Slip2'.padStart(10)} ${'BpsMean'.padStart(9)} ${'BpsTarget'.padStart(10)} ${'Gross'.padStart(14)} ${'Gas'.padStart(20)} ${'Net'.padStart(10)}`);
+    print('  ' + '─'.repeat(hasIps ? 157 : 139));
 
     // Display each quote with timing
     for (const quote of sortedQuotes) {
@@ -2488,7 +2508,8 @@ Examples:
         netCol = `$${grossUsd.toFixed(2)}`;
       }
 
-      print(`  ${adapterName.padEnd(12)} ${String(priceMs === '-' ? priceMs : priceMs + 'ms').padStart(8)} ${String(buildMs === '-' ? buildMs : buildMs + 'ms').padStart(8)} ${slip1.padStart(10)} ${slip2.padStart(10)} ${bpsMean.padStart(9)} ${bpsTarget.padStart(10)} ${grossCol.padStart(14)} ${gasCol.padStart(20)} ${netCol.padStart(10)}`);
+      const ipCol = hasIps ? ` ${(quote.usedIp || '-').padEnd(16)}` : '';
+      print(`  ${adapterName.padEnd(12)} ${String(priceMs === '-' ? priceMs : priceMs + 'ms').padStart(8)} ${String(buildMs === '-' ? buildMs : buildMs + 'ms').padStart(8)}${ipCol} ${slip1.padStart(10)} ${slip2.padStart(10)} ${bpsMean.padStart(9)} ${bpsTarget.padStart(10)} ${grossCol.padStart(14)} ${gasCol.padStart(20)} ${netCol.padStart(10)}`);
     }
 
     // Display PoolMid row (not a real quote — just on-chain mid price from slot0)
@@ -2501,10 +2522,11 @@ Examples:
         const midBpsTargetNum = ((poolMidPrice - targetPrice) / targetPrice) * 10000;
         midBpsTarget = (midBpsTargetNum >= 0 ? '+' : '') + midBpsTargetNum.toFixed(2);
       }
-      print(`  ${'PoolMid'.padEnd(12)} ${String(midPriceMs === '-' ? midPriceMs : midPriceMs + 'ms').padStart(8)} ${'-'.padStart(8)} ${'-'.padStart(10)} ${'-'.padStart(10)} ${midBpsMean.padStart(9)} ${midBpsTarget.padStart(10)} ${'-'.padStart(14)} ${'-'.padStart(20)} ${'-'.padStart(10)}`);
+      const midIpCol = hasIps ? ` ${'-'.padEnd(16)}` : '';
+      print(`  ${'PoolMid'.padEnd(12)} ${String(midPriceMs === '-' ? midPriceMs : midPriceMs + 'ms').padStart(8)} ${'-'.padStart(8)}${midIpCol} ${'-'.padStart(10)} ${'-'.padStart(10)} ${midBpsMean.padStart(9)} ${midBpsTarget.padStart(10)} ${'-'.padStart(14)} ${'-'.padStart(20)} ${'-'.padStart(10)}`);
     }
 
-    print('  ' + '─'.repeat(139));
+    print('  ' + '─'.repeat(hasIps ? 157 : 139));
     print(`  Slip1 = baseline slippage, Slip2 = calculated slippage (quote-to-target buffer)`);
     print(`  BpsMean/BpsTarget = bps from mean/target in token1/token0 terms (BpsTarget = BpsMean - Target)`);
 
@@ -2901,5 +2923,124 @@ Examples:
       this.rl = null;
     }
     this.started = false;
+  }
+
+  /**
+   * Handle ip command and subcommands.
+   */
+  handleIp(args) {
+    const sub = args[0]?.toLowerCase();
+
+    if (!sub) {
+      // Show pool status and per-pair assignments
+      const status = getPoolStatus();
+      if (status.pool.length === 0) {
+        print('[REPL] IP pool not configured (QUOTE_FLOATING_IPS not set)');
+        return;
+      }
+      print(`\nPool: ${status.pool.map(e => `[${e.index}] ${e.ip}`).join('  ')}`);
+      for (let i = 0; i < this.pairs.length; i++) {
+        const pair = this.pairs[i];
+        const binding = status.bindings.find(b => b.pairIndex === i);
+        const mode = binding
+          ? (binding.indices.length === 1 ? 'fixed' : 'round-robin')
+          : 'all';
+        const indices = binding ? `[${binding.indices.join(',')}]` : '[all]';
+        print(`  Pair ${i} (${pair.label}, ${pair.mode}): indices=${indices} (${mode})`);
+      }
+      print('');
+      return;
+    }
+
+    switch (sub) {
+      case 'add': {
+        const ip = args[1];
+        if (!ip) { print('[REPL] Usage: ip add <ip>'); return; }
+        addIp(ip).then(idx => print(`[REPL] Added IP ${ip} at index ${idx}`)).catch(e => print(`[REPL] Failed to add IP ${ip}: ${e.message}`));
+        break;
+      }
+      case 'remove': {
+        const ip = args[1];
+        if (!ip) { print('[REPL] Usage: ip remove <ip>'); return; }
+        if (removeIp(ip)) {
+          print(`[REPL] Removed IP ${ip}`);
+        } else {
+          print(`[REPL] IP ${ip} not found in pool`);
+        }
+        break;
+      }
+      case 'swap': {
+        const idx = parseInt(args[1], 10);
+        const newIp = args[2];
+        if (!Number.isFinite(idx) || !newIp) { print('[REPL] Usage: ip swap <index> <newIp>'); return; }
+        if (swapIp(idx, newIp)) {
+          print(`[REPL] Swapped index ${idx} to ${newIp}`);
+        } else {
+          print(`[REPL] Invalid index ${idx}`);
+        }
+        break;
+      }
+      case 'assign': {
+        const pairArg = args[1];
+        const indicesArg = args[2];
+        if (!pairArg || !indicesArg) { print('[REPL] Usage: ip assign <pair> <indices>  (e.g., ip assign 2 1,2,3 or ip assign pair2 1,2,3)'); return; }
+        const pairIdx = parseInt(pairArg.replace(/^pair/i, ''), 10);
+        if (!Number.isFinite(pairIdx) || pairIdx < 0 || pairIdx >= this.pairs.length) {
+          print(`[REPL] Invalid pair: ${pairArg}`);
+          return;
+        }
+        const indices = indicesArg.split(',').map(s => parseInt(s.trim(), 10)).filter(Number.isFinite);
+        setPairBinding(pairIdx, indices);
+        print(`[REPL] Pair ${pairIdx} assigned to indices [${indices.join(',')}]`);
+        break;
+      }
+      case 'unassign': {
+        const pairArg = args[1];
+        if (!pairArg) { print('[REPL] Usage: ip unassign <pair>'); return; }
+        const pairIdx = parseInt(pairArg.replace(/^pair/i, ''), 10);
+        if (!Number.isFinite(pairIdx) || pairIdx < 0 || pairIdx >= this.pairs.length) {
+          print(`[REPL] Invalid pair: ${pairArg}`);
+          return;
+        }
+        setPairBinding(pairIdx, []);
+        print(`[REPL] Pair ${pairIdx} unassigned (using full pool)`);
+        break;
+      }
+      case 'stats': {
+        const ipStats = getIpStats();
+        if (ipStats.length === 0) {
+          print('[REPL] No IP stats recorded yet');
+          return;
+        }
+        print(`\n${'IP'.padEnd(18)} ${'Idx'.padStart(4)} ${'Adapter'.padEnd(12)} ${'All'.padStart(6)} ${'OK'.padStart(6)} ${'Fail'.padStart(6)} ${'Rate'.padStart(7)}   ${'24h'.padStart(6)} ${'OK'.padStart(6)} ${'Fail'.padStart(6)} ${'Rate'.padStart(7)}`);
+        print('─'.repeat(100));
+        for (const entry of ipStats) {
+          const idxStr = entry.index >= 0 ? String(entry.index) : '-';
+          if (entry.adapters.length === 0) {
+            print(`  ${entry.ip.padEnd(16)} ${idxStr.padStart(4)}   (no data)`);
+            continue;
+          }
+          for (let j = 0; j < entry.adapters.length; j++) {
+            const a = entry.adapters[j];
+            const ipCol = j === 0 ? entry.ip.padEnd(16) : ''.padEnd(16);
+            const idxCol = j === 0 ? idxStr.padStart(4) : ''.padStart(4);
+            const rateStr = (a.rate * 100).toFixed(1) + '%';
+            const rate24Str = (a.last24h.rate * 100).toFixed(1) + '%';
+            print(`  ${ipCol} ${idxCol} ${a.adapter.padEnd(12)} ${String(a.total).padStart(6)} ${String(a.success).padStart(6)} ${String(a.fail).padStart(6)} ${rateStr.padStart(7)}   ${String(a.last24h.total).padStart(6)} ${String(a.last24h.success).padStart(6)} ${String(a.last24h.fail).padStart(6)} ${rate24Str.padStart(7)}`);
+          }
+        }
+        print('');
+        break;
+      }
+      default:
+        print(`[REPL] Unknown ip subcommand: ${sub}`);
+        print('  Usage: ip                    - Show pool and pair assignments');
+        print('         ip add <ip>           - Add IP to pool');
+        print('         ip remove <ip>        - Remove IP from pool');
+        print('         ip swap <idx> <ip>    - Replace IP at index');
+        print('         ip assign <pair> <indices> - Set pair IP rotation (e.g., ip assign 2 1,2,3)');
+        print('         ip unassign <pair>    - Return pair to full-pool round-robin');
+        print('         ip stats             - Show success/failure rates by IP and adapter');
+    }
   }
 }

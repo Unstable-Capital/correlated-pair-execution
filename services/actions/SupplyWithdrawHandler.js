@@ -144,6 +144,7 @@ export class SupplyWithdrawHandler extends ActionHandler {
             gasFetchPromise,
             // Uniswap pool address for informational direct quote comparison
             poolAddress: cfg?.poolAddress,
+            pairIndex: cfg?.pairIndex ?? null,
           }
         );
 

@@ -37,7 +37,8 @@ export const ALL_CONFIG_KEYS = [
   'mode','dcBpsValues','dcWindowBlocks','dcOutputFile','dcQuoteAmountsToken0','dcQuoteAmountsToken1','dcFetchQuotes',
   'dcQuoteBlocksDefault','dcQuoteBlocksOverrides',
   'dcSamplePeriodMinutes',
-  'flashLoanExecutorAddress'
+  'flashLoanExecutorAddress',
+  'quoteIpIndices'
 ];
 
 // Valid flash loan options
@@ -618,6 +619,19 @@ function csvToConfig(config, csvPath) {
     } else {
       config.flashLoanExecutorAddress.push('');
     }
+
+    // Parse quoteIpIndices (optional - comma-separated pool indices, empty = all)
+    const quoteIpIndicesCol = colIdx['quoteIpIndices'];
+    if (quoteIpIndicesCol !== undefined && quoteIpIndicesCol !== -1) {
+      const raw = r[quoteIpIndicesCol]?.trim();
+      if (raw?.length) {
+        config.quoteIpIndices.push(raw.split(',').map(s => parseInt(s.trim(), 10)).filter(n => Number.isFinite(n)));
+      } else {
+        config.quoteIpIndices.push([]);
+      }
+    } else {
+      config.quoteIpIndices.push([]);
+    }
   }
 }
 
@@ -675,6 +689,7 @@ export function parseConfig() {
     dcQuoteBlocksDefault: [], dcQuoteBlocksOverrides: [],
     dcSamplePeriodMinutes: [],
     flashLoanExecutorAddress: [],
+    quoteIpIndices: [],
     // read config from CSV file (global)
     configCsv: false,
     configCsvPath: 'config.csv',
@@ -985,6 +1000,7 @@ Examples:
   while (config.dcQuoteBlocksDefault.length < commonLength) { config.dcQuoteBlocksDefault.push(null); }
   while (config.dcQuoteBlocksOverrides.length < commonLength) { config.dcQuoteBlocksOverrides.push(null); }
   while (config.dcSamplePeriodMinutes.length < commonLength) { config.dcSamplePeriodMinutes.push(30); }
+  while (config.quoteIpIndices.length < commonLength) { config.quoteIpIndices.push([]); }
 
   // Validate optional enum/boolean types
   ensureAll(config.thresholdMethod, v => VALID_THRESHOLD_METHODS.includes(v), 'Error: threshold-method must be percentile/bps');

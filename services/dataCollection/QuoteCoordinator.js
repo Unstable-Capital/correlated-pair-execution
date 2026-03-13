@@ -40,7 +40,7 @@ export class QuoteCoordinator {
    * @param {string} [params.quoteLabel] - Optional label for cycle event annotation
    * @returns {Promise<Object>} - getComparedQuotes result
    */
-  getQuotes({ chain, fromToken, toToken, amount, blockNumber, quoteLabel }) {
+  getQuotes({ chain, fromToken, toToken, amount, blockNumber, quoteLabel, pairIndex = null }) {
     const key = `${chain}|${fromToken}|${toToken}|${amount}|${blockNumber}`;
 
     // Clear block cache on new block
@@ -68,6 +68,7 @@ export class QuoteCoordinator {
       logComparison: false,
       minQuotes: Infinity,
       meta: quoteLabel ? { quoteLabel } : {},
+      pairIndex,
     })
       .then(result => {
         this.blockCache.set(key, result);

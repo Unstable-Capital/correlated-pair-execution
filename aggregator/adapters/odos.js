@@ -88,7 +88,8 @@ export async function getQuote(chain, from, to, amount, extra) {
 		disableRFQs: true,
 		compact: true
 	}, {
-		headers: { 'Content-Type': 'application/json' }
+		headers: { 'Content-Type': 'application/json' },
+		...(extra.httpsAgent && { httpsAgent: extra.httpsAgent }),
 	});
 	const quote = quoteResponse.data;
 
@@ -109,7 +110,8 @@ export async function getQuote(chain, from, to, amount, extra) {
 		pathId: quote.pathId, // Replace with the pathId from quote response in step 1
 		simulate: true // Odos simulates the swap to catch stale routes early
 	}, {
-		headers: { 'Content-Type': 'application/json' }
+		headers: { 'Content-Type': 'application/json' },
+		...(extra.httpsAgent && { httpsAgent: extra.httpsAgent }),
 	});
 	const swapData = swapDataResponse.data;
 

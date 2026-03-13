@@ -106,6 +106,7 @@ export class DataCollectionExecutor extends EventEmitter {
     this.token0Address = config.token0Address ?? null;
     this.token1Address = config.token1Address ?? null;
     this.pairConfig = config.pairConfig;
+    this.pairIndex = config.pairIndex ?? null;
 
     // Multi-block quote delay
     this.dcQuoteBlocksDefault = config.dcQuoteBlocksDefault ?? 1;
@@ -338,6 +339,7 @@ export class DataCollectionExecutor extends EventEmitter {
         grossOutput: r.amountReturned.toString(),
         estimatedGas: r.estimatedGas.toString(),
         fetchDurationMs: r.fetchDurationMs ?? null,
+        ...(r.usedIp && { ip: r.usedIp }),
       }));
     }
     if (quoteResult?.failedAdapters && quoteResult.failedAdapters.length > 0) {
@@ -879,6 +881,7 @@ export class DataCollectionExecutor extends EventEmitter {
           amount: entry.amount,
           blockNumber: entry.targetBlock,
           quoteLabel,
+          pairIndex: this.pairIndex,
         });
         const quoteFetchMs = Date.now() - quoteStart;
 

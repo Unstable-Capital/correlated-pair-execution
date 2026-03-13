@@ -32,6 +32,7 @@ import { installConsoleIntercept, createFileStream, setGlobalStream, setGlobalSt
 import { initRateLimiter } from "./services/rateLimiter.js";
 import { LidoFetcher } from "./services/lidoFetcher.js";
 import { ReplTerminal } from "./services/repl.js";
+import { initIpPool, setPairBinding } from "./aggregator/ipPool.js";
 
 let repl = null;
 let isShuttingDown = false;
@@ -141,6 +142,14 @@ async function main() {
   const rlPeriodMs = Math.max(1, Math.round(rlPeriodNum * 1000));
   const rlMax = Math.max(1, rlMaxNum);
   initRateLimiter({ periodMs: rlPeriodMs, maxInPeriod: rlMax });
+
+  // Initialize IP pool for aggregator quote distribution
+  await initIpPool();
+  for (let i = 0; i < pairCount; i++) {
+    if (config.quoteIpIndices[i]?.length) {
+      setPairBinding(i, config.quoteIpIndices[i]);
+    }
+  }
 
   // Create global fallback log stream for messages outside ALS context
   // (WebSocket callbacks, event emitters, startup messages)

@@ -45,7 +45,7 @@ export function approvalAddress() {
 }
 const nativeToken = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE';
 export async function getQuote(chain, from, to, amount, extra = {}) {
-	const { fromToken, toToken, userAddress, slippage, amountOut, onPriceComplete, getSlippage } = extra;
+	const { fromToken, toToken, userAddress, slippage, amountOut, onPriceComplete, getSlippage, dispatcher } = extra;
 
 	// ethereum = 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE
 	// amount should include decimals
@@ -58,7 +58,8 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 	const srcDecimals = fromToken?.decimals ?? 18;
 	const destDecimals = toToken?.decimals ?? 18;
 	const data = await fetch(
-		`https://apiv5.paraswap.io/prices/?srcToken=${tokenFrom}&destToken=${tokenTo}&amount=${finalAmount}&srcDecimals=${srcDecimals}&destDecimals=${destDecimals}&partner=${partner}&side=${side}&network=${chainToId[chain]}&excludeDEXS=ParaSwapPool,ParaSwapLimitOrders&version=6.2`
+		`https://apiv5.paraswap.io/prices/?srcToken=${tokenFrom}&destToken=${tokenTo}&amount=${finalAmount}&srcDecimals=${srcDecimals}&destDecimals=${destDecimals}&partner=${partner}&side=${side}&network=${chainToId[chain]}&excludeDEXS=ParaSwapPool,ParaSwapLimitOrders&version=6.2`,
+		{ ...(dispatcher && { dispatcher }) }
 	).then((r) => r.json());
 
 	onPriceComplete?.();
@@ -72,6 +73,7 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 		userAddress !== zeroAddress
 			? await fetch(`https://apiv5.paraswap.io/transactions/${chainToId[chain]}?ignoreChecks=true`, {
 					method: 'POST',
+					...(dispatcher && { dispatcher }),
 					body: JSON.stringify({
 						srcToken: data.priceRoute.srcToken,
 						srcDecimals: data.priceRoute.srcDecimals,

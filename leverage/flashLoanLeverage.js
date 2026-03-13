@@ -198,6 +198,8 @@ function buildSwapMeta({
   maxBorrowLtv = null,
   existingCollateralUsd = 0,
   existingDebtUsd = 0,
+  // Pair index for IP pool binding
+  pairIndex = null,
 }) {
   return {
     fromDecimals,
@@ -221,6 +223,7 @@ function buildSwapMeta({
     maxBorrowLtv,
     existingCollateralUsd,
     existingDebtUsd,
+    pairIndex,
   };
 }
 
@@ -275,6 +278,8 @@ export async function flashLoanLeverage({
   // Pre-fetched Chainlink ETH/USD promise for net-of-gas quote ranking
   nativeTokenPriceUsdPromise = null,
   quoteNetGas = false,
+  // Pair index for IP pool binding
+  pairIndex = null,
 }) {
   console.log(`[FlashLoan Leverage] Starting leverage for ${targetSlot}...`);
 
@@ -463,6 +468,7 @@ export async function flashLoanLeverage({
     maxBorrowLtv,
     existingCollateralUsd,
     existingDebtUsd,
+    pairIndex,
   });
 
   // Create executor and execute
@@ -548,6 +554,7 @@ export async function flashLoanDeleverage({
   // Pre-fetched Chainlink ETH/USD promise for net-of-gas quote ranking
   nativeTokenPriceUsdPromise = null,
   quoteNetGas = false,
+  pairIndex = null,
 }) {
   console.log(`[FlashLoan Deleverage] Starting deleverage for ${collateralSlot}...`);
 
@@ -683,6 +690,7 @@ export async function flashLoanDeleverage({
     gasFetchPromise,
     nativeTokenPriceUsdPromise,
     quoteNetGas,
+    pairIndex,
   });
 
   // Create executor and execute
@@ -781,6 +789,7 @@ export async function flashLoanWithdrawAndLeverage({
   poolAddress = null,
   nativeTokenPriceUsdPromise = null,
   quoteNetGas = false,
+  pairIndex = null,
 }) {
   console.log(`[FlashLoan WithdrawAndLeverage] Starting combined operation for ${targetSlot}...`);
 
@@ -940,6 +949,7 @@ export async function flashLoanWithdrawAndLeverage({
     maxBorrowLtv,
     existingCollateralUsd,
     existingDebtUsd,
+    pairIndex,
   });
 
   // Create executor and execute
@@ -1044,6 +1054,7 @@ export async function flashLoanDeleverageAndSupply({
   poolAddress = null,
   nativeTokenPriceUsdPromise = null,
   quoteNetGas = false,
+  pairIndex = null,
 }) {
   console.log(`[FlashLoan DeleverageAndSupply] Starting combined operation for ${collateralSlot}...`);
 
@@ -1151,6 +1162,7 @@ export async function flashLoanDeleverageAndSupply({
     gasFetchPromise,
     nativeTokenPriceUsdPromise,
     quoteNetGas,
+    pairIndex,
   });
 
   // Create executor and execute
