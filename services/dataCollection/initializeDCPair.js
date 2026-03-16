@@ -54,7 +54,12 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
   // Parse DC-specific config (windowBlocks already derived from max(dcWindowBlocks) by configParser)
   const dcBpsValues = config.dcBpsValues[i].split(',').map(s => Number(s.trim()));
   const dcWindowBlocks = config.dcWindowBlocks[i].split(',').map(s => Number(s.trim()));
-  const dcOutputFile = config.dcOutputFile[i];
+  const dcOutputFileRaw = config.dcOutputFile[i];
+  // Non-live/dc runs write to _test.ndjson to avoid clobbering live session state
+  const isMainRun = config.runType === 'live' || config.runType === 'dc';
+  const dcOutputFile = isMainRun
+    ? dcOutputFileRaw
+    : dcOutputFileRaw.replace(/\.ndjson$/, '_test.ndjson');
   // Parse human-readable amounts (will be converted to wei after fetching decimals)
   const dcDisplayAmountsToken0 = config.dcQuoteAmountsToken0[i]
     ? config.dcQuoteAmountsToken0[i].split(',').map(s => s.trim()).filter(Boolean)
@@ -283,10 +288,46 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
   catch (err) { console.error(`${pairPrefix} Failed to init DC executor:`, err); throw err; }
 
   // Resume state from prior run (unless --dc-no-resume)
+  // For non-main runs (test), read from the main file for resume but write to _test file
+  const dcResumeFile = isMainRun ? dcOutputFile : dcOutputFileRaw;
   let resumeInfo = { resumed: false, restoredCombos: 0, newCombos: 0, droppedCombos: 0 };
   if (!config.dcNoResume) {
     try {
-      const records = await loadNdjson(dcOutputFile);
+      const records = await loadNdjson(dcResumeFile);
+
+      // Concurrent run detection (main runs only): if data records (legend, signal, etc.)
+      // exist after the latest session_stop, another process is actively writing.
+      // A session_start after session_stop is normal (crashed prior run) — warn and proceed.
+      if (isMainRun && records.length > 0) {
+        let lastStopIdx = -1;
+        let lastTypedIdx = -1;
+        let lastTypedType = null;
+        for (let j = records.length - 1; j >= 0; j--) {
+          const t = records[j].type;
+          if (!t) continue;
+          if (lastTypedIdx === -1) { lastTypedIdx = j; lastTypedType = t; }
+          if (t === 'session_stop' && lastStopIdx === -1) lastStopIdx = j;
+          if (lastStopIdx !== -1) break;
+        }
+        if (lastTypedIdx > lastStopIdx && lastStopIdx !== -1) {
+          if (lastTypedType === 'session_start') {
+            // Prior run crashed after session_start but before session_stop — safe to proceed
+            console.warn(
+              `${pairPrefix} Prior run crashed without writing session_stop ` +
+              `(session_start at record ${lastTypedIdx}, last session_stop at ${lastStopIdx}). Resuming.`
+            );
+          } else {
+            // Data records (legend, signal, etc.) after session_stop — active concurrent writer
+            console.error(
+              `${pairPrefix} FATAL: Another run appears to be writing to ${dcResumeFile} ` +
+              `(last session_stop at record ${lastStopIdx}, but ${lastTypedType} record at ${lastTypedIdx}). ` +
+              `Stop the other process first.`
+            );
+            process.exit(1);
+          }
+        }
+      }
+
       // Find the last session_stop record
       let lastStop = null;
       for (let j = records.length - 1; j >= 0; j--) {

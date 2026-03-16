@@ -104,6 +104,9 @@ export function createSwapSubscription(poolAddress, chain, options = {}) {
         }
         reconnectTimeout = setTimeout(connect, 1000);
       });
+      provider.websocket.on("error", (err) => {
+        console.error("[SubscribeSwap] WS error:", err.message);
+      });
     } else {
       console.warn(
         "[SubscribeSwap] provider.websocket is undefined; cannot subscribe to socket events."

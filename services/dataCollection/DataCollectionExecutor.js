@@ -146,11 +146,13 @@ export class DataCollectionExecutor extends EventEmitter {
     this.swapSubscription = null;
     this._legendWrittenFor = new Set(); // Track which loggers have had legend written
 
-    // Separate NDJSON logger for inject results: foo.ndjson → foo_inject.ndjson
+    // Separate NDJSON logger for inject results: foo.ndjson → foo_test.ndjson
+    // If main path already ends in _test, reuse it (test runs already write to _test file)
     const mainPath = this.ndjsonLogger.outputPath;
     const ext = path.extname(mainPath);
-    const injectPath = mainPath.slice(0, -ext.length) + '_inject' + ext;
-    this.injectLogger = new NdjsonLogger(injectPath);
+    const baseName = mainPath.slice(0, -ext.length);
+    const testPath = baseName.endsWith('_test') ? mainPath : baseName + '_test' + ext;
+    this.injectLogger = new NdjsonLogger(testPath);
 
     // LidoFetcher (optional)
     this.lidoFetcher = config.lidoFetcher ?? null;

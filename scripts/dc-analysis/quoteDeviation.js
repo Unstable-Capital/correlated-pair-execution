@@ -81,7 +81,7 @@ function resolveFiles(arg) {
     let entries;
     try { entries = fs.readdirSync(DC_DIR); } catch { return []; }
     return entries
-      .filter(f => f.endsWith('.ndjson') && !f.includes('_inject') && (!chain || f.startsWith(chain)))
+      .filter(f => f.endsWith('.ndjson') && !f.includes('_test') && (!chain || f.startsWith(chain)))
       .map(f => path.join(DC_DIR, f));
   }
   return [path.resolve(arg)];
