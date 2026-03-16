@@ -9,10 +9,10 @@
  */
 
 import https from 'https';
-import tls from 'tls';
 
 // Lazy-loaded undici (only needed when pool is active)
 let Agent = null;
+let buildConnector = null;
 
 // Module state
 let pool = [];           // Array of { ip, dispatcher, httpsAgent }
@@ -33,6 +33,10 @@ async function ensureUndici() {
   if (Agent) return;
   const undici = await import('undici');
   Agent = undici.Agent;
+  // buildConnector is not exported from undici's public API, so import from internal path.
+  // This handles ALPN, timeouts, keepalive, setNoDelay, and session caching correctly.
+  const mod = await import('undici/lib/core/connect.js');
+  buildConnector = mod.default;
 }
 
 /**
@@ -269,25 +273,14 @@ function createEntry(ip) {
     httpsAgent: new https.Agent({ localAddress: ip, maxSockets: 64, family: 4 }),
   };
 
-  if (Agent) {
-    // undici's built-in connect: { localAddress } doesn't bind the socket.
-    // Use a custom connector with tls.connect to force the local address.
+  if (Agent && buildConnector) {
+    // undici's connect: { localAddress } doesn't actually bind — the explicit localAddress
+    // param in the connect function overrides the spread opts with undefined.
+    // Wrap buildConnector to inject localAddress into every connect call instead.
     // family:4 is required — DNS may resolve to IPv6 which can't bind to an IPv4 localAddress.
+    const baseConnect = buildConnector({ family: 4 });
     entry.dispatcher = new Agent({
-      connect: (opts, cb) => {
-        let called = false;
-        const done = (err, socket) => { if (!called) { called = true; cb(err, socket); } };
-        const port = Number.isFinite(Number(opts.port)) ? Number(opts.port) : 443;
-        const socket = tls.connect({
-          host: opts.hostname,
-          port,
-          servername: opts.servername || opts.hostname,
-          localAddress: ip,
-          family: 4,
-        });
-        socket.on('secureConnect', () => done(null, socket));
-        socket.on('error', (err) => done(err));
-      },
+      connect: (opts, cb) => baseConnect({ ...opts, localAddress: ip }, cb),
       connections: 64,
     });
   }
