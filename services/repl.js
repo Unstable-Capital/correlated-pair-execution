@@ -62,7 +62,7 @@ export class ReplTerminal {
    * @param {Function} options.onStop - Callback for graceful shutdown
    */
   constructor(options) {
-    this.pairs = [];  // Array of { executor, logStream, label, startupConfig, structuredLogger, mode }
+    this.pairs = [];  // Array of { executor, logStream, tradeStream, label, startupConfig, structuredLogger, mode }
     this.activePairIndex = 0;
     this.onStop = options.onStop || (() => process.exit(0));
     this.rl = null;
@@ -72,16 +72,18 @@ export class ReplTerminal {
 
   /**
    * Register a pair with the REPL.
-   * @param {Object} executor - Executor instance
-   * @param {WriteStream} logStream - Log file stream for this pair (null for DC)
-   * @param {string} label - Display label (e.g., "WETH/wstETH")
-   * @param {import('./NdjsonLogger.js').NdjsonLogger} [structuredLogger] - Structured NDJSON logger (null for DC)
-   * @param {string} [mode='trade'] - Pair mode: 'trade' or 'dataCollection'
+   * @param {Object} options
+   * @param {Object} options.executor - Executor instance
+   * @param {WriteStream} [options.logStream] - Log file stream for this pair (null for DC)
+   * @param {WriteStream} [options.tradeStream] - Trade log file stream (null for DC)
+   * @param {string} options.label - Display label (e.g., "WETH/wstETH")
+   * @param {import('./NdjsonLogger.js').NdjsonLogger} [options.structuredLogger] - Structured NDJSON logger (null for DC)
+   * @param {string} [options.mode='trade'] - Pair mode: 'trade' or 'dataCollection'
    */
-  registerPair(executor, logStream, label, structuredLogger, mode = 'trade') {
+  registerPair({ executor, logStream = null, tradeStream = null, label, structuredLogger = null, mode = 'trade' }) {
     // Store a snapshot of startup config for restore functionality
     const startupConfig = executor?.config ? { ...executor.config } : {};
-    this.pairs.push({ executor, logStream, label, startupConfig, structuredLogger, mode });
+    this.pairs.push({ executor, logStream, tradeStream, label, startupConfig, structuredLogger, mode });
   }
 
   /**

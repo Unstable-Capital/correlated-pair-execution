@@ -699,6 +699,11 @@ export function parseConfig() {
     commandFile: null,
     // skip DC state resume (global, not per-pair)
     dcNoResume: false,
+    // resume into latest_<runType> folder instead of creating new one
+    resume: false,
+    // session tracking (set by index.js after folder resolution, not CLI args)
+    sessionIndex: 0,
+    isResuming: false,
     // derived values
     provider: [], wallet: [],
   };
@@ -864,6 +869,9 @@ export function parseConfig() {
       case '--dc-no-resume':
         config.dcNoResume = true;
         break;
+      case '--resume':
+        config.resume = true;
+        break;
       case '--help':
         console.log(`
 Usage: node index.js [options]
@@ -899,6 +907,7 @@ Options:
   --manual-signal <true|false>                  Start in manual signal mode (repeat per pair, default: false)
   --run-type <test|dc|live>     Run type; appended to folder name, creates latest_<type> symlink (default: test)
   --command-file <path>        JSON file with commands to execute automatically (exits when done)
+  --resume                     Resume into latest_<runType> folder instead of creating a new one
   --dc-no-resume               Start DC pairs fresh, ignoring any saved state
   --config-csv [path]          Read pairs from CSV (default: ./config.csv); no other args allowed
   --help                       Show this help message

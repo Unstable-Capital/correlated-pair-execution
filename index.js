@@ -38,6 +38,8 @@ let repl = null;
 let isShuttingDown = false;
 let wsBlockSubscriptions = [];
 let wsSwapSubscriptions = [];
+let shutdownSessionIndex = 0;
+let shutdownGlobalLogStream = null;
 
 async function main() {
   const config = parseConfig();
@@ -84,18 +86,46 @@ async function main() {
   }
   config.durationSeconds = durationSeconds;
 
-  // Create run directory using program start timestamp + optional label
+  // Create or resume run directory
+  let runRootDir;
+  let isResuming = false;
+  let sessionIndex = 0;
   const timestamp = formatStartTimestamp();
   const folderName = `${timestamp}_${config.runType}`;
-  const runRootDir = path.resolve(process.cwd(), folderName);
-  try {
-    fs.mkdirSync(runRootDir, { recursive: true });
-  } catch {
-    console.error(`[Main] Failed to create run directory: ${runRootDir}`);
-    process.exit(1);
+
+  if (config.resume) {
+    // Attempt to resolve latest_<runType> symlink
+    const symlinkPath = path.resolve(process.cwd(), `latest_${config.runType}`);
+    let resolvedDir = null;
+    try {
+      const target = fs.readlinkSync(symlinkPath);
+      resolvedDir = path.resolve(process.cwd(), target);
+      if (!fs.existsSync(resolvedDir)) {
+        console.warn(`[Main] --resume: target directory ${resolvedDir} does not exist, creating new folder`);
+        resolvedDir = null;
+      }
+    } catch {
+      console.warn(`[Main] --resume: symlink latest_${config.runType} not found, creating new folder`);
+    }
+
+    if (resolvedDir) {
+      runRootDir = resolvedDir;
+      isResuming = true;
+      console.log(`[Main] Resuming into ${runRootDir}`);
+    }
   }
 
-  // Write run_info.json with git metadata (non-fatal)
+  if (!isResuming) {
+    runRootDir = path.resolve(process.cwd(), folderName);
+    try {
+      fs.mkdirSync(runRootDir, { recursive: true });
+    } catch {
+      console.error(`[Main] Failed to create run directory: ${runRootDir}`);
+      process.exit(1);
+    }
+  }
+
+  // Write run_info.json with git metadata and sessions array (non-fatal)
   try {
     let gitCommit = null;
     let gitDirty = null;
@@ -104,7 +134,18 @@ async function main() {
       const diffStat = execFileSync('git', ['diff', '--stat'], { encoding: 'utf8' }).trim();
       gitDirty = diffStat.length > 0;
     } catch { /* not a git repo or git not available */ }
-    const runInfo = {
+
+    const sessionRecord = {
+      startTime: new Date().toISOString(),
+      timestamp,
+      gitCommit,
+      gitDirty,
+      nodeVersion: process.version,
+      ...(isResuming ? { resumed: true } : {}),
+    };
+
+    const runInfoPath = path.join(runRootDir, 'run_info.json');
+    const baseRunInfo = {
       startTime: new Date().toISOString(),
       timestamp,
       runType: config.runType,
@@ -112,31 +153,75 @@ async function main() {
       gitDirty,
       nodeVersion: process.version,
     };
-    fs.writeFileSync(path.join(runRootDir, 'run_info.json'), JSON.stringify(runInfo, null, 2), 'utf8');
+
+    let runInfo;
+    if (isResuming) {
+      // Read existing and append session
+      try {
+        runInfo = JSON.parse(fs.readFileSync(runInfoPath, 'utf8'));
+        // Migrate: if no sessions array, wrap top-level fields as session 0
+        if (!Array.isArray(runInfo.sessions)) {
+          runInfo.sessions = [{
+            startTime: runInfo.startTime,
+            timestamp: runInfo.timestamp,
+            gitCommit: runInfo.gitCommit,
+            gitDirty: runInfo.gitDirty,
+            nodeVersion: runInfo.nodeVersion,
+          }];
+        }
+        sessionIndex = runInfo.sessions.length;
+      } catch {
+        console.warn('[Main] --resume: run_info.json corrupt or unreadable, starting fresh session tracking');
+        runInfo = { ...baseRunInfo, sessions: [] };
+        sessionIndex = 0;
+      }
+      runInfo.sessions.push(sessionRecord);
+    } else {
+      runInfo = { ...baseRunInfo, sessions: [sessionRecord] };
+    }
+
+    // Atomic write: .tmp then rename
+    const tmpPath = runInfoPath + '.tmp';
+    fs.writeFileSync(tmpPath, JSON.stringify(runInfo, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmpPath, runInfoPath);
   } catch (e) {
     console.warn('[Main] Failed to write run_info.json:', e.message);
   }
 
-  // Create latest_<runType> symlink (non-fatal)
-  try {
-    const symlinkPath = path.resolve(process.cwd(), `latest_${config.runType}`);
-    fs.rmSync(symlinkPath, { force: true });
-    fs.symlinkSync(folderName, symlinkPath);
-    console.log(`[Main] Created symlink ${symlinkPath} -> ${folderName}`);
-  } catch (e) {
-    console.warn('[Main] Failed to create symlink:', e.message);
+  if (isResuming) {
+    console.log(`[Main] Session ${sessionIndex}`);
+  }
+
+  // Create latest_<runType> symlink (skip on resume — already points to correct folder)
+  if (!isResuming) {
+    try {
+      const symlinkPath = path.resolve(process.cwd(), `latest_${config.runType}`);
+      fs.rmSync(symlinkPath, { force: true });
+      fs.symlinkSync(folderName, symlinkPath);
+      console.log(`[Main] Created symlink ${symlinkPath} -> ${folderName}`);
+    } catch (e) {
+      console.warn('[Main] Failed to create symlink:', e.message);
+    }
   }
 
   // Write resolved config CSV for reproducibility
   try {
     const csv = configToCsv(config);
-    const outPath = path.join(runRootDir, `${folderName}_config.csv`);
+    const csvName = isResuming
+      ? `${timestamp}_session${sessionIndex}_config.csv`
+      : `${folderName}_config.csv`;
+    const outPath = path.join(runRootDir, csvName);
     fs.writeFileSync(outPath, csv, 'utf8');
     console.log(`[Main] Wrote resolved config CSV to ${outPath}`);
   } catch (e) {
     console.error('[Main] Failed to write resolved config CSV:', e);
     process.exit(1);
   }
+
+  // Thread session info to config for downstream use (pairInitializer, shutdown)
+  config.sessionIndex = sessionIndex;
+  config.isResuming = isResuming;
+  shutdownSessionIndex = sessionIndex;
 
   // Initialize global rolling rate limiter for RPC/WS (validated identical across pairs)
   const rlPeriodMs = Math.max(1, Math.round(rlPeriodNum * 1000));
@@ -153,7 +238,13 @@ async function main() {
 
   // Create global fallback log stream for messages outside ALS context
   // (WebSocket callbacks, event emitters, startup messages)
-  setGlobalStream(createFileStream(path.join(runRootDir, 'global.log')));
+  const globalLogStream = createFileStream(path.join(runRootDir, 'global.log'));
+  shutdownGlobalLogStream = globalLogStream;
+  setGlobalStream(globalLogStream);
+
+  // Write session boundary marker to global.log (via stream to avoid sync/async interleaving)
+  const globalSessionMarker = `${isResuming ? '\n' : ''}--- SESSION START ${new Date().toISOString()} (session ${sessionIndex}) ---\n`;
+  globalLogStream.write(globalSessionMarker);
 
   // Install pair-aware console logger
   installConsoleIntercept();
@@ -219,9 +310,15 @@ async function main() {
     const { mode, captured } = result.value;
     if (!captured) continue;
     if (mode === 'dataCollection') {
-      repl.registerPair(captured.executor, null, captured.label, null, 'dataCollection');
+      repl.registerPair({ executor: captured.executor, label: captured.label, mode: 'dataCollection' });
     } else {
-      repl.registerPair(captured.executor, captured.logStream, captured.label, captured.structuredLogger, 'trade');
+      repl.registerPair({
+        executor: captured.executor,
+        logStream: captured.logStream,
+        tradeStream: captured.tradeStream,
+        label: captured.label,
+        structuredLogger: captured.structuredLogger,
+      });
     }
   }
 
@@ -294,6 +391,40 @@ async function shutdown(exitCode = 0) {
         }
       }
 
+      // Write SESSION_STOP to all loggers before flushing
+      const stopMarker = `--- SESSION STOP ${new Date().toISOString()} (session ${shutdownSessionIndex}) ---\n`;
+      for (const pair of repl.pairs) {
+        // Structured NDJSON
+        if (pair.structuredLogger) {
+          try {
+            pair.structuredLogger.log({
+              t: Date.now(),
+              event: 'SESSION_STOP',
+              sessionIndex: shutdownSessionIndex,
+              reason: 'shutdown',
+            });
+          } catch (err) {
+            console.error('[Main] Error writing SESSION_STOP to structured log:', err);
+          }
+        }
+        // Text log streams
+        try {
+          if (pair.logStream) pair.logStream.write(stopMarker);
+          if (pair.tradeStream) pair.tradeStream.write(stopMarker);
+        } catch (err) {
+          console.error('[Main] Error writing SESSION_STOP to text log:', err);
+        }
+      }
+
+      // Write SESSION_STOP to global.log
+      try {
+        if (shutdownGlobalLogStream) {
+          shutdownGlobalLogStream.write(stopMarker);
+        }
+      } catch (err) {
+        console.error('[Main] Error writing SESSION_STOP to global.log:', err);
+      }
+
       // Flush structured loggers and DC executor buffers
       for (const pair of repl.pairs) {
         try {
@@ -352,7 +483,18 @@ process.on('SIGTERM', () => {
   shutdown();
 });
 
+// Crash-safe shutdown: catch unhandled errors so DC state (session_stop) is persisted
+process.on('uncaughtException', (err) => {
+  console.error('[Main] Uncaught exception:', err);
+  shutdown(1);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Main] Unhandled rejection:', reason);
+  shutdown(1);
+});
+
 main().catch(err => {
   console.error('[Main] Fatal error:', err);
-  process.exit(1);
+  shutdown(1);
 });

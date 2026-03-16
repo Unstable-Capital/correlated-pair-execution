@@ -424,6 +424,29 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
     // Structured NDJSON logger for machine-readable critical path events
     const structuredPath = path.join(logDir, `${cfg.chain}_${cfg.tokenService.getSymbol('token0')}_${cfg.tokenService.getSymbol('token1')}_structured.ndjson`);
     structuredLogger = new NdjsonLogger(structuredPath);
+
+    // Write SESSION_START marker to structured log
+    structuredLogger.log({
+      t: Date.now(),
+      event: 'SESSION_START',
+      sessionIndex: config.sessionIndex ?? 0,
+      resumed: config.isResuming ?? false,
+      config: {
+        chain: cfg.chain,
+        poolAddress: cfg.poolAddress,
+        signalBps: cfg.signalBps,
+        windowBlocks: cfg.windowBlocks,
+        thresholdMethod: cfg.thresholdMethod,
+        slippageMethod: cfg.slippageMethod,
+        flashLoan: cfg.flashLoan,
+        strategyType: cfg.strategyType,
+      },
+    });
+
+    // Write SESSION_START marker to text log streams
+    const sessionMarker = `--- SESSION START ${new Date().toISOString()} (session ${config.sessionIndex ?? 0}) ---\n`;
+    if (mainLogStream) mainLogStream.write(sessionMarker);
+    if (tradeStream) tradeStream.write(sessionMarker);
   }
 
   // File names per pair within data directory
@@ -854,12 +877,13 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
     // Note: Position data is already cached at lower levels (TokenService and providers)
     // from the build() and fetchPosition() calls above. SignalExecutor will use those caches.
 
-    // Register executor with REPL (includes log stream and label for per-pair management)
+    // Register executor with REPL (includes log streams and label for per-pair management)
     if (registerExecutor) {
       const label = `${cfg.tokenService.getSymbol('token0')}/${cfg.tokenService.getSymbol('token1')}`;
       registerExecutor({
         executor,
         logStream: mainLogStream,
+        tradeStream,
         structuredLogger,
         label,
       });
