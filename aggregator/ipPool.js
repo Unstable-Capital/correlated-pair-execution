@@ -272,21 +272,34 @@ function createEntry(ip) {
   if (Agent) {
     // undici's built-in connect: { localAddress } doesn't bind the socket.
     // Use a custom connector with tls.connect to force the local address.
+    // Must match undici's built-in connector (lib/core/connect.js) closely:
+    //   - ALPNProtocols, highWaterMark, setNoDelay, setKeepAlive, return socket
     // family:4 is required — DNS may resolve to IPv6 which can't bind to an IPv4 localAddress.
     entry.dispatcher = new Agent({
       connect: (opts, cb) => {
-        let called = false;
-        const done = (err, socket) => { if (!called) { called = true; cb(err, socket); } };
-        const port = Number.isFinite(Number(opts.port)) ? Number(opts.port) : 443;
+        const p = Number(opts.port);
+        const port = Number.isFinite(p) ? p : 443;
         const socket = tls.connect({
+          highWaterMark: 16384,
           host: opts.hostname,
           port,
           servername: opts.servername || opts.hostname,
           localAddress: ip,
           family: 4,
+          ALPNProtocols: ['http/1.1'],
         });
-        socket.on('secureConnect', () => done(null, socket));
-        socket.on('error', (err) => done(err));
+
+        socket.setKeepAlive(true, 60e3);
+        socket.setNoDelay(true);
+
+        socket.once('secureConnect', () => {
+          if (cb) { const c = cb; cb = null; c(null, socket); }
+        });
+        socket.on('error', (err) => {
+          if (cb) { const c = cb; cb = null; c(err); }
+        });
+
+        return socket;
       },
       connections: 64,
     });
