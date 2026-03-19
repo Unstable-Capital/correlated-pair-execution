@@ -1,27 +1,12 @@
 import { gql } from 'graphql-request';
 import { uniswapSubgraphUrl } from '../../config/urls.js';
 import { blockFields } from '../../config/historical.js';
-import { chainId, avgBlockTimeMs } from '../../config/chains.js';
 import { cursorFetch, parallelChunkFetch, getIndexerBlock } from './cursorFetch.js';
 import {
   rawDataPath, computeFetchRanges, loadMeta, saveMeta,
   loadNdjson, appendNdjson,
+  getChainParams, makeFlushHandler, withSerialization,
 } from './helpers.js';
-
-// Chain name → numeric chain ID lookup (reverse of chainId map)
-const chainIds = { base: chainId.base, mainnet: chainId.ethereum, arbitrum: chainId.arbitrum };
-
-function getChainParams(chain) {
-  const numericId = chainIds[chain];
-  const blockTimeMs = avgBlockTimeMs[numericId];
-  if (!blockTimeMs) throw new Error(`No block time for chain ${chain}`);
-  return {
-    overlapBlocks:    Math.ceil(300_000 / blockTimeMs),      // ~5 min
-    maxWorkers:       numericId === chainId.arbitrum ? 16 : numericId === chainId.ethereum ? 4 : 8,
-    maxBlocksPerChunk: Math.ceil(3_600_000 / blockTimeMs),   // ~1 hour
-    minBlocksPerChunk: Math.ceil(60_000 / blockTimeMs),      // ~1 min
-  };
-}
 
 // Singleton pending promises per cache key
 const _pending = new Map();
@@ -79,35 +64,6 @@ function fetchOpts(chain, poolAddress, params) {
 }
 
 /**
- * Build an onFlush callback that deduplicates against existingIds and appends to disk.
- * Also saves intermediate meta on each flush.
- */
-function makeFlushHandler(ndjsonPath, metaPath, existingIds, intermediateMeta) {
-  let flushedCount = 0;
-  return {
-    onFlush(records, watermarkEnd) {
-      const unique = records.filter(r => {
-        if (existingIds.has(r.id)) return false;
-        existingIds.add(r.id);
-        return true;
-      });
-      if (unique.length > 0) {
-        appendNdjson(ndjsonPath, unique);
-      }
-      flushedCount += unique.length;
-      // Save intermediate meta so crash recovery knows how far we got
-      saveMeta(metaPath, {
-        ...intermediateMeta,
-        newestBlock: watermarkEnd,
-        recordCount: existingIds.size,
-        lastUpdated: new Date().toISOString(),
-      });
-    },
-    get flushedCount() { return flushedCount; },
-  };
-}
-
-/**
  * Ensure swap data is cached for [desiredStart, desiredEnd].
  * Serialized: concurrent calls on same pool await the pending operation.
  *
@@ -119,19 +75,9 @@ function makeFlushHandler(ndjsonPath, metaPath, existingIds, intermediateMeta) {
  */
 export async function ensureSwapsCached(chain, poolAddress, desiredStart, desiredEnd, indexerBlock) {
   const key = cacheKey(chain, poolAddress);
-
-  // Serialize concurrent calls — catch rejections so waiters can retry
-  while (_pending.has(key)) {
-    try { await _pending.get(key); } catch {}
-  }
-
-  const promise = _ensureSwapsCachedInner(chain, poolAddress, desiredStart, desiredEnd, indexerBlock);
-  _pending.set(key, promise);
-  try {
-    await promise;
-  } finally {
-    _pending.delete(key);
-  }
+  await withSerialization(_pending, key, () =>
+    _ensureSwapsCachedInner(chain, poolAddress, desiredStart, desiredEnd, indexerBlock)
+  );
 }
 
 async function _ensureSwapsCachedInner(chain, poolAddress, desiredStart, desiredEnd, preIndexerBlock) {
@@ -140,6 +86,10 @@ async function _ensureSwapsCachedInner(chain, poolAddress, desiredStart, desired
   const metaPath = basePath + '.meta.json';
 
   const params = getChainParams(chain);
+  // Subgraph queries have no block range limit — use large chunks to minimize query count.
+  // cursorFetch handles pagination within each chunk. Keep ~10-12 chunks for parallelism.
+  params.maxBlocksPerChunk = 500_000;
+  params.minBlocksPerChunk = 100_000;
   const meta = loadMeta(metaPath);
 
   // Pin upper bound to indexer block

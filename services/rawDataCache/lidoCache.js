@@ -3,16 +3,17 @@ import { lidoSubgraphUrl } from '../../config/urls.js';
 import { cursorFetch, parallelChunkFetch, getIndexerBlock } from './cursorFetch.js';
 import {
   rawDataPath, computeFetchRanges, loadMeta, saveMeta,
-  loadNdjson, appendNdjson,
+  loadNdjson, appendNdjson, withSerialization,
 } from './helpers.js';
 
 const MAX_WORKERS = 4;
 const OVERLAP_SECS = 300; // 5 min overlap
 // parallelChunkFetch needs block-like params; for Lido we use seconds as "blocks"
-const CHUNK_SECS = 3600;        // ~1 hour per chunk
-const MIN_CHUNK_SECS = 60;      // ~1 min
+const CHUNK_SECS = 2_592_000;   // ~30 days per chunk (subgraph has no range limit)
+const MIN_CHUNK_SECS = 86_400;  // ~1 day
 
-let _pending = null;
+const _pending = new Map();
+const LIDO_KEY = 'lido';
 
 const LIDO_QUERY = gql`
   query lidoTransfers(
@@ -79,18 +80,7 @@ const LIDO_CHUNK_OPTS = {
  * @param {number} timeWindowDays
  */
 export async function ensureLidoCached(timeWindowDays) {
-  // Serialize concurrent calls — catch rejections so waiters can retry
-  while (_pending) {
-    try { await _pending; } catch {}
-  }
-
-  const promise = _ensureLidoCachedInner(timeWindowDays);
-  _pending = promise;
-  try {
-    await promise;
-  } finally {
-    _pending = null;
-  }
+  await withSerialization(_pending, LIDO_KEY, () => _ensureLidoCachedInner(timeWindowDays));
 }
 
 async function _ensureLidoCachedInner(timeWindowDays) {

@@ -183,11 +183,11 @@ describe('loadMeta / saveMeta', () => {
     }
   });
 
-  it('loadMeta throws on corrupt JSON (not ENOENT)', () => {
+  it('loadMeta returns null on corrupt JSON (with warning)', () => {
     const f = tmpFile();
     try {
       fs.writeFileSync(f, '{corrupt');
-      assert.throws(() => loadMeta(f));
+      assert.equal(loadMeta(f), null);
     } finally {
       try { fs.unlinkSync(f); } catch {}
     }

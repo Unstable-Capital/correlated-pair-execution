@@ -1,8 +1,9 @@
 import fs from 'fs';
 import path from 'path';
 import readline from 'readline';
+import { chainId, avgBlockTimeMs } from '../../config/chains.js';
 
-const RAW_DATA_DIR = path.join(process.cwd(), 'raw_data');
+export const RAW_DATA_DIR = path.join(process.cwd(), 'raw_data');
 
 /**
  * Build base path for raw data files (without extension).
@@ -17,7 +18,7 @@ export function rawDataPath(chain, protocol, poolAddress) {
     return path.join(RAW_DATA_DIR, 'mainnet_lido_transfers');
   }
   const first8 = poolAddress.toLowerCase().slice(0, 10); // 0x + 8 hex chars
-  return path.join(RAW_DATA_DIR, `${chain}_uniswap_${first8}_swaps`);
+  return path.join(RAW_DATA_DIR, `${chain}_${protocol}_${first8}_swaps`);
 }
 
 /**
@@ -67,8 +68,8 @@ export function computeFetchRanges(desiredStart, desiredEnd, meta, overlapBlocks
 }
 
 /**
- * Read meta JSON file. Returns null if file doesn't exist.
- * Throws on corrupt/unreadable files (fail fast).
+ * Read meta JSON file. Returns null if file doesn't exist or is corrupt.
+ * Corrupt JSON is treated as a fresh start (with warning).
  */
 export function loadMeta(metaPath) {
   try {
@@ -76,6 +77,10 @@ export function loadMeta(metaPath) {
     return JSON.parse(raw);
   } catch (err) {
     if (err.code === 'ENOENT') return null;
+    if (err instanceof SyntaxError) {
+      console.warn(`[RawDataCache] Corrupt meta file ${metaPath}, treating as fresh`);
+      return null;
+    }
     throw err;
   }
 }
@@ -148,4 +153,78 @@ export function writeNdjson(filePath, records) {
     });
     stream.on('error', reject);
   });
+}
+
+// ── Shared utilities extracted from swapCache/lidoCache ──
+
+// Chain name → numeric chain ID lookup
+const chainIds = { base: chainId.base, mainnet: chainId.ethereum, arbitrum: chainId.arbitrum };
+
+/**
+ * Get chain-specific tuning parameters for parallel fetch.
+ * @param {string} chain - 'base', 'mainnet', or 'arbitrum'
+ * @returns {{overlapBlocks: number, maxWorkers: number, maxBlocksPerChunk: number, minBlocksPerChunk: number}}
+ */
+export function getChainParams(chain) {
+  const numericId = chainIds[chain];
+  const blockTimeMs = avgBlockTimeMs[numericId];
+  if (!blockTimeMs) throw new Error(`No block time for chain ${chain}`);
+  return {
+    overlapBlocks:     Math.ceil(300_000 / blockTimeMs),      // ~5 min
+    maxWorkers:        numericId === chainId.arbitrum ? 16 : numericId === chainId.ethereum ? 10 : 12,
+    maxBlocksPerChunk: 100_000,
+    minBlocksPerChunk: 10_000,
+  };
+}
+
+/**
+ * Build an onFlush callback that deduplicates against existingIds and appends to disk.
+ * Also saves intermediate meta on each flush.
+ * @param {string} ndjsonPath
+ * @param {string} metaPath
+ * @param {Set<string>} existingIds - Mutated in place (new IDs added)
+ * @param {Object} intermediateMeta - Base meta fields for intermediate saves
+ * @returns {{onFlush: Function, flushedCount: number}}
+ */
+export function makeFlushHandler(ndjsonPath, metaPath, existingIds, intermediateMeta) {
+  let flushedCount = 0;
+  return {
+    onFlush(records, watermarkEnd) {
+      const unique = records.filter(r => {
+        if (existingIds.has(r.id)) return false;
+        existingIds.add(r.id);
+        return true;
+      });
+      if (unique.length > 0) {
+        appendNdjson(ndjsonPath, unique);
+      }
+      flushedCount += unique.length;
+      saveMeta(metaPath, {
+        ...intermediateMeta,
+        newestBlock: watermarkEnd,
+        recordCount: existingIds.size,
+        lastUpdated: new Date().toISOString(),
+      });
+    },
+    get flushedCount() { return flushedCount; },
+  };
+}
+
+/**
+ * Serialize concurrent async operations on the same key.
+ * @param {Map<string, Promise>} pendingMap - Shared map of pending promises
+ * @param {string} key - Serialization key
+ * @param {Function} fn - Async function to execute
+ */
+export async function withSerialization(pendingMap, key, fn) {
+  while (pendingMap.has(key)) {
+    try { await pendingMap.get(key); } catch {}
+  }
+  const promise = fn();
+  pendingMap.set(key, promise);
+  try {
+    return await promise;
+  } finally {
+    pendingMap.delete(key);
+  }
 }
