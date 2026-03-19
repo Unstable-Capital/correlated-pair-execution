@@ -22,6 +22,8 @@ export function createSwapSubscription(poolAddress, chain, options = {}) {
   const consumers = [];
   let stopped = false;
   let reconnectTimeout = null;
+  let reconnectDelay = 1000;
+  const MAX_RECONNECT_DELAY = 30000;
 
   /** Log structured event for a specific consumer — use injected per-pair logger if available, else global fallback. */
   function logEventForConsumer(consumer, event, data) {
@@ -74,15 +76,46 @@ export function createSwapSubscription(poolAddress, chain, options = {}) {
     consumer.onSwap(swap);
   }
 
+  function scheduleReconnect(reason) {
+    if (stopped) return;
+    // Guard against double-reconnect (e.g., eth_subscribe failure → destroy → close event)
+    if (reconnectTimeout) return;
+    console.warn(`[SubscribeSwap] ${reason} — retrying in ${reconnectDelay / 1000}s...`);
+    if (handle.provider) handle.provider.destroy().catch(() => {});
+    handle.provider = null;
+    handle.pool = null;
+    reconnectTimeout = setTimeout(() => { reconnectTimeout = null; connect(); }, reconnectDelay);
+    reconnectDelay = Math.min(reconnectDelay * 2, MAX_RECONNECT_DELAY);
+  }
+
   function connect() {
     if (stopped) return;
-    // Destroy old provider if reconnecting
-    if (handle.provider) {
-      handle.provider.destroy().catch(() => {});
-    }
 
-    const provider = new WebSocketProvider(wsUrl[chain]);
+    let provider;
+    try {
+      provider = new WebSocketProvider(wsUrl[chain]);
+    } catch (err) {
+      scheduleReconnect(`WS connect failed: ${err.message}`);
+      return;
+    }
     wrapProviderSend(provider, { queueName: "default" });
+
+    // Wrap provider.send to catch eth_subscribe failures (e.g., Infura -32005 rate limit).
+    // ethers' SocketSubscriber.start() stores the eth_subscribe promise without .catch(),
+    // so RPC-level errors (returned over a working WS) surface as unhandled rejections.
+    const rateLimitedSend = provider.send.bind(provider);
+    provider.send = async (method, params) => {
+      try {
+        return await rateLimitedSend(method, params);
+      } catch (err) {
+        if (method === 'eth_subscribe') {
+          scheduleReconnect(`eth_subscribe failed: ${err.message}`);
+          return '0x0';
+        }
+        throw err;
+      }
+    };
+
     const pool = new Contract(poolAddress, poolAbi, provider);
 
     handle.provider = provider;
@@ -91,18 +124,16 @@ export function createSwapSubscription(poolAddress, chain, options = {}) {
     if (provider.websocket) {
       provider.websocket.on("open", () => {
         console.log("[SubscribeSwap] WS connected, listening for Swap events...");
-        // Log reconnect for all consumers
         for (const c of consumers) {
           logEventForConsumer(c, 'WS_RECONNECT', { poolAddress, service: 'swaps' });
         }
       });
       provider.websocket.on("close", () => {
         if (stopped) return;
-        console.warn("[SubscribeSwap] WS closed - reconnecting in 1s...");
         for (const c of consumers) {
           logEventForConsumer(c, 'WS_DISCONNECT', { poolAddress, service: 'swaps' });
         }
-        reconnectTimeout = setTimeout(connect, 1000);
+        scheduleReconnect('WS closed');
       });
       provider.websocket.on("error", (err) => {
         console.error("[SubscribeSwap] WS error:", err.message);
@@ -125,6 +156,7 @@ export function createSwapSubscription(poolAddress, chain, options = {}) {
         tick,
         event
       ) => {
+        reconnectDelay = 1000; // reset backoff on first successful swap
         const log = event.log ?? event;
         let blockNumber = log.blockNumber;
         const transactionHash = log.transactionHash ?? null;

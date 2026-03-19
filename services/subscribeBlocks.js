@@ -42,11 +42,46 @@ export function subscribeBlocks(onBlock, chain, options = {}) {
     }
   }
 
+  let reconnectDelay = 1000; // ms, increases on repeated failures
+  const MAX_RECONNECT_DELAY = 30000;
+
+  function scheduleReconnect(reason) {
+    if (stopped) return;
+    // Guard against double-reconnect (e.g., eth_subscribe failure → destroy → close event)
+    if (reconnectTimeout) return;
+    console.warn(`[SubscribeBlocks] ${reason} — retrying in ${reconnectDelay / 1000}s...`);
+    if (provider) provider.destroy().catch(() => {});
+    provider = null;
+    reconnectTimeout = setTimeout(() => { reconnectTimeout = null; connect(); }, reconnectDelay);
+    reconnectDelay = Math.min(reconnectDelay * 2, MAX_RECONNECT_DELAY);
+  }
+
   function connect() {
     if (stopped) return;
 
-    provider = new WebSocketProvider(wsUrl[chain]);
+    try {
+      provider = new WebSocketProvider(wsUrl[chain]);
+    } catch (err) {
+      scheduleReconnect(`WS connect failed: ${err.message}`);
+      return;
+    }
     wrapProviderSend(provider, { queueName: "default" });
+
+    // Wrap provider.send to catch eth_subscribe failures (e.g., Infura -32005 rate limit).
+    // ethers' SocketSubscriber.start() stores the eth_subscribe promise without .catch(),
+    // so RPC-level errors (returned over a working WS) surface as unhandled rejections.
+    const rateLimitedSend = provider.send.bind(provider);
+    provider.send = async (method, params) => {
+      try {
+        return await rateLimitedSend(method, params);
+      } catch (err) {
+        if (method === 'eth_subscribe') {
+          scheduleReconnect(`eth_subscribe failed: ${err.message}`);
+          return '0x0'; // dummy sub ID to prevent unhandled rejection in ethers internals
+        }
+        throw err;
+      }
+    };
 
     if (provider.websocket) {
       // Intercept raw WebSocket messages to extract block timestamps from newHeads.
@@ -85,12 +120,9 @@ export function subscribeBlocks(onBlock, chain, options = {}) {
       });
       provider.websocket.on("close", () => {
         if (stopped) return;
-        console.warn("[SubscribeBlocks] WS closed - reconnecting in 1s...");
         logEvent('WS_DISCONNECT', { chain, service: 'blocks' });
         if (onDisconnect) onDisconnect();
-        // Destroy old provider before reconnecting to prevent memory leak
-        provider.destroy().catch(() => {});
-        reconnectTimeout = setTimeout(connect, 1000);
+        scheduleReconnect('WS closed');
       });
       provider.websocket.on("error", (err) => {
         console.error("[SubscribeBlocks] WS error:", err.message);
@@ -104,6 +136,7 @@ export function subscribeBlocks(onBlock, chain, options = {}) {
 
     // Subscribe to new blocks
     provider.on("block", (blockNumber) => {
+      reconnectDelay = 1000; // reset backoff on first successful block
       if (!silent) console.log(`[SubscribeBlocks] New block: ${blockNumber}`);
       onBlock(blockNumber);
     });

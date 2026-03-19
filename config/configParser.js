@@ -11,8 +11,7 @@ import { rpcUrl, sendRpcUrl, wsUrl, uniswapSubgraphUrl } from "./urls.js";
 import { address } from "./addresses.js";
 import { wrapProviderSend } from "../services/rateLimiter.js";
 import { parseWalletsFromEnv } from "../services/wallets.js";
-import { subscribeBlocks } from "../services/subscribeBlocks.js";
-import { createSwapSubscription } from "../services/subscribeSwap.js";
+import { createChainWss } from "../services/chainWss.js";
 
 // ---- Required keys and CSV header mapping ----
 // Always-required keys (must be provided for every pair regardless of mode)
@@ -1064,11 +1063,13 @@ Examples:
     wrapProviderSend(provider, { queueName: "default", sendUrl: sendRpcUrl[chain] });
   });
 
-  // Set up one WebSocket block subscription per chain (shared across all pairs on that chain).
-  // Provides block timestamp cache for subscribeSwap (eliminates getBlock RPC) and
-  // forwards block events to blockLastPrice httpProviders.
-  const chainBlockSubs = new Map(); // chain → { subscription, blockProviders }
+  // Unified WSS: one WebSocket per chain for both blocks and swap events.
+  // Halves connection count, eliminates thundering herd on reconnect,
+  // and uses exponential backoff + jitter to prevent rate-limit bursts.
+  const chainWssSubs = new Map(); // chain → { chainWss, blockProviders }
   config.wsBlockSubscriptions = new Array(config.chain.length).fill(null);
+  config.swapSubscriptions = new Array(config.chain.length).fill(null);
+
   for (let i = 0; i < config.chain.length; i++) {
     const chain = config.chain[i];
 
@@ -1077,50 +1078,43 @@ Examples:
       continue;
     }
 
-    if (!chainBlockSubs.has(chain)) {
+    if (!chainWssSubs.has(chain)) {
       try {
         // blockProviders: httpProviders that need block event forwarding (blockLastPrice only)
         const blockProviders = [];
-        const subscription = subscribeBlocks(
-          (blockNumber) => {
+        const chainWss = createChainWss(chain, {
+          onBlock: (blockNumber) => {
             for (const hp of blockProviders) {
               hp.emit("block", blockNumber);
-              if (hp.setCachedBlockNumber) {
-                hp.setCachedBlockNumber(blockNumber);
-              }
+              if (hp.setCachedBlockNumber) hp.setCachedBlockNumber(blockNumber);
             }
           },
-          chain,
-          {
-            silent: true,
-            onError: () => {
-              for (const hp of blockProviders) {
-                if (hp.clearCachedBlockNumber) hp.clearCachedBlockNumber();
-              }
-            },
-            onDisconnect: () => {
-              for (const hp of blockProviders) {
-                if (hp.clearCachedBlockNumber) hp.clearCachedBlockNumber();
-              }
-            },
-          }
-        );
-        chainBlockSubs.set(chain, { subscription, blockProviders });
-        console.log(`[Config] WebSocket block subscription for ${chain}: block events + timestamp cache`);
+          silent: true,
+          onError: () => {
+            for (const hp of blockProviders) {
+              if (hp.clearCachedBlockNumber) hp.clearCachedBlockNumber();
+            }
+          },
+          onDisconnect: () => {
+            for (const hp of blockProviders) {
+              if (hp.clearCachedBlockNumber) hp.clearCachedBlockNumber();
+            }
+          },
+        });
+        chainWssSubs.set(chain, { chainWss, blockProviders });
+        console.log(`[Config] Unified WebSocket for ${chain}: blocks + swaps`);
       } catch (err) {
         console.warn(`[Config] Failed to set up WebSocket for ${chain}: ${err.message}`);
         continue;
       }
     }
 
-    const entry = chainBlockSubs.get(chain);
+    const { chainWss, blockProviders } = chainWssSubs.get(chain);
 
     // blockLastPrice pairs need block events forwarded to their per-pair HTTP JsonRpcProvider
-    // (the providers that RPC calls go through). The onBlock callback emits "block" on them
-    // so blockLastPrice pairs get instant block notifications without HTTP polling.
     if (config.strategyType[i] === 'blockLastPrice') {
       const provider = config.provider[i];
-      entry.blockProviders.push(provider);
+      blockProviders.push(provider);
 
       // Prevent ethers from starting its internal PollingBlockSubscriber when
       // provider.on("block", ...) is called later (in pairInitializer). Blocks are
@@ -1128,33 +1122,17 @@ Examples:
       // cause duplicate block events reaching the executor.
       const origGetSubscriber = provider._getSubscriber.bind(provider);
       provider._getSubscriber = (sub) => {
-        if (sub.type === 'block') {
-          return new UnmanagedSubscriber('block');
-        }
+        if (sub.type === 'block') return new UnmanagedSubscriber('block');
         return origGetSubscriber(sub);
       };
     }
 
-    // All pairs on the same chain share one subscription instance (same reference).
-    // This gives every pair access to the shared blockTimestampCache for subscribeSwap.
-    config.wsBlockSubscriptions[i] = entry.subscription;
-  }
+    // All pairs on the same chain share one chainWss (same blockTimestampCache, structuredLoggers)
+    config.wsBlockSubscriptions[i] = chainWss;
 
-  // Set up one swap subscription per (chain, poolAddress), shared across all pairs on the same pool.
-  const poolSwapSubs = new Map(); // `${chain}|${poolAddress}` → subscription handle
-  config.swapSubscriptions = new Array(config.chain.length).fill(null);
-  for (let i = 0; i < config.chain.length; i++) {
-    const chain = config.chain[i];
+    // Swap subscription: addSwapPool is idempotent (deduplicates by pool address)
     const poolAddress = config.poolAddress[i];
-    const key = `${chain}|${poolAddress.toLowerCase()}`;
-
-    if (!poolSwapSubs.has(key)) {
-      const wsSub = config.wsBlockSubscriptions[i];
-      const blockTimestampCache = wsSub ? wsSub.blockTimestampCache : null;
-      const subscription = createSwapSubscription(poolAddress, chain, { blockTimestampCache });
-      poolSwapSubs.set(key, subscription);
-    }
-    config.swapSubscriptions[i] = poolSwapSubs.get(key);
+    config.swapSubscriptions[i] = chainWss.addSwapPool(poolAddress);
   }
 
   // Validate wallet index
