@@ -409,6 +409,82 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
   }
 
   /**
+   * Batch computation: compute mu/sigma once via WASM and derive thresholds for all bps values.
+   * Reduces WASM calls from N (one per bps) to 1 per window slice.
+   *
+   * @param {Array<Object>} cleanData - Aggregated clean data records
+   * @param {Object} params - { requireLido, lidoInvert, thresholdMethod }
+   * @param {number[]} bpsArray - Array of signalBps values to compute thresholds for
+   * @returns {Array<Object>} Array of threshold result objects (same shape as computeThresholds)
+   */
+  computeThresholdsBatch(cleanData, params, bpsArray) {
+    if (!this._wasm || params.thresholdMethod !== 'bps') {
+      // Fallback: call computeThresholds per-bps (no optimization)
+      return bpsArray.map(bps => this.computeThresholds(cleanData, { ...params, signalBps: bps }));
+    }
+
+    const { count, values: buf } = this._extractValuesFast(cleanData, params.requireLido, params.lidoInvert);
+    if (count < 2) {
+      console.log(`[MeanStrategy] Insufficient history. Found ${count} valid records.`);
+      const nullResult = {
+        mu: null, thresholdHigh: null, thresholdLow: null,
+        currentValue: null, currentValuePercentile: null, lastMidPrice: null,
+      };
+      return bpsArray.map(() => nullResult);
+    }
+
+    const currentValue = buf[count - 1];
+    const values = buf.subarray(0, count);
+    const lastMidPrice = cleanData[cleanData.length - 1]?.lastMidPrice || null;
+
+    // Single WASM call to get mu/sigma (bps value doesn't affect mu/sigma computation)
+    let mu, sigma, filteredCount;
+    if (this.skipOutlierRemoval) {
+      const raw = this._wasm.compute_stats_fast(values, bpsArray[0]);
+      mu = raw[0]; sigma = raw[1]; filteredCount = raw[4];
+    } else {
+      const raw = this._wasm.compute_stats_mad(
+        values, bpsArray[0],
+        this.madScale, this.initialZ, this.zIncrement, this.maxZ, this.maxRemovalRatio,
+      );
+      mu = raw[0]; sigma = raw[1]; filteredCount = raw[4];
+    }
+
+    const wasmTag = this.skipOutlierRemoval ? 'WASM-batch' : 'WASM-MAD-batch';
+    console.log(
+      `[ArithmeticMeanStrategy] Batch (${bpsArray.length} bps): ` +
+      `µ=${mu.toFixed(6)}, σ=${sigma.toFixed(6)}, n=${filteredCount} [${wasmTag}]`
+    );
+
+    // Compute percentile once (depends only on mu/sigma/currentValue)
+    let currentValuePercentile = 50;
+    if (sigma > 0) {
+      const currentValueZ = (currentValue - mu) / sigma;
+      const pct = this._normalCdf(currentValueZ) * 100;
+      currentValuePercentile = Math.min(Math.max(pct, 0), 100);
+    } else {
+      if (!this._sigmaZeroWarned.has('batch')) {
+        this._sigmaZeroWarned.add('batch');
+        console.warn('[MeanStrategy] sigma is zero (batch), defaulting percentile to 50');
+      }
+    }
+
+    // Derive thresholds for each bps value (trivial arithmetic)
+    return bpsArray.map(bps => {
+      const bpsFactor = bps / 10000;
+      return {
+        mu,
+        sigma,
+        thresholdHigh: mu * (1 + bpsFactor),
+        thresholdLow: mu * (1 - bpsFactor),
+        currentValue,
+        currentValuePercentile,
+        lastMidPrice,
+      };
+    });
+  }
+
+  /**
    * Fast value extraction into a reusable Float64Array buffer.
    * Avoids .filter().map() intermediate array allocations.
    * @param {Array<Object>} cleanData - Aggregated clean data records

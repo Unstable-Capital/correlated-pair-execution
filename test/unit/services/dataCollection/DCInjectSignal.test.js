@@ -112,7 +112,7 @@ function createExecutor(overrides = {}) {
   const executor = new DataCollectionExecutor({
     dataStore: createMockDataStore(),
     cleanDataManager: createMockCleanDataManager(strategy, cleanData),
-    signalExecutor: { getThresholdInfo: () => thresholdResult },
+    signalExecutor: { getThresholdInfo: () => thresholdResult, getThresholdInfoBatch: (_d, _c, _r, bps) => bps.map(() => thresholdResult) },
     virtualPositionTracker: new VirtualPositionTracker(),
     ndjsonLogger: new NdjsonLogger(outputFile),
     dcBpsValues: overrides.dcBpsValues ?? [1, 2],
@@ -140,7 +140,7 @@ await testAsync('injectSignal returns result with null targetMidPrice when insuf
   const executor = new DataCollectionExecutor({
     dataStore: createMockDataStore(),
     cleanDataManager: createMockCleanDataManager(strategy, cleanData),
-    signalExecutor: { getThresholdInfo: () => null },
+    signalExecutor: { getThresholdInfo: () => null, getThresholdInfoBatch: (_d, _c, _r, bps) => bps.map(() => null) },
     virtualPositionTracker: new VirtualPositionTracker(),
     ndjsonLogger: new NdjsonLogger(outputFile),
     dcBpsValues: [1],
@@ -171,7 +171,7 @@ await testAsync('injectSignal returns result with null targetMidPrice when thres
   const executor = new DataCollectionExecutor({
     dataStore: createMockDataStore(),
     cleanDataManager: createMockCleanDataManager(strategy, cleanData),
-    signalExecutor: { getThresholdInfo: () => ({ thresholds: { mu: 1.0 } }) }, // no meanMidPrice
+    signalExecutor: { getThresholdInfo: () => ({ thresholds: { mu: 1.0 } }), getThresholdInfoBatch: (_d, _c, _r, bps) => bps.map(() => ({ thresholds: { mu: 1.0 } })) }, // no meanMidPrice
     virtualPositionTracker: new VirtualPositionTracker(),
     ndjsonLogger: new NdjsonLogger(outputFile),
     dcBpsValues: [1],
@@ -429,19 +429,21 @@ await testAsync('inject in opposite direction triggers new position change', asy
     },
   };
 
+  const makeThresholdResult = (data) => {
+    const lastPrice = data[data.length - 1]?.lastMidPrice ?? 1.0;
+    const signal = lastPrice > mu ? Signal.TOKEN1_BUY : Signal.TOKEN0_BUY;
+    return {
+      thresholds: { mu, sigma: 0.001, thresholdHigh: 1.001, thresholdLow: 0.999, lastMidPrice: lastPrice },
+      meanMidPrice: mu,
+      currentValue: lastPrice,
+      currentValuePercentile: lastPrice > mu ? 95 : 5,
+      computedSignal: signal,
+      relativePosition: lastPrice > mu ? 100 : -100,
+    };
+  };
   const signalExecutor = {
-    getThresholdInfo: (data) => {
-      const lastPrice = data[data.length - 1]?.lastMidPrice ?? 1.0;
-      const signal = lastPrice > mu ? Signal.TOKEN1_BUY : Signal.TOKEN0_BUY;
-      return {
-        thresholds: { mu, sigma: 0.001, thresholdHigh: 1.001, thresholdLow: 0.999, lastMidPrice: lastPrice },
-        meanMidPrice: mu,
-        currentValue: lastPrice,
-        currentValuePercentile: lastPrice > mu ? 95 : 5,
-        computedSignal: signal,
-        relativePosition: lastPrice > mu ? 100 : -100,
-      };
-    },
+    getThresholdInfo: (data) => makeThresholdResult(data),
+    getThresholdInfoBatch: (data, _config, _requireLido, bpsArray) => bpsArray.map(() => makeThresholdResult(data)),
   };
 
   const outputFile = path.join(tempDir, 'opposite.ndjson');
@@ -575,36 +577,36 @@ await testAsync('injectSignal uses reference window mean, not full unwindowed me
   // We need to track what data slice it gets for the reference mean computation.
   let refCallDataLength = null;
   let refCallMu = null;
+  const makeResult = (data, bps) => {
+    const sum = data.reduce((s, d) => s + d.lastMidPrice, 0);
+    const mu = sum / data.length;
+
+    if (refCallDataLength === null) {
+      refCallDataLength = data.length;
+      refCallMu = mu;
+    }
+
+    const sigma = 0.001;
+    const thresholdHigh = mu * (1 + bps / 10000);
+    const thresholdLow = mu * (1 - bps / 10000);
+    const lastPrice = data[data.length - 1].lastMidPrice;
+    const signal = lastPrice > thresholdHigh ? Signal.TOKEN1_BUY
+      : lastPrice < thresholdLow ? Signal.TOKEN0_BUY
+      : Signal.NO_ACTION;
+
+    return {
+      thresholds: { mu, sigma, thresholdHigh, thresholdLow, lastMidPrice: lastPrice },
+      meanMidPrice: mu,
+      currentValue: lastPrice,
+      currentValuePercentile: 50,
+      computedSignal: signal,
+      relativePosition: 0,
+    };
+  };
   const signalExecutor = {
-    getThresholdInfo: (data, config, requireLido) => {
-      // Compute actual mean of the provided data
-      const sum = data.reduce((s, d) => s + d.lastMidPrice, 0);
-      const mu = sum / data.length;
-
-      // Track the first call (reference mean for inject) by detecting it hasn't been set
-      if (refCallDataLength === null) {
-        refCallDataLength = data.length;
-        refCallMu = mu;
-      }
-
-      const sigma = 0.001;
-      const bps = config.signalBps;
-      const thresholdHigh = mu * (1 + bps / 10000);
-      const thresholdLow = mu * (1 - bps / 10000);
-      const lastPrice = data[data.length - 1].lastMidPrice;
-      const signal = lastPrice > thresholdHigh ? Signal.TOKEN1_BUY
-        : lastPrice < thresholdLow ? Signal.TOKEN0_BUY
-        : Signal.NO_ACTION;
-
-      return {
-        thresholds: { mu, sigma, thresholdHigh, thresholdLow, lastMidPrice: lastPrice },
-        meanMidPrice: mu,
-        currentValue: lastPrice,
-        currentValuePercentile: 50,
-        computedSignal: signal,
-        relativePosition: 0,
-      };
-    },
+    getThresholdInfo: (data, config) => makeResult(data, config.signalBps),
+    getThresholdInfoBatch: (data, _config, _requireLido, bpsArray) =>
+      bpsArray.map(bps => makeResult(data, bps)),
   };
 
   const outputFile = path.join(tempDir, 'windowed-mean.ndjson');

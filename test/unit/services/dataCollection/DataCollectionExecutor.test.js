@@ -75,6 +75,8 @@ function createMockCleanDataManager(strategy, initialCleanData = []) {
 function createMockSignalExecutor(thresholdResult) {
   return {
     getThresholdInfo: () => thresholdResult,
+    getThresholdInfoBatch: (_cleanData, _config, _requireLido, bpsArray) =>
+      bpsArray.map(() => thresholdResult),
   };
 }
 
@@ -266,6 +268,13 @@ if (await testAsync('binary search correctly slices cleanData for different wind
 
   // Signal that triggers on first call
   let callCount = 0;
+  const thresholdResult = {
+    thresholds: { mu: 0.0005, sigma: 0.000001, thresholdHigh: 0.00051, thresholdLow: 0.00049, lastMidPrice: 0.0005 },
+    currentValue: 0.00048,
+    currentValuePercentile: 5,
+    computedSignal: Signal.TOKEN0_BUY,
+    relativePosition: -200,
+  };
   const signalExecutor = {
     getThresholdInfo: (data, config) => {
       callCount++;
@@ -275,13 +284,14 @@ if (await testAsync('binary search correctly slices cleanData for different wind
         assert.ok(data.length <= 501, `Small window: expected <=501, got ${data.length}`);
         assert.ok(data[0].blockNumber >= 1499, `Small window: first block should be >=1499, got ${data[0].blockNumber}`);
       }
-      return {
-        thresholds: { mu: 0.0005, sigma: 0.000001, thresholdHigh: 0.00051, thresholdLow: 0.00049, lastMidPrice: 0.0005 },
-        currentValue: 0.00048,
-        currentValuePercentile: 5,
-        computedSignal: Signal.TOKEN0_BUY,
-        relativePosition: -200,
-      };
+      return thresholdResult;
+    },
+    getThresholdInfoBatch: (data, config, _requireLido, bpsArray) => {
+      // Validate sliced data via same assertions
+      callCount++;
+      assert.ok(data.length <= 501, `Small window: expected <=501, got ${data.length}`);
+      assert.ok(data[0].blockNumber >= 1499, `Small window: first block should be >=1499, got ${data[0].blockNumber}`);
+      return bpsArray.map(() => thresholdResult);
     },
   };
 
@@ -316,6 +326,7 @@ if (await testAsync('pause prevents pipeline from running', async () => {
   let signalCalled = false;
   const signalExecutor = {
     getThresholdInfo: () => { signalCalled = true; return null; },
+    getThresholdInfoBatch: (_d, _c, _r, bpsArray) => { signalCalled = true; return bpsArray.map(() => null); },
   };
 
   const outputFile = path.join(tempDir, 'pipeline4.ndjson');

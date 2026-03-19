@@ -579,6 +579,85 @@ export class SignalExecutor {
   }
 
   /**
+   * Batch threshold computation: compute mu/sigma once per data slice,
+   * derive thresholds for all bps values. Used by DC sweep to avoid
+   * redundant WASM calls (195 → 13 per cycle).
+   *
+   * @param {Array<Object>} cleanData - Bin-aligned merged data
+   * @param {Object} config - Configuration object (thresholdMethod must be 'bps')
+   * @param {boolean} requireLido - Whether Lido data is required
+   * @param {number[]} bpsArray - Array of signalBps values
+   * @returns {Array<Object|null>} Array of threshold info objects (same shape as getThresholdInfo)
+   */
+  getThresholdInfoBatch(cleanData, config, requireLido, bpsArray) {
+    try {
+      const params = {
+        highPct: config.highPercentile,
+        lowPct: config.lowPercentile,
+        requireLido,
+        lidoInvert: config.lidoInvert ?? false,
+        thresholdMethod: config.thresholdMethod ?? 'bps',
+      };
+
+      const batchResults = this.meanStrategy.computeThresholdsBatch(cleanData, params, bpsArray);
+
+      // Compute meanMidPrice once (independent of bps)
+      let meanMidPrice = batchResults[0]?.mu ?? null;
+      if (requireLido && meanMidPrice != null) {
+        const currentLidoPrice = this._getCurrentLidoPrice(cleanData);
+        if (Number.isFinite(currentLidoPrice) && currentLidoPrice > 0) {
+          meanMidPrice = config.lidoInvert
+            ? meanMidPrice / currentLidoPrice
+            : meanMidPrice * currentLidoPrice;
+        } else {
+          meanMidPrice = null;
+        }
+      }
+
+      return batchResults.map((thresholds) => {
+        if (thresholds.mu === null || typeof thresholds.currentValue !== 'number') {
+          return null;
+        }
+
+        const computedSignal = this.stateMachine.determineSignal(
+          thresholds.thresholdHigh,
+          thresholds.thresholdLow,
+          thresholds.mu,
+          thresholds.currentValue
+        );
+
+        const distanceFromMean = thresholds.currentValue - thresholds.mu;
+        const rangeHigh = thresholds.thresholdHigh - thresholds.mu;
+        const rangeLow = thresholds.mu - thresholds.thresholdLow;
+        let relativePosition;
+        if (distanceFromMean >= 0) {
+          relativePosition = rangeHigh > 0 ? (distanceFromMean / rangeHigh) * 100 : 0;
+        } else {
+          relativePosition = rangeLow > 0 ? (distanceFromMean / rangeLow) * 100 : 0;
+        }
+
+        return {
+          thresholds: {
+            mu: thresholds.mu,
+            sigma: thresholds.sigma,
+            thresholdHigh: thresholds.thresholdHigh,
+            thresholdLow: thresholds.thresholdLow,
+            lastMidPrice: thresholds.lastMidPrice,
+          },
+          meanMidPrice,
+          currentValue: thresholds.currentValue,
+          currentValuePercentile: thresholds.currentValuePercentile,
+          computedSignal,
+          relativePosition,
+        };
+      });
+    } catch (error) {
+      console.error('[SignalExecutor] getThresholdInfoBatch failed:', error.message);
+      return null;
+    }
+  }
+
+  /**
    * Get threshold analysis without executing any action.
    * Useful for REPL display of current signal state.
    *

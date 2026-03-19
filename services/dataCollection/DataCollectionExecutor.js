@@ -444,15 +444,30 @@ export class DataCollectionExecutor extends EventEmitter {
         continue;
       }
 
-      for (const bps of this.dcBpsValues) {
+      // Batch path: compute mu/sigma once per window via single WASM call,
+      // then derive thresholds for all bps values (15x fewer WASM calls)
+      const batchStart = Date.now();
+      const comboConfig = { ...this.pairConfig, thresholdMethod: 'bps' };
+      const batchResults = this.signalExecutor.getThresholdInfoBatch(
+        slicedCleanData, comboConfig, this.requireLido, this.dcBpsValues
+      );
+
+      if (!batchResults) {
+        logMilestone('COMBO', { name: `w=${windowBlocks} | batch threshold computation failed` });
+        continue;
+      }
+
+      for (let i = 0; i < this.dcBpsValues.length; i++) {
         try {
-          const result = this._computeComboSignal(windowBlocks, bps, slicedCleanData, latestBlock);
+          const result = this._processComboResult(
+            windowBlocks, this.dcBpsValues[i], batchResults[i], latestBlock, batchStart
+          );
           if (result) {
             allCombos.push(result.record);
             if (result.triggered) triggeredCombos.push(result.record);
           }
         } catch (err) {
-          console.error(`[DCExecutor] Combo windowBlocks=${windowBlocks} bps=${bps} failed:`, err.message);
+          console.error(`[DCExecutor] Combo windowBlocks=${windowBlocks} bps=${this.dcBpsValues[i]} failed:`, err.message);
         }
       }
     }
@@ -621,40 +636,27 @@ export class DataCollectionExecutor extends EventEmitter {
   }
 
   /**
-   * Compute signal for a single (windowBlocks, BPS) combination.
-   * Signal-only: no quote fetching, no NDJSON writing.
-   *
-   * @param {number} windowBlocks - Window size in blocks
-   * @param {number} bps - Signal BPS threshold
-   * @param {Array} slicedCleanData - Clean data slice for this window
-   * @param {number} blockNumber - Current block number
-   * @returns {{ triggered: boolean, record: Object }|null} Result with triggered flag, or null if threshold computation fails
+   * Process a pre-computed threshold result into a combo record.
+   * Used by _sweepCombos batch path after getThresholdInfoBatch.
+   * @param {number} windowBlocks
+   * @param {number} bps
+   * @param {Object|null} result - From getThresholdInfo or getThresholdInfoBatch
+   * @param {number} blockNumber
+   * @param {number} [signalStart] - Start timestamp for timing
+   * @returns {{ triggered: boolean, record: Object }|null}
    * @private
    */
-  _computeComboSignal(windowBlocks, bps, slicedCleanData, blockNumber) {
-    const signalStart = Date.now();
-
-    // Build config for this combo
-    const comboConfig = {
-      ...this.pairConfig,
-      thresholdMethod: 'bps',
-      signalBps: bps,
-    };
-
-    const result = this.signalExecutor.getThresholdInfo(slicedCleanData, comboConfig, this.requireLido);
+  _processComboResult(windowBlocks, bps, result, blockNumber, signalStart = Date.now()) {
     if (!result) return null;
 
     const signalComputeMs = Date.now() - signalStart;
-
     const { thresholds, currentValue, currentValuePercentile, computedSignal, relativePosition } = result;
 
-    // BPS from mean
     if (thresholds.mu === 0) {
       throw new Error(`[DCExecutor] mu is zero for w=${windowBlocks} bps=${bps} — cannot compute bpsFromMean`);
     }
     const bpsFromMean = ((currentValue - thresholds.mu) / thresholds.mu) * 10000;
 
-    // Check virtual position change
     const posResult = this.virtualPositionTracker.processSignal(
       windowBlocks, bps, computedSignal, blockNumber
     );
