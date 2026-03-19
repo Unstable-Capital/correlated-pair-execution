@@ -31,6 +31,23 @@ export const uniswapSubgraphUrl = {
 
 export const lidoSubgraphUrl = process.env.LIDO_SUBGRAPH_URL;
 
+// Curve subgraph URLs (The Graph decentralized network)
+export const curveSubgraphUrl = {
+  mainnet: process.env.CURVE_SUBGRAPH_URL_MAINNET,
+};
+
+// Balancer subgraph URLs (The Graph decentralized network)
+export const balancerSubgraphUrl = {
+  mainnet: process.env.BALANCER_SUBGRAPH_URL_MAINNET,
+};
+
+// Blocks subgraph URLs (for block timestamp lookups — used by Fluid adapter)
+export const blocksSubgraphUrl = {
+  mainnet: process.env.BLOCKS_SUBGRAPH_URL_MAINNET,
+  base: process.env.BLOCKS_SUBGRAPH_URL_BASE,
+  arbitrum: process.env.BLOCKS_SUBGRAPH_URL_ARBITRUM,
+};
+
 // FlashLoanExecutor addresses by chain
 export const flashLoanExecutorAddress = {
   base: process.env.FLASH_LOAN_EXECUTOR_ADDRESS_BASE,
