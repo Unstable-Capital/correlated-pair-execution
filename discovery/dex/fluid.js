@@ -163,11 +163,11 @@ export class FluidAdapter extends IDexAdapter {
       const config = configResults[`${pool.dexAddress}_config`];
       const reserves = reserveMap.get(pool.dexAddress);
 
-      // Fluid fee is stored in 1e4 precision (e.g., 50 = 0.5%, 100 = 1%)
-      // The config.fee value from the resolver is in basis of 1e4 (hundredths of percent)
+      // Fluid fee uses 4 decimal precision: 10000 = 1%, 100 = 0.01%, 1 = 0.0001%
+      // Source: NatSpec on updateFeeAndRevenueCut — "fee_ in 4 decimals, 10000 = 1%"
       const feeRaw = config?.fee != null ? Number(config.fee) : 0;
-      const feeBps = feeRaw; // resolver fee is already in bps-like units
-      const feePercent = `${feeRaw / 100}%`;
+      const feeBps = feeRaw / 100; // convert to basis points (100 bps = 1%)
+      const feePercent = `${feeRaw / 10000}%`;
 
       // Calculate TVL from reserves
       const token0Decimals = pool.pair.token0.decimals;
