@@ -513,6 +513,7 @@ export async function getComparedQuotes({
           meetsTarget: meetTarget,
           slippageBaseline: initialSlippage,
           slippageOnChain: adapterSlippage,
+          usedIp: ipBinding?.ip ?? null,
         });
 
         if (!meetTarget) {
