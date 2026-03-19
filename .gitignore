@@ -22,6 +22,11 @@ lib/
 discovery/snapshots/
 docs/discovery/
 
+# Simulation output
+simulation_output/
+simulation/snapshots/
+*.png
+
 # Python cache
 __pycache__/
 
