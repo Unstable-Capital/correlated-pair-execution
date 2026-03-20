@@ -15,15 +15,17 @@
  *   with hooks = address(0) (standard pools without custom hooks)
  * - Batch getSlot0 + getLiquidity calls on StateView via multicall
  * - Pool is active if sqrtPriceX96 > 0 and liquidity > 0
- * - TVL is set to 0 because V4 concentrated liquidity makes on-chain TVL
- *   computation per-pool impractical (all liquidity sits inside the singleton
- *   PoolManager). DeFiLlama comparison provides the actual TVL data.
+ * - TVL enrichment via the official V4 subgraph (totalValueLockedUSD per pool).
+ *   The subgraph indexes ModifyLiquidity events and computes per-pool TVL since
+ *   on-chain TVL computation is impractical (all liquidity sits in the singleton
+ *   PoolManager). Falls back to 0 if subgraph is unavailable.
  *
  * V4 uses address(0) for native ETH, so we map to WETH for pair matching.
  */
 
 import { ethers } from 'ethers';
 import { multicall } from '../../services/multicall.js';
+import { uniswapV4SubgraphUrl } from '../../config/urls.js';
 import { IDexAdapter } from './IDexAdapter.js';
 import { pairKey } from './common.js';
 
@@ -144,6 +146,62 @@ function toCurrency(tokenAddress, chain) {
   return tokenAddress;
 }
 
+/**
+ * Fetch per-pool TVL from the official V4 subgraph.
+ * Queries pools by their bytes32 poolId (hex string).
+ * The subgraph computes TVL from ModifyLiquidity events — there is no
+ * on-chain view for this.
+ *
+ * Batches queries in chunks of 100 poolIds to stay within GraphQL limits.
+ *
+ * @param {string} chain
+ * @param {string[]} poolIds - bytes32 hex strings (0x-prefixed)
+ * @returns {Promise<Map<string, { tvlUsd: number, tvlToken0: string, tvlToken1: string }>>}
+ */
+async function fetchSubgraphTvl(chain, poolIds) {
+  const url = uniswapV4SubgraphUrl[chain];
+  if (!url || poolIds.length === 0) return new Map();
+
+  const CHUNK_SIZE = 100;
+  const result = new Map();
+
+  for (let i = 0; i < poolIds.length; i += CHUNK_SIZE) {
+    const chunk = poolIds.slice(i, i + CHUNK_SIZE);
+    const query = `{
+      pools(where: { id_in: ${JSON.stringify(chunk)} }, first: ${chunk.length}) {
+        id
+        totalValueLockedUSD
+        totalValueLockedToken0
+        totalValueLockedToken1
+      }
+    }`;
+
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query }),
+      });
+      const json = await resp.json();
+      if (json.errors?.length) {
+        console.warn(`[uniswap-v4] Subgraph error for ${chain}: ${json.errors[0].message}`);
+        break; // Don't retry remaining chunks on auth/API errors
+      }
+      for (const pool of json.data?.pools ?? []) {
+        result.set(pool.id, {
+          tvlUsd: parseFloat(pool.totalValueLockedUSD) || 0,
+          tvlToken0: pool.totalValueLockedToken0,
+          tvlToken1: pool.totalValueLockedToken1,
+        });
+      }
+    } catch (err) {
+      console.warn(`[uniswap-v4] Subgraph TVL fetch failed for ${chain} (chunk ${i / CHUNK_SIZE + 1}): ${err.message}`);
+    }
+  }
+
+  return result;
+}
+
 export class UniswapV4Adapter extends IDexAdapter {
   get name() { return 'uniswap-v4'; }
   get supportedChains() { return SUPPORTED_CHAINS; }
@@ -217,18 +275,28 @@ export class UniswapV4Adapter extends IDexAdapter {
       logErrors: false,
     });
 
-    // Step 3: Build result map from active pools
-    const result = new Map();
-
+    // Step 3: Collect initialized pool IDs for subgraph TVL enrichment
+    const initializedCandidates = [];
     for (const candidate of poolCandidates) {
       const slot0 = values[`${candidate.poolId}_slot0`];
-      const liquidity = values[`${candidate.poolId}_liquidity`];
       const sqrtPriceX96 = slot0?.[0] ?? 0n;
-      const poolLiquidity = liquidity ?? 0n;
-      const isActive = sqrtPriceX96 > 0n && poolLiquidity > 0n;
 
       // Skip pools that don't exist (sqrtPriceX96 == 0 means uninitialized)
       if (sqrtPriceX96 === 0n) continue;
+
+      const liquidity = values[`${candidate.poolId}_liquidity`] ?? 0n;
+      initializedCandidates.push({ ...candidate, isActive: liquidity > 0n });
+    }
+
+    // Step 4: Fetch TVL from V4 subgraph (single batch for all active pools)
+    const activePoolIds = initializedCandidates.map((c) => c.poolId);
+    const tvlMap = await fetchSubgraphTvl(chain, activePoolIds);
+
+    // Step 5: Build result map
+    const result = new Map();
+
+    for (const candidate of initializedCandidates) {
+      const tvl = tvlMap.get(candidate.poolId);
 
       const dexPool = {
         dex: 'uniswap-v4',
@@ -236,12 +304,10 @@ export class UniswapV4Adapter extends IDexAdapter {
         address: `${poolManagerAddress}:${candidate.poolId}`,
         fee: feeToBps(candidate.fee),
         feePercent: feeToPercent(candidate.fee),
-        // TVL cannot be computed per-pool on-chain for V4 — all liquidity sits in the
-        // singleton PoolManager. DeFiLlama comparison provides actual TVL data.
-        tvlUsd: 0,
-        token0Reserve: '0',
-        token1Reserve: '0',
-        isActive,
+        tvlUsd: tvl?.tvlUsd ?? 0,
+        token0Reserve: tvl?.tvlToken0 ?? '0',
+        token1Reserve: tvl?.tvlToken1 ?? '0',
+        isActive: candidate.isActive,
       };
 
       if (!result.has(candidate.pairKey)) {
