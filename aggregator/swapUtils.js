@@ -378,7 +378,7 @@ export async function getComparedQuotes({
         }
         logFetchTimeout(logName, totalDuration, quoteStart);
         if (ipBinding?.ip) recordResult(ipBinding.ip, adapter.name, false);
-        return null;
+        return { _failed: true, protocol: adapter.name, error: `timeout after ${totalDuration}ms`, fetchDurationMs: totalDuration };
       }
       const priceDuration = priceCompleteTime ? priceCompleteTime - quoteStart : null;
       const buildDuration = priceCompleteTime ? quoteEnd - priceCompleteTime : null;
@@ -393,7 +393,7 @@ export async function getComparedQuotes({
         }
         logFetchFail(logName, totalDuration, 'no amountReturned', quoteStart);
         if (ipBinding?.ip) recordResult(ipBinding.ip, adapter.name, false);
-        return null;
+        return { _failed: true, protocol: adapter.name, error: 'no amountReturned', fetchDurationMs: totalDuration };
       }
 
       // Post-quote filtering for targetBps mode:
