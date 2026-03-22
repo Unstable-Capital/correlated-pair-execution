@@ -163,6 +163,10 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
     IAavePool public aavePool;
     IMorphoBlue public morphoBlue;
 
+    // Flash loan callback guard — prevents external parties from triggering
+    // receiveFlashLoan via balancerVault.flashLoan(thisContract, ..., maliciousData)
+    bool private _flashLoanActive;
+
     /**
      * @notice Parameters for leverage operation
      * @param operation LEVERAGE or DELEVERAGE
@@ -223,6 +227,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
     // Errors
     error OnlyOwner();
     error InvalidFlashLoanCaller();
+    error FlashLoanNotInitiated();
     error SwapFailed();
     error InsufficientOutput(uint256 received, uint256 minimum);
     error InvalidOperation();
@@ -324,6 +329,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         uint256[] memory amounts = new uint256[](1);
         amounts[0] = flashLoanAmount;
 
+        _flashLoanActive = true;
         balancerVault.flashLoan(address(this), tokens, amounts, abi.encode(params));
     }
 
@@ -452,6 +458,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         uint256[] memory amounts = new uint256[](1);
         amounts[0] = flashLoanAmount;
 
+        _flashLoanActive = true;
         balancerVault.flashLoan(address(this), tokens, amounts, abi.encode(params));
     }
 
@@ -590,6 +597,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         uint256[] memory amounts = new uint256[](1);
         amounts[0] = flashLoanAmount;
 
+        _flashLoanActive = true;
         balancerVault.flashLoan(address(this), tokens, amounts, abi.encode(params));
     }
 
@@ -716,6 +724,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         uint256[] memory amounts = new uint256[](1);
         amounts[0] = flashLoanAmount;
 
+        _flashLoanActive = true;
         balancerVault.flashLoan(address(this), tokens, amounts, abi.encode(params));
     }
 
@@ -775,6 +784,8 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         bytes memory userData
     ) external override {
         if (msg.sender != address(balancerVault)) revert InvalidFlashLoanCaller();
+        if (!_flashLoanActive) revert FlashLoanNotInitiated();
+        _flashLoanActive = false;
 
         LeverageParams memory params = abi.decode(userData, (LeverageParams));
 
