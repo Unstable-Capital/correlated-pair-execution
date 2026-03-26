@@ -74,6 +74,7 @@ function createMockLendingProviderManager() {
     }),
     getActiveMarketTargetLtv: () => ({ token0: 0.8, token1: 0.8 }),
     selectMarketToUnwind: () => null,
+    invalidateAllCaches: () => {},
   };
 }
 
@@ -85,6 +86,7 @@ function createMockConfig() {
         token0: { wallet: 100, symbol: 'TKN0', decimals: 18, address: '0x123' },
         token1: { wallet: 0, symbol: 'TKN1', decimals: 6, address: '0x456' },
       }),
+      invalidateCache: () => {},
     },
     signer: {
       address: '0xabc',
@@ -135,7 +137,6 @@ if (await test('creates instance with injected dependencies', async () => {
 if (await test('initializes state to null', async () => {
   const executor = new SignalExecutor();
   assert.strictEqual(executor.position, null);
-  assert.strictEqual(executor.entryRatio, null);
 })) passed++; else failed++;
 
 // ========== Factory Function Tests ==========
@@ -161,27 +162,13 @@ if (await test('getPosition returns current position', async () => {
   assert.strictEqual(executor.getPositionState(), Position.TOKEN0);
 })) passed++; else failed++;
 
-if (await test('getEntryRatio returns current entry ratio', async () => {
-  const executor = new SignalExecutor();
-  executor.entryRatio = 1.05;
-  assert.strictEqual(executor.getEntryRatio(), 1.05);
-})) passed++; else failed++;
-
-if (await test('setEntryRatio updates entry ratio', async () => {
-  const executor = new SignalExecutor();
-  executor.setEntryRatio(1.10);
-  assert.strictEqual(executor.entryRatio, 1.10);
-})) passed++; else failed++;
-
 if (await test('reset clears all state', async () => {
   const executor = new SignalExecutor();
   executor.position = Position.TOKEN1;
-  executor.entryRatio = 0.95;
 
   executor.reset();
 
   assert.strictEqual(executor.position, null);
-  assert.strictEqual(executor.entryRatio, null);
 })) passed++; else failed++;
 
 // ========== _prepareMeanPrice Tests ==========
@@ -199,7 +186,7 @@ if (await test('sets meanPrice for adaptive mode (for logging consistency)', asy
   assert.strictEqual(config.meanPrice, 1.0);
 })) passed++; else failed++;
 
-if (await test('sets meanPrice directly when not requireLido', async () => {
+if (await test('sets meanPrice directly from thresholds', async () => {
   const executor = new SignalExecutor();
   const config = { slippageMethod: 'targetBps' };
   const thresholds = { mu: 1.05 };
@@ -207,79 +194,6 @@ if (await test('sets meanPrice directly when not requireLido', async () => {
   executor._prepareMeanPrice(thresholds, [], config, false);
 
   assert.strictEqual(config.meanPrice, 1.05);
-})) passed++; else failed++;
-
-if (await test('converts mean ratio to price in Lido mode', async () => {
-  const executor = new SignalExecutor();
-  const config = { slippageMethod: 'targetBps' };
-  const thresholds = { mu: 0.95 }; // mean ratio
-  const cleanData = [{ lidoPrice: 1.10 }]; // current Lido price
-
-  executor._prepareMeanPrice(thresholds, cleanData, config, true);
-
-  // meanPrice = mu * lidoPrice = 0.95 * 1.10 = 1.045
-  assert.strictEqual(config.meanPrice, 0.95 * 1.10);
-  assert.strictEqual(config.currentLidoPrice, 1.10);
-})) passed++; else failed++;
-
-if (await test('converts mean ratio to price in Lido inverted mode (wstETH is token0)', async () => {
-  const executor = new SignalExecutor();
-  const config = { slippageMethod: 'targetBps', lidoInvert: true };
-  const thresholds = { mu: 0.95 }; // mean ratio (computed via midPrice * lidoPrice)
-  const cleanData = [{ lidoPrice: 1.10 }];
-
-  executor._prepareMeanPrice(thresholds, cleanData, config, true);
-
-  // Inverted: meanPrice = mu / lidoPrice = 0.95 / 1.10
-  const expected = 0.95 / 1.10;
-  assert.ok(Math.abs(config.meanPrice - expected) < 1e-10, `Expected ~${expected}, got ${config.meanPrice}`);
-  assert.strictEqual(config.currentLidoPrice, 1.10);
-})) passed++; else failed++;
-
-if (await test('throws when Lido price missing in targetBps Lido mode', async () => {
-  const executor = new SignalExecutor();
-  const config = { slippageMethod: 'targetBps' };
-  const thresholds = { mu: 0.95 };
-  const cleanData = [{ lidoPrice: 0 }]; // invalid
-
-  assert.throws(
-    () => executor._prepareMeanPrice(thresholds, cleanData, config, true),
-    /Current Lido price not available/
-  );
-})) passed++; else failed++;
-
-if (await test('gracefully skips when Lido price missing in adaptive Lido mode', async () => {
-  // For non-targetBps modes, missing Lido price is not fatal - just skip meanPrice
-  // This is acceptable because adaptive mode doesn't need meanPrice for slippage calculation
-  const executor = new SignalExecutor();
-  const config = { slippageMethod: 'adaptive' };
-  const thresholds = { mu: 0.95 };
-  const cleanData = [{ lidoPrice: 0 }]; // invalid
-
-  // Should not throw
-  executor._prepareMeanPrice(thresholds, cleanData, config, true);
-
-  // meanPrice should remain unset
-  assert.strictEqual(config.meanPrice, undefined);
-})) passed++; else failed++;
-
-// ========== _getCurrentLidoPrice Tests ==========
-console.log('\n--- _getCurrentLidoPrice Tests ---');
-
-if (await test('returns null for empty data', async () => {
-  const executor = new SignalExecutor();
-  assert.strictEqual(executor._getCurrentLidoPrice([]), null);
-  assert.strictEqual(executor._getCurrentLidoPrice(null), null);
-})) passed++; else failed++;
-
-if (await test('returns last lidoPrice from data', async () => {
-  const executor = new SignalExecutor();
-  const data = [
-    { lidoPrice: 1.05 },
-    { lidoPrice: 1.08 },
-    { lidoPrice: 1.10 },
-  ];
-  assert.strictEqual(executor._getCurrentLidoPrice(data), 1.10);
 })) passed++; else failed++;
 
 // ========== Instance Isolation Tests ==========
@@ -290,15 +204,10 @@ if (await test('multiple executors have independent state', async () => {
   const executor2 = new SignalExecutor();
 
   executor1.position = Position.TOKEN0;
-  executor1.entryRatio = 1.0;
-
   executor2.position = Position.TOKEN1;
-  executor2.entryRatio = 2.0;
 
   assert.strictEqual(executor1.position, Position.TOKEN0);
-  assert.strictEqual(executor1.entryRatio, 1.0);
   assert.strictEqual(executor2.position, Position.TOKEN1);
-  assert.strictEqual(executor2.entryRatio, 2.0);
 })) passed++; else failed++;
 
 // ========== Integration Tests with Mocks ==========
@@ -355,7 +264,7 @@ if (await test('execute calls all steps in order', async () => {
   };
 
   const config = createMockConfig();
-  await executor.execute([], config, false);
+  await executor.execute([], config);
 
   assert.ok(callOrder.includes('computeThresholds'), 'should call computeThresholds');
   assert.ok(callOrder.includes('getPositionData'), 'should call getPositionData');
@@ -381,7 +290,7 @@ if (await test('execute updates position from action result', async () => {
   });
 
   const config = createMockConfig();
-  const result = await executor.execute([], config, false);
+  const result = await executor.execute([], config);
 
   assert.strictEqual(result.position, Position.TOKEN0_FULLY_LEVERAGED);
   assert.strictEqual(executor.getPositionState(), Position.TOKEN0_FULLY_LEVERAGED);
@@ -408,7 +317,7 @@ if (await test('execute returns signal and action in result', async () => {
   });
 
   const config = createMockConfig();
-  const result = await executor.execute([], config, false);
+  const result = await executor.execute([], config);
 
   assert.strictEqual(result.signal, Signal.TOKEN1_BUY);
   assert.strictEqual(result.action, Action.LONG_TOKEN1);
@@ -426,7 +335,7 @@ if (await test('execute throws when thresholds cannot be computed', async () => 
   const config = createMockConfig();
 
   try {
-    await executor.execute([], config, false);
+    await executor.execute([], config);
     assert.fail('should have thrown');
   } catch (err) {
     assert.ok(err.message.includes('Unable to compute thresholds'));
@@ -486,12 +395,10 @@ if (await test('invalidateCaches() calls lower-level invalidation methods', asyn
 if (await test('reset() only clears SignalExecutor state (not lower caches)', async () => {
   const executor = createSignalExecutor();
   executor.position = Position.TOKEN0;
-  executor.entryRatio = 1.05;
 
   executor.reset();
 
   assert.strictEqual(executor.position, null);
-  assert.strictEqual(executor.entryRatio, null);
 })) passed++; else failed++;
 
 if (await test('signal is determined before position check', async () => {
@@ -530,7 +437,7 @@ if (await test('signal is determined before position check', async () => {
   };
 
   const config = createMockConfig();
-  await executor.execute([], config, false);
+  await executor.execute([], config);
 
   // Signal should be determined BEFORE position check
   const signalIndex = callOrder.indexOf('determineSignal');
@@ -671,7 +578,7 @@ if (await test('getThresholdInfo returns thresholds and signal for non-Lido pair
 
   const config = { highPercentile: 95, lowPercentile: 5 };
   const cleanData = [{ lastMidPrice: 1.0 }];
-  const result = executor.getThresholdInfo(cleanData, config, false);
+  const result = executor.getThresholdInfo(cleanData, config);
 
   assert.ok(result !== null, 'should return a result');
   assert.strictEqual(result.thresholds.mu, 1.0);
@@ -682,84 +589,6 @@ if (await test('getThresholdInfo returns thresholds and signal for non-Lido pair
   assert.ok(typeof result.relativePosition === 'number', 'relativePosition should be a number');
   // Non-Lido: meanMidPrice = mu directly
   assert.strictEqual(result.meanMidPrice, 1.0);
-})) passed++; else failed++;
-
-if (await test('getThresholdInfo converts ratio to price in Lido mode', async () => {
-  const mockMeanStrategy = {
-    computeThresholds: () => ({
-      mu: 0.95,
-      thresholdHigh: 0.96,
-      thresholdLow: 0.94,
-      currentValue: 0.955,
-      currentValuePercentile: 75,
-      lastMidPrice: 1.05,
-    }),
-  };
-  const executor = new SignalExecutor({
-    stateMachine: new PositionStateMachine(),
-    meanStrategy: mockMeanStrategy,
-  });
-
-  const cleanData = [{ lidoPrice: 1.10 }];
-  const config = { highPercentile: 95, lowPercentile: 5 };
-  const result = executor.getThresholdInfo(cleanData, config, true);
-
-  assert.ok(result !== null);
-  // Normal Lido: meanMidPrice = mu * lidoPrice = 0.95 * 1.10 = 1.045
-  const expected = 0.95 * 1.10;
-  assert.ok(Math.abs(result.meanMidPrice - expected) < 1e-10,
-    `Expected meanMidPrice ~${expected}, got ${result.meanMidPrice}`);
-})) passed++; else failed++;
-
-if (await test('getThresholdInfo converts ratio to price in Lido inverted mode', async () => {
-  const mockMeanStrategy = {
-    computeThresholds: () => ({
-      mu: 0.95,
-      thresholdHigh: 0.96,
-      thresholdLow: 0.94,
-      currentValue: 0.955,
-      currentValuePercentile: 75,
-      lastMidPrice: 1.05,
-    }),
-  };
-  const executor = new SignalExecutor({
-    stateMachine: new PositionStateMachine(),
-    meanStrategy: mockMeanStrategy,
-  });
-
-  const cleanData = [{ lidoPrice: 1.10 }];
-  const config = { highPercentile: 95, lowPercentile: 5, lidoInvert: true };
-  const result = executor.getThresholdInfo(cleanData, config, true);
-
-  assert.ok(result !== null);
-  // Inverted: meanMidPrice = mu / lidoPrice = 0.95 / 1.10
-  const expected = 0.95 / 1.10;
-  assert.ok(Math.abs(result.meanMidPrice - expected) < 1e-10,
-    `Expected meanMidPrice ~${expected}, got ${result.meanMidPrice}`);
-})) passed++; else failed++;
-
-if (await test('getThresholdInfo returns null meanMidPrice when Lido price missing', async () => {
-  const mockMeanStrategy = {
-    computeThresholds: () => ({
-      mu: 0.95,
-      thresholdHigh: 0.96,
-      thresholdLow: 0.94,
-      currentValue: 0.955,
-      currentValuePercentile: 75,
-      lastMidPrice: 1.05,
-    }),
-  };
-  const executor = new SignalExecutor({
-    stateMachine: new PositionStateMachine(),
-    meanStrategy: mockMeanStrategy,
-  });
-
-  const cleanData = [{ lidoPrice: 0 }]; // Invalid
-  const config = { highPercentile: 95, lowPercentile: 5 };
-  const result = executor.getThresholdInfo(cleanData, config, true);
-
-  assert.ok(result !== null);
-  assert.strictEqual(result.meanMidPrice, null, 'meanMidPrice should be null when Lido price is invalid');
 })) passed++; else failed++;
 
 if (await test('getThresholdInfo returns null for insufficient data', async () => {
@@ -777,7 +606,7 @@ if (await test('getThresholdInfo returns null for insufficient data', async () =
     meanStrategy: mockMeanStrategy,
   });
 
-  const result = executor.getThresholdInfo([], {}, false);
+  const result = executor.getThresholdInfo([], {});
   assert.strictEqual(result, null, 'should return null when mu is null');
 })) passed++; else failed++;
 

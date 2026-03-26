@@ -4,7 +4,7 @@
  * Encapsulates the complete signal execution flow for mean reversion trading.
  * This class provides:
  *
- * 1. Per-instance state (position, entryRatio) - no global mutable state
+ * 1. Per-instance state (position) - no global mutable state
  * 2. Dependency injection for testability
  * 3. Clear separation of concerns via private methods
  * 4. Pluggable strategies and action handlers
@@ -30,7 +30,7 @@ import { logTrade, logMilestone, logStructured } from './logger.js';
 import { PositionStateMachine } from './positionStateMachine.js';
 import { ArithmeticMeanStrategy } from './strategies/mean/ArithmeticMeanStrategy.js';
 import { actionRegistry as defaultActionRegistry } from './actions/index.js';
-import { Action } from './constants.js';
+import { Action, Signal } from './constants.js';
 import { fetchPosition, fetchChainlinkEthUsd } from './utils.js';
 import { applyPriorityFeeFloor } from '../config/gas.js';
 
@@ -48,7 +48,6 @@ export class SignalExecutor {
 
     // Per-instance state (not global)
     this.position = null;
-    this.entryRatio = null;
   }
 
   /**
@@ -63,14 +62,15 @@ export class SignalExecutor {
    *
    * @param {Array<Object>} cleanData - Bin-aligned merged data
    * @param {Object} config - Runtime configuration
-   * @param {boolean} [requireLido=false] - Whether to use Lido ratio mode
    * @param {Object} [options={}] - Additional options
    * @param {boolean} [options.dryRun=false] - If true, compute signals but skip execution
    * @param {string} [options.forcedSignal] - If provided, bypass signal calculation and use this signal (for testing)
    * @returns {Promise<{position: string, action: string, signal: string, thresholds?: Object}>}
    */
-  async execute(cleanData, config, requireLido = false, options = {}) {
+  async execute(cleanData, config, options = {}) {
     const { dryRun = false, forcedSignal } = options;
+    const detrend = config.detrendSymbols ?? null;
+    const requireDetrend = !!(detrend?.token0 || detrend?.token1);
 
     // Track successful tx hashes - defined outside try for access in catch block
     // Handlers push to this array when txs succeed
@@ -80,14 +80,14 @@ export class SignalExecutor {
     try {
       // Step 1: Compute thresholds from price data (no position needed)
       logMilestone('COMPUTE_THRESHOLDS_START');
-      const thresholds = this._computeThresholds(cleanData, config, requireLido);
+      const thresholds = this._computeThresholds(cleanData, config, detrend);
       logMilestone('COMPUTE_THRESHOLDS_END');
       if (!thresholds) {
         throw new Error('[SignalExecutor] Unable to compute thresholds');
       }
 
       // Step 2: Prepare mean price for targetBps mode
-      this._prepareMeanPrice(thresholds, cleanData, config, requireLido);
+      this._prepareMeanPrice(thresholds, cleanData, config, detrend);
 
       // Step 3: Determine signal (no position data needed - only thresholds)
       // Allow forcedSignal to bypass calculation for testing
@@ -156,7 +156,6 @@ export class SignalExecutor {
           thresholds,
           positionData,
           config,
-          requireLido,
           successfulTxHashes
         );
         // Refresh position after successful action
@@ -292,14 +291,13 @@ export class SignalExecutor {
    * Compute thresholds and current value from clean data.
    * @private
    */
-  _computeThresholds(cleanData, config, requireLido) {
+  _computeThresholds(cleanData, config, detrend = null) {
     const { highPercentile, lowPercentile, thresholdMethod, signalBps } = config;
 
     const result = this.meanStrategy.computeThresholds(cleanData, {
       highPct: highPercentile,
       lowPct: lowPercentile,
-      requireLido,
-      lidoInvert: config.lidoInvert ?? false,
+      detrend,
       thresholdMethod,
       signalBps,
     });
@@ -312,7 +310,8 @@ export class SignalExecutor {
     const lastRecord = cleanData[cleanData.length - 1];
     result.lastBlockNumber = lastRecord?.blockNumber ?? null;
 
-    const dataType = requireLido ? 'price ratio' : 'mid price';
+    const requireDetrend = !!(detrend?.token0 || detrend?.token1);
+    const dataType = requireDetrend ? 'detrended ratio' : 'mid price';
     console.log(`[SignalExecutor] current ${dataType}=${result.currentValue.toFixed(6)}, pct=${result.currentValuePercentile?.toFixed(2) ?? 'N/A'}%`);
 
     return result;
@@ -321,7 +320,7 @@ export class SignalExecutor {
   /**
    * Prepare mean price from thresholds.
    *
-   * In Lido mode, thresholds.mu is a ratio (lastMidPrice / lidoPrice), not an actual price.
+   * In detrend mode, thresholds.mu is a ratio (midPrice * rate1 / rate0), not an actual price.
    * This method converts the ratio back to an actual price for downstream use.
    *
    * Why this conversion matters:
@@ -336,53 +335,39 @@ export class SignalExecutor {
    *
    * @private
    */
-  _prepareMeanPrice(thresholds, cleanData, config, requireLido) {
+  _prepareMeanPrice(thresholds, cleanData, config, detrend = null) {
     const isTargetBps = config.slippageMethod === 'targetBps';
+    const requireDetrend = !!(detrend?.token0 || detrend?.token1);
 
-    if (requireLido) {
-      // In Lido mode, mu is the mean ratio - convert to mean uniswap price
-      const currentLidoPrice = this._getCurrentLidoPrice(cleanData);
+    if (requireDetrend) {
+      // Generic detrend mode: mu is detrendedValue = midPrice * rate1 / rate0
+      // Reverse: meanPrice = mu * rate0 / rate1
+      const lastRec = cleanData[cleanData.length - 1];
+      const rate0 = lastRec?.rate0 ?? 1;
+      const rate1 = lastRec?.rate1 ?? 1;
 
-      if (!currentLidoPrice || currentLidoPrice <= 0) {
+      if (rate0 <= 0 || rate1 <= 0) {
         if (isTargetBps) {
-          throw new Error('[SignalExecutor] Current Lido price not available for targetBps mode');
+          throw new Error('[SignalExecutor] Current exchange rate not available for targetBps mode');
         }
-        // For non-targetBps modes, missing Lido price is not fatal - just skip meanPrice
-        console.log('[SignalExecutor] Lido price not available, skipping meanPrice calculation');
+        console.log('[SignalExecutor] Exchange rate not available, skipping meanPrice calculation');
         return;
       }
 
-      // mu is mean ratio — convert back to mean uniswap price.
-      // Normal: ratio = midPrice / lidoPrice → meanPrice = mu * lidoPrice
-      // Inverted (wstETH is token0): ratio = midPrice * lidoPrice → meanPrice = mu / lidoPrice
-      config.meanPrice = config.lidoInvert
-        ? thresholds.mu / currentLidoPrice
-        : thresholds.mu * currentLidoPrice;
-      config.currentLidoPrice = currentLidoPrice;
+      config.meanPrice = thresholds.mu * rate0 / rate1;
 
-      const modeLabel = isTargetBps ? 'targetBps' : config.slippageMethod || 'adaptive';
+      const modeLabel = isTargetBps ? 'targetBps' : config.slippageMethod ?? 'adaptive';
       console.log(
-        `[SignalExecutor] ${modeLabel} Lido mode: mean ratio=${thresholds.mu.toFixed(6)}, ` +
-        `lido price=${currentLidoPrice.toFixed(6)}, mean uniswap price=${config.meanPrice.toFixed(6)}`
+        `[SignalExecutor] ${modeLabel} detrend mode: mean ratio=${thresholds.mu.toFixed(6)}, ` +
+        `rate0=${rate0.toFixed(6)}, rate1=${rate1.toFixed(6)}, mean price=${config.meanPrice.toFixed(6)}`
       );
     } else {
-      // Non-Lido mode: mu is already the mean uniswap price
+      // No detrending: mu is already the mean uniswap price
       config.meanPrice = thresholds.mu;
 
-      const modeLabel = isTargetBps ? 'targetBps' : config.slippageMethod || 'adaptive';
+      const modeLabel = isTargetBps ? 'targetBps' : config.slippageMethod ?? 'adaptive';
       console.log(`[SignalExecutor] ${modeLabel} mode: mean uniswap price=${config.meanPrice.toFixed(6)}`);
     }
-  }
-
-  /**
-   * Extract current Lido price from clean data.
-   * @private
-   */
-  _getCurrentLidoPrice(cleanData) {
-    if (!cleanData || cleanData.length === 0) {
-      return null;
-    }
-    return cleanData[cleanData.length - 1]?.lidoPrice;
   }
 
   /**
@@ -457,6 +442,19 @@ export class SignalExecutor {
       context.marketToUnwind = lendingProviderManager.selectMarketToUnwind(walletPosition);
     }
 
+    // Filter BUY signals for disallowed borrow directions.
+    // borrowDirection='token0' means we can borrow token0 (but NOT token1).
+    //   TOKEN0_BUY → LONG_TOKEN0 → borrows token1 → BLOCKED (token1 borrow unavailable)
+    //   TOKEN1_BUY → LONG_TOKEN1 → borrows token0 → ALLOWED
+    // Mean revert signals always pass through (needed to close positions + error recovery).
+    const borrowDir = config.borrowDirection ?? 'both';
+    if (borrowDir === 'token0' && signal === Signal.TOKEN0_BUY) {
+      return { position, action: Action.NO_ACTION, token0TargetLTV, token1TargetLTV };
+    }
+    if (borrowDir === 'token1' && signal === Signal.TOKEN1_BUY) {
+      return { position, action: Action.NO_ACTION, token0TargetLTV, token1TargetLTV };
+    }
+
     // Determine action
     const action = this.stateMachine.determineAction(position, signal, context);
 
@@ -470,23 +468,32 @@ export class SignalExecutor {
    * @param {Object} thresholds - Computed thresholds
    * @param {Object} positionData - Current position data
    * @param {Object} config - Execution config
-   * @param {boolean} requireLido - Whether Lido mode is enabled
    * @param {Array<string>} successfulTxHashes - Mutable array to track successful tx hashes
    */
-  async _executeAction(transition, thresholds, positionData, config, requireLido, successfulTxHashes) {
+  async _executeAction(transition, thresholds, positionData, config, successfulTxHashes) {
     const { tokenService, signer, lendingProviderManager, chain, approveToken } = config;
     const { action, signal, token0TargetLTV, token1TargetLTV } = transition;
 
     // Mark execution start for cycle profiling
     logMilestone('EXECUTION_START', { action });
 
-    // Pre-fetch gas data in parallel with quote fetching (fires one RPC: getFeeData)
-    // gasFetchPromise → used by handlers for tx fee overrides AND gas price for quote ranking
-    // nativeTokenPriceUsdPromise → Chainlink ETH/USD, only fired when quoteNetGas=true
+    // Refresh position caches before trade execution.
+    // Position data from signal detection (line 116) may be stale (cached from startup or last trade).
+    // Action handlers read from provider caches (not the positionData param), so refreshing
+    // caches here ensures handlers get fresh amounts (collateral, debt, asset balances).
+    // invalidateAllCaches also invalidates tokenService internally.
+    // Skip nonce invalidation — nonce is still valid before the first TX of this cycle.
+    lendingProviderManager.invalidateAllCaches();
+    const positionRefreshPromise = this.getPositionData(config);
+
+    // Pre-fetch gas data in parallel with position refresh + quote fetching (~0ms overhead)
     const gasFetchPromise = applyPriorityFeeFloor(signer.provider.getFeeData(), chain);
     const nativeTokenPriceUsdPromise = config.quoteNetGas
       ? fetchChainlinkEthUsd(signer.provider, chain)
       : null;
+
+    // Await fresh position before building action context
+    await positionRefreshPromise;
 
     // Track first tx for profiling
     let firstTxLogged = false;
@@ -500,7 +507,6 @@ export class SignalExecutor {
       approveToken,
       signalPrice: thresholds.lastMidPrice,
       signal,
-      requireLido,
       cfg: config,
 
       // Mutable array to track successful transaction hashes
@@ -553,29 +559,12 @@ export class SignalExecutor {
   }
 
   /**
-   * Get entry ratio (for Lido mode).
-   * @returns {number|null}
-   */
-  getEntryRatio() {
-    return this.entryRatio;
-  }
-
-  /**
-   * Set entry ratio (called by action handlers on position entry).
-   * @param {number} ratio
-   */
-  setEntryRatio(ratio) {
-    this.entryRatio = ratio;
-  }
-
-  /**
    * Reset state (useful for testing or position closure).
    * Note: This only resets SignalExecutor state. Lower-level caches
    * (TokenService, providers) are managed separately.
    */
   reset() {
     this.position = null;
-    this.entryRatio = null;
   }
 
   /**
@@ -585,17 +574,17 @@ export class SignalExecutor {
    *
    * @param {Array<Object>} cleanData - Bin-aligned merged data
    * @param {Object} config - Configuration object (thresholdMethod must be 'bps')
-   * @param {boolean} requireLido - Whether Lido data is required
    * @param {number[]} bpsArray - Array of signalBps values
    * @returns {Array<Object|null>} Array of threshold info objects (same shape as getThresholdInfo)
    */
-  getThresholdInfoBatch(cleanData, config, requireLido, bpsArray) {
+  getThresholdInfoBatch(cleanData, config, bpsArray) {
+    const detrend = config.detrendSymbols ?? null;
+    const requireDetrend = !!(detrend?.token0 || detrend?.token1);
     try {
       const params = {
         highPct: config.highPercentile,
         lowPct: config.lowPercentile,
-        requireLido,
-        lidoInvert: config.lidoInvert ?? false,
+        detrend,
         thresholdMethod: config.thresholdMethod ?? 'bps',
       };
 
@@ -603,12 +592,12 @@ export class SignalExecutor {
 
       // Compute meanMidPrice once (independent of bps)
       let meanMidPrice = batchResults[0]?.mu ?? null;
-      if (requireLido && meanMidPrice != null) {
-        const currentLidoPrice = this._getCurrentLidoPrice(cleanData);
-        if (Number.isFinite(currentLidoPrice) && currentLidoPrice > 0) {
-          meanMidPrice = config.lidoInvert
-            ? meanMidPrice / currentLidoPrice
-            : meanMidPrice * currentLidoPrice;
+      if (requireDetrend && meanMidPrice != null) {
+        const lastRec = cleanData[cleanData.length - 1];
+        const rate0 = lastRec?.rate0 ?? 1;
+        const rate1 = lastRec?.rate1 ?? 1;
+        if (rate0 > 0 && rate1 > 0) {
+          meanMidPrice = meanMidPrice * rate0 / rate1;
         } else {
           meanMidPrice = null;
         }
@@ -663,12 +652,13 @@ export class SignalExecutor {
    *
    * @param {Array<Object>} cleanData - Bin-aligned merged data
    * @param {Object} config - Configuration object
-   * @param {boolean} [requireLido=false] - Whether Lido data is required
    * @returns {{thresholds: Object, computedSignal: string, currentValue: number, percentile: number}|null}
    */
-  getThresholdInfo(cleanData, config, requireLido = false) {
+  getThresholdInfo(cleanData, config) {
+    const detrend = config.detrendSymbols ?? null;
+    const requireDetrend = !!(detrend?.token0 || detrend?.token1);
     try {
-      const thresholds = this._computeThresholds(cleanData, config, requireLido);
+      const thresholds = this._computeThresholds(cleanData, config, detrend);
       if (!thresholds) {
         return null;
       }
@@ -693,18 +683,16 @@ export class SignalExecutor {
         relativePosition = rangeLow > 0 ? (distanceFromMean / rangeLow) * 100 : 0;
       }
 
-      // Compute mean mid price (handles Lido ratio → actual price conversion)
-      // In Lido mode, mu is a ratio (midPrice/lidoPrice) — convert to actual Uniswap price.
-      // In non-Lido mode, mu is already the mean mid price.
+      // Compute mean mid price (handles ratio → actual price conversion)
       let meanMidPrice = thresholds.mu;
-      if (requireLido) {
-        const currentLidoPrice = this._getCurrentLidoPrice(cleanData);
-        if (Number.isFinite(currentLidoPrice) && currentLidoPrice > 0) {
-          meanMidPrice = config.lidoInvert
-            ? thresholds.mu / currentLidoPrice
-            : thresholds.mu * currentLidoPrice;
+      if (requireDetrend) {
+        const lastRec = cleanData[cleanData.length - 1];
+        const rate0 = lastRec?.rate0 ?? 1;
+        const rate1 = lastRec?.rate1 ?? 1;
+        if (rate0 > 0 && rate1 > 0) {
+          meanMidPrice = thresholds.mu * rate0 / rate1;
         } else {
-          meanMidPrice = null; // mu is a ratio — not usable as a price without lidoPrice
+          meanMidPrice = null;
         }
       }
 
@@ -716,7 +704,7 @@ export class SignalExecutor {
           thresholdLow: thresholds.thresholdLow,
           lastMidPrice: thresholds.lastMidPrice,
         },
-        meanMidPrice, // mean in actual Uniswap price space (Lido-adjusted if applicable)
+        meanMidPrice, // mean in actual Uniswap price space (detrend-adjusted if applicable)
         currentValue: thresholds.currentValue,
         currentValuePercentile: thresholds.currentValuePercentile,
         computedSignal,

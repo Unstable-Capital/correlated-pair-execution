@@ -37,11 +37,15 @@ export const ALL_CONFIG_KEYS = [
   'dcQuoteBlocksDefault','dcQuoteBlocksOverrides',
   'dcSamplePeriodMinutes',
   'flashLoanExecutorAddress',
-  'quoteIpIndices'
+  'quoteIpIndices',
+  'dex','detrend','borrowDirection'
 ];
 
 // Valid flash loan options
 export const VALID_FLASH_LOAN_OPTIONS = ['token0', 'token1', 'both', 'none'];
+
+// Valid borrow direction options (which lending directions are expected/allowed)
+export const VALID_BORROW_DIRECTION_OPTIONS = ['token0', 'token1', 'both'];
 
 // Valid slippage method options (for swap execution)
 export const VALID_SLIPPAGE_METHODS = ['adaptive', 'targetBps'];
@@ -54,6 +58,9 @@ export const VALID_STRATEGY_TYPES = ['minuteBin', 'blockLastPrice'];
 
 // Valid mode options
 export const VALID_MODES = ['trade', 'dataCollection'];
+
+// Valid DEX options
+export const VALID_DEX_TYPES = ['uniswap-v3', 'curve', 'fluid-dex', 'aerodrome-slipstream', 'pancakeswap-v3'];
 
 // Valid run type options (run-level, not per-pair)
 export const VALID_RUN_TYPES = ['test', 'dc', 'live'];
@@ -631,6 +638,33 @@ function csvToConfig(config, csvPath) {
     } else {
       config.quoteIpIndices.push([]);
     }
+
+    // Parse dex (optional - defaults to 'uniswap-v3')
+    const dexCol = colIdx['dex'];
+    if (dexCol !== undefined && dexCol !== -1) {
+      const raw = r[dexCol]?.trim()?.toLowerCase();
+      config.dex.push(raw || 'uniswap-v3');
+    } else {
+      config.dex.push('uniswap-v3');
+    }
+
+    // Parse detrend (optional - comma-separated yield token symbols, e.g., 'wstETH' or 'wstETH,rsETH')
+    const detrendCol = colIdx['detrend'];
+    if (detrendCol !== undefined && detrendCol !== -1) {
+      const raw = r[detrendCol]?.trim();
+      config.detrend.push(raw || '');
+    } else {
+      config.detrend.push('');
+    }
+
+    // Parse borrowDirection (optional - defaults to 'both')
+    const borrowDirCol = colIdx['borrowDirection'];
+    if (borrowDirCol !== undefined && borrowDirCol !== -1) {
+      const raw = r[borrowDirCol]?.trim()?.toLowerCase();
+      config.borrowDirection.push(raw || 'both');
+    } else {
+      config.borrowDirection.push('both');
+    }
   }
 }
 
@@ -689,6 +723,9 @@ export function parseConfig() {
     dcSamplePeriodMinutes: [],
     flashLoanExecutorAddress: [],
     quoteIpIndices: [],
+    dex: [],       // DEX type: 'uniswap-v3' (default), 'curve', 'fluid-dex'
+    detrend: [],   // Yield-token detrending: comma-separated symbols (e.g., 'wstETH' or 'wstETH,rsETH')
+    borrowDirection: [], // Which borrow directions are expected: 'token0', 'token1', 'both' (default)
     // read config from CSV file (global)
     configCsv: false,
     configCsvPath: 'config.csv',
@@ -696,6 +733,10 @@ export function parseConfig() {
     runType: 'test',
     // command file for automated test runs (global)
     commandFile: null,
+    // command file filters (global, optional)
+    testChain: null,        // filter commands to this chain only
+    testWalletIndex: null,  // filter commands to this wallet index only
+    testPairIndices: null,  // filter commands to these CSV pair indices only (array of numbers)
     // skip DC state resume (global, not per-pair)
     dcNoResume: false,
     // resume into latest_<runType> folder instead of creating new one
@@ -865,6 +906,29 @@ export function parseConfig() {
           config.commandFile = v;
         }
         break;
+      case '--command-chain':
+        config.testChain = args[++i];
+        break;
+      case '--command-wallet': {
+        const walletIdx = parseInt(args[++i], 10);
+        if (!Number.isFinite(walletIdx) || walletIdx < 0) {
+          console.error(`Invalid --command-wallet value: ${args[i]}`);
+          process.exit(1);
+        }
+        config.testWalletIndex = walletIdx;
+        break;
+      }
+      case '--command-pairs': {
+        // Comma-separated CSV pair indices, e.g., "0,2,4" or single "12"
+        const raw = args[++i];
+        const indices = raw.split(',').map(s => parseInt(s.trim(), 10));
+        if (indices.some(n => !Number.isFinite(n) || n < 0)) {
+          console.error(`Invalid --command-pairs value: ${raw} (must be comma-separated non-negative integers)`);
+          process.exit(1);
+        }
+        config.testPairIndices = new Set(indices);
+        break;
+      }
       case '--dc-no-resume':
         config.dcNoResume = true;
         break;
@@ -906,6 +970,9 @@ Options:
   --manual-signal <true|false>                  Start in manual signal mode (repeat per pair, default: false)
   --run-type <test|dc|live>     Run type; appended to folder name, creates latest_<type> symlink (default: test)
   --command-file <path>        JSON file with commands to execute automatically (exits when done)
+  --command-chain <chain>      Filter command file to pairs on this chain only
+  --command-wallet <index>     Filter command file to pairs with this wallet index only
+  --command-pairs <indices>    Filter command file to these CSV pair indices only (comma-separated, e.g., "0,2,4")
   --resume                     Resume into latest_<runType> folder instead of creating a new one
   --dc-no-resume               Start DC pairs fresh, ignoring any saved state
   --config-csv [path]          Read pairs from CSV (default: ./config.csv); no other args allowed
@@ -1009,6 +1076,19 @@ Examples:
   while (config.dcQuoteBlocksOverrides.length < commonLength) { config.dcQuoteBlocksOverrides.push(null); }
   while (config.dcSamplePeriodMinutes.length < commonLength) { config.dcSamplePeriodMinutes.push(30); }
   while (config.quoteIpIndices.length < commonLength) { config.quoteIpIndices.push([]); }
+  while (config.dex.length < commonLength) { config.dex.push('uniswap-v3'); }
+  while (config.detrend.length < commonLength) { config.detrend.push(''); }
+  while (config.borrowDirection.length < commonLength) { config.borrowDirection.push('both'); }
+
+  // Backward compat: auto-map requireLido=true to detrend='wstETH' when detrend is empty
+  for (let i = 0; i < commonLength; i++) {
+    if (config.requireLido[i] && !config.detrend[i]) {
+      config.detrend[i] = 'wstETH';
+    }
+    if (config.requireLido[i]) {
+      console.warn('[Config] Warning: requireLido is deprecated for pair ' + (i + 1) + ' — use detrend=wstETH instead');
+    }
+  }
 
   // Validate optional enum/boolean types
   ensureAll(config.thresholdMethod, v => VALID_THRESHOLD_METHODS.includes(v), 'Error: threshold-method must be percentile/bps');
@@ -1017,6 +1097,8 @@ Examples:
   ensureAll(config.manualSignal, v => typeof v === 'boolean', 'Error: manual-signal must be true/false');
   ensureAll(config.skipOutlierRemoval, v => typeof v === 'boolean', 'Error: skip-outlier-removal must be true/false');
   ensureAll(config.mode, v => VALID_MODES.includes(v), 'Error: mode must be trade/dataCollection');
+  ensureAll(config.dex, v => VALID_DEX_TYPES.includes(v), `Error: dex must be one of: ${VALID_DEX_TYPES.join(', ')}`);
+  ensureAll(config.borrowDirection, v => VALID_BORROW_DIRECTION_OPTIONS.includes(v), `Error: borrowDirection must be one of: ${VALID_BORROW_DIRECTION_OPTIONS.join(', ')}`);
 
   // Per-pair enforcement of conditionally-required params and warnings for unused params
   for (let i = 0; i < commonLength; i++) {
@@ -1130,9 +1212,9 @@ Examples:
     // All pairs on the same chain share one chainWss (same blockTimestampCache, structuredLoggers)
     config.wsBlockSubscriptions[i] = chainWss;
 
-    // Swap subscription: addSwapPool is idempotent (deduplicates by pool address)
-    const poolAddress = config.poolAddress[i];
-    config.swapSubscriptions[i] = chainWss.addSwapPool(poolAddress);
+    // Swap subscriptions are all deferred to pairInitializer/initializeDCPair
+    // (adapter creation needs token decimals from TokenService for non-Uniswap pools,
+    // and we keep it consistent by deferring all DEX types to the same stage)
   }
 
   // Validate wallet index
