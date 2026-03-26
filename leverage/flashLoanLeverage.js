@@ -956,12 +956,13 @@ export async function flashLoanWithdrawAndLeverage({
   const executor = new FlashLoanExecutor(flashLoanExecutorAddress, signingWallet);
   const morphoMarketParams = protocolType === 'morpho' ? getMorphoMarketParams(lendingProviderManager, debtSlot) : null;
 
-  // Use cached supply balance from position data (no extra RPC calls)
-  // The actual withdrawn amount may be slightly higher due to interest accrual (X' >= X)
-  // Any dust will be swept back to the user at the end of the operation
+  // Use raw wei supply balance from position data — avoids float precision loss.
+  // CodeStandard Rule 5: use assetWei (BigInt string) for contract calls, not asset (float).
+  // The actual withdrawn amount may differ slightly due to ERC4626 fee accrual between
+  // cache read and on-chain execution. Any dust is swept back by _sweepRemainingTokens.
+  const expectedWithdrawAmount = position[supplySlot]?.assetWei ?? '0';
   const supplyDecimals = tokenService.getDecimals(supplySlot);
-  const expectedWithdrawAmount = ethers.parseUnits(supplyAssetValue.toFixed(supplyDecimals), supplyDecimals).toString();
-  console.log(`[FlashLoan WithdrawAndLeverage] Expected withdraw (cached): ${supplyAssetValue.toFixed(6)}`);
+  console.log(`[FlashLoan WithdrawAndLeverage] Expected withdraw: ${ethers.formatUnits(expectedWithdrawAmount, supplyDecimals)} (wei: ${expectedWithdrawAmount})`);
 
   // Get wallet contributions (already cached)
   const walletDebtContribution = walletPosition[debtSlot]?.walletWei || '0';

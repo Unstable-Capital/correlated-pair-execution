@@ -694,6 +694,10 @@ export async function loadMorphoVaults(assetAddress, chain) {
             totalAssets
             totalSupply
           }
+          liquidity {
+            underlying
+            usd
+          }
         }
       }
     }
@@ -755,10 +759,11 @@ export async function loadMorphoVaults(assetAddress, chain) {
         continue;
       }
 
+      const liquidityUsd = Number(vault.liquidity?.usd ?? 0);
       console.log(
         `[${context}] Keeping vault ${symbol} with total assets USD: ${totalAssetsUsd.toFixed(
           2
-        )}`
+        )}, liquidity USD: ${Number.isFinite(liquidityUsd) ? liquidityUsd.toFixed(2) : 'N/A'}`
       );
 
       filteredVaults.push({
@@ -784,6 +789,7 @@ export async function loadMorphoVaults(assetAddress, chain) {
           totalAssets: formatBig(vault.state.totalAssets),
           totalSupply: formatBig(vault.state.totalSupply),
         },
+        liquidity: vault.liquidity ?? null,
       });
     }
 
@@ -1067,6 +1073,10 @@ export async function loadMorphoVaultById(vaultAddress, chain) {
           pendingTimelock
           timelock
           skimRecipient
+        }
+        liquidity {
+          underlying
+          usd
         }
       }
     }

@@ -399,9 +399,8 @@ export class LendingProviderManager extends ILendingProviderManager {
       [this.bestMarkets?.bestEarning?.token1?.id, MarketRole.TOKEN1_EARNING],
     ].filter(([id]) => Boolean(id)); // Destructure to the first element and filter to non-null
 
-    if (entries.length !== 0 && entries.length !== 4) {
-      throw new Error("[Lending Provider] Incomplete best markets id");
-    }
+    // Allow incomplete entries — single-direction borrow mode produces 3 entries
+    // (1 borrow + 2 earning), and missing markets produce fewer.
 
     const map = {};
     for (const [id, role] of entries) {
@@ -733,6 +732,11 @@ export class LendingProviderManager extends ILendingProviderManager {
           console.log(`[Borrow Provider] Skipping Morpho provider ${provider.id} - collateral ${provider.collateralSlot} doesn't match required ${collateralToken}`);
           continue; // Morpho markets are one sided - collateral must match
         }
+        // Skip Aave markets where borrowing is disabled for the borrow token
+        if (provider.tokenData?.[borrowToken]?.borrowingEnabled === false) {
+          console.log(`[Borrow Provider] Skipping ${provider.id} for borrowing ${borrowToken} — borrowing disabled on Aave`);
+          continue;
+        }
 
         const targetLtv = provider.getTargetLtv(collateralToken);
         const tradingLtv = provider.getTradingLtv(collateralToken);
@@ -765,9 +769,8 @@ export class LendingProviderManager extends ILendingProviderManager {
       }
 
       if (!candidates.length) {
-        throw new Error(
-          `[Borrow Provider] No pools left after liquidity filtering for borrowing ${borrowToken}`
-        );
+        console.warn(`[Borrow Provider] No pools available for borrowing ${borrowToken} — direction will be unavailable`);
+        continue;
       }
 
       candidates.forEach((c) => {
@@ -813,11 +816,14 @@ export class LendingProviderManager extends ILendingProviderManager {
         const isAave = provider instanceof AaveProvider;
         const isMorphoVault = provider instanceof MorphoEarningProvider;
         if (!isAave && !isMorphoVault) continue;
+        if (isMorphoVault) {
+          console.log(`[Earning Debug] Morpho provider entering loop: id=${provider.id}, assetSlot=${provider.assetSlot}, tokenKey=${tokenKey}, matches=${provider.assetSlot === tokenKey}`);
+        }
 
-        let tvlToken = null;
+        let tvlToken = null; // For Aave: total supply. For Morpho: withdrawable liquidity.
         let apy = null;
 
-        // Step 1: Fetch TVL and APY from all providers
+        // Step 1: Fetch TVL/liquidity and APY from all providers
         if (isAave) {
           const tokenInfo = provider.tokenData?.[tokenKey];
           if (!tokenInfo) {
@@ -833,16 +839,30 @@ export class LendingProviderManager extends ILendingProviderManager {
           const vault = provider.vault || {};
           const state = vault.state || {};
           const decimals = Number(vault.asset?.decimals ?? 18);
-          const rawTotalAssets = state.totalAssets ?? "0";
-          try {
-            tvlToken = Number(ethers.formatUnits(BigInt(rawTotalAssets), decimals));
-          } catch {
-            tvlToken = null;
+          // Use API liquidity (withdrawable amount) instead of totalAssets.
+          // totalAssets includes lent-out funds that can't be withdrawn.
+          const rawLiquidity = vault.liquidity?.underlying;
+          if (rawLiquidity != null) {
+            try {
+              tvlToken = Number(ethers.formatUnits(BigInt(rawLiquidity), decimals));
+            } catch {
+              tvlToken = null;
+            }
+          } else {
+            // Fallback to totalAssets if API liquidity unavailable
+            const rawTotalAssets = state.totalAssets ?? "0";
+            try {
+              tvlToken = Number(ethers.formatUnits(BigInt(rawTotalAssets), decimals));
+            } catch {
+              tvlToken = null;
+            }
+            console.warn(`[Earning] Morpho vault ${provider.id}: liquidity.underlying unavailable, falling back to totalAssets`);
           }
           apy = Number(
             state.weeklyNetApy ??
               0
           );
+          console.log(`[Earning Debug] Morpho vault state for ${provider.id}: totalAssets=${state.totalAssets}, liquidity=${rawLiquidity}, liquidityUsd=${vault.liquidity?.usd}, weeklyNetApy=${state.weeklyNetApy}, computed tvlToken=${tvlToken}, computed apy=${apy}`);
         }
 
         if (!Number.isFinite(tvlToken)) {
@@ -860,29 +880,50 @@ export class LendingProviderManager extends ILendingProviderManager {
 
         if (!Number.isFinite(tvlUsd) || tvlUsd < netUsd * liquidityMultiplier) {
           console.log("[Earning] Insufficient TVL USD for provider", provider.id, "token", tokenKey, "TVL USD:", tvlUsd);
+          if (isMorphoVault) {
+            console.log(`[Earning Debug] Morpho vault ${provider.id} filtered out by TVL: tvlUsd=${tvlUsd}, required=${netUsd * liquidityMultiplier} (netUsd=${netUsd}, multiplier=${liquidityMultiplier})`);
+          }
           continue;
         }
 
-        // For Morpho vaults, check maxWithdraw liquidity (prevents reverts from 100% utilization)
-        let maxWithdrawToken = null;
-        if (isMorphoVault && provider.readMaxWithdraw) {
-          const maxWithdrawWei = provider.readMaxWithdraw();
-          if (maxWithdrawWei != null) {
-            const decimals = Number(provider.vault?.asset?.decimals ?? 18);
-            maxWithdrawToken = Number(ethers.formatUnits(maxWithdrawWei, decimals));
-            const maxWithdrawUsd = maxWithdrawToken * tokenPrice;
-            if (maxWithdrawUsd < netUsd) {
-              console.log(`[Earning] Insufficient maxWithdraw for provider ${provider.id}, token ${tokenKey}: maxWithdraw=${maxWithdrawToken.toFixed(6)}, maxWithdrawUsd=${maxWithdrawUsd.toFixed(2)}, netUsd=${netUsd.toFixed(2)}`);
-              continue;
-            }
-          }
+        // APY sanity cap: reject vaults/markets with unrealistic APY (>20%).
+        // Morpho API sometimes reports inflated APY for vaults marked for removal.
+        const APY_CAP = 0.20;
+        if (apy > APY_CAP) {
+          console.log(`[Earning] APY ${(apy * 100).toFixed(1)}% exceeds ${(APY_CAP * 100).toFixed(0)}% cap for ${provider.id}, filtering out`);
+          continue;
         }
 
         if (!Number.isFinite(apy)) {
           apy = 0;
         }
 
-        candidates.push({ provider, tvlToken, tvlUsd, apy, maxWithdrawToken });
+        // Withdrawable liquidity check: ensure enough available to withdraw our position.
+        // For Aave: available = totalSupply - totalBorrow (already decimal-adjusted).
+        // For Morpho vaults: use API liquidity field (sum of withdrawable across all markets).
+        const MIN_LIQUIDITY_USD = 100_000;
+        let availableLiquidityUsd = tvlUsd; // default: assume all TVL is liquid
+        if (isAave) {
+          const tokenInfo = provider.tokenData?.[tokenKey];
+          if (tokenInfo) {
+            const availableToken = Number(tokenInfo.totalSupply) - Number(tokenInfo.totalBorrow);
+            if (Number.isFinite(availableToken)) {
+              availableLiquidityUsd = availableToken * tokenPrice;
+            }
+          }
+        } else if (isMorphoVault && provider.vault) {
+          const liquidityUsd = Number(provider.vault.liquidity?.usd);
+          if (Number.isFinite(liquidityUsd)) {
+            availableLiquidityUsd = liquidityUsd;
+          }
+        }
+        const minRequired = Math.max(MIN_LIQUIDITY_USD, netUsd);
+        if (availableLiquidityUsd < minRequired) {
+          console.log(`[Earning] Insufficient withdrawable liquidity for ${provider.id}: available=$${availableLiquidityUsd.toFixed(0)}, required=$${minRequired.toFixed(0)} (min $${MIN_LIQUIDITY_USD} or netUsd=$${netUsd.toFixed(0)})`);
+          continue;
+        }
+
+        candidates.push({ provider, tvlToken, tvlUsd, apy });
       }
 
       if (!candidates.length) {
@@ -890,8 +931,7 @@ export class LendingProviderManager extends ILendingProviderManager {
       }
 
       candidates.forEach((c) => {
-        const maxWithdrawStr = c.maxWithdrawToken != null ? `, maxWithdraw=${c.maxWithdrawToken.toFixed(6)}` : '';
-        console.log(`[Earning Provider] Candidate for ${tokenKey} on provider ${c.provider.id}: TVL Token=${c.tvlToken}, TVL USD=${c.tvlUsd}, APY=${c.apy}${maxWithdrawStr}`);
+        console.log(`[Earning Provider] Candidate for ${tokenKey} on provider ${c.provider.id}: TVL Token=${c.tvlToken}, TVL USD=${c.tvlUsd}, APY=${c.apy}`);
       });
 
       const maxApy = Math.max(...candidates.map((c) => c.apy));
@@ -902,7 +942,6 @@ export class LendingProviderManager extends ILendingProviderManager {
         tvlToken: bestCandidate.tvlToken,
         tvlUsd: bestCandidate.tvlUsd,
         apy: bestCandidate.apy,
-        maxWithdrawToken: bestCandidate.maxWithdrawToken,
       };
     }
 
@@ -1225,7 +1264,10 @@ export class LendingProviderManager extends ILendingProviderManager {
   readLendingPosition(market, context) {
     const key = market || "token0";
     const bestMarket = this.bestMarkets?.bestBorrow?.[key];
-    if (!bestMarket) throw new Error(`[Lending Provider] No active lending market set for ${key}`);
+    if (!bestMarket) {
+      console.warn(`[Lending Provider] No active lending market set for ${key} — direction unavailable`);
+      return null;
+    }
 
     const provider = this.providerMap[bestMarket.id];
     if (!provider) throw new Error(`[Lending Provider] Provider not found: ${bestMarket.id}`);

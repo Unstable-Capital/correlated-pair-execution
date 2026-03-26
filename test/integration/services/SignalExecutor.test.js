@@ -468,7 +468,7 @@ const tests = [
       const config = createConfig(wallet, tokenService, lendingProviderManager);
 
       // Execute in dry-run mode
-      const result = await executor.execute(cleanData, config, false, { dryRun: true });
+      const result = await executor.execute(cleanData, config, { dryRun: true });
 
       // Verify position unchanged
       const finalPosition = await getAavePosition(provider, wallet.address);
@@ -508,12 +508,12 @@ const tests = [
       // Test 1: TOKEN0 position + TOKEN0_BUY signal → LONG_TOKEN0
       const buyData = generateCleanData(1.0, 0.94, 100);
       const buyConfig = createConfig(wallet, tokenService, lendingProviderManager);
-      const buyResult = await executor.execute(buyData, buyConfig, false, { dryRun: true });
+      const buyResult = await executor.execute(buyData, buyConfig, { dryRun: true });
 
       // Test 2: TOKEN0 position + TOKEN0_SELL signal → CLOSE_LONG_TOKEN0
       const sellData = generateCleanData(1.0, 1.06, 100);
       const sellConfig = createConfig(wallet, tokenService, lendingProviderManager);
-      const sellResult = await executor.execute(sellData, sellConfig, false, { dryRun: true });
+      const sellResult = await executor.execute(sellData, sellConfig, { dryRun: true });
 
       // When in TOKEN0 position and signal is TOKEN0_BUY, action should be LONG_TOKEN0
       // When in TOKEN0 position and signal is TOKEN0_SELL, action should be CLOSE_LONG_TOKEN0
@@ -556,7 +556,7 @@ const tests = [
       const config = createConfig(wallet, tokenService, lendingProviderManager);
 
       try {
-        const result = await executor.execute(cleanData, config, false, { dryRun: false });
+        const result = await executor.execute(cleanData, config, { dryRun: false });
 
         const finalPosition = await getAavePosition(provider, wallet.address);
         const collateralChange = finalPosition.collateral - initialPosition.collateral;
@@ -618,7 +618,7 @@ const tests = [
       const cleanData = generateCleanData(1.0, 0.94, 100);
       const config = createConfig(wallet, tokenService, lendingProviderManager);
 
-      const result = await executor.execute(cleanData, config, false, { dryRun: true });
+      const result = await executor.execute(cleanData, config, { dryRun: true });
 
       console.log(`  NEUTRAL + TOKEN0_BUY → action: ${result.action}`);
 
