@@ -80,10 +80,13 @@ export class ReplTerminal {
    * @param {import('./NdjsonLogger.js').NdjsonLogger} [options.structuredLogger] - Structured NDJSON logger (null for DC)
    * @param {string} [options.mode='trade'] - Pair mode: 'trade' or 'dataCollection'
    */
-  registerPair({ executor, logStream = null, tradeStream = null, label, structuredLogger = null, mode = 'trade' }) {
+  registerPair({ executor, logStream = null, tradeStream = null, label, structuredLogger = null, mode = 'trade', chain = null, walletIndex = null }) {
     // Store a snapshot of startup config for restore functionality
     const startupConfig = executor?.config ? { ...executor.config } : {};
-    this.pairs.push({ executor, logStream, tradeStream, label, startupConfig, structuredLogger, mode });
+    // chain/walletIndex stored explicitly for command file filtering
+    const pairChain = chain ?? executor?.config?.chain ?? executor?.chain ?? null;
+    const pairWalletIndex = walletIndex ?? executor?.config?.walletIndex ?? null;
+    this.pairs.push({ executor, logStream, tradeStream, label, startupConfig, structuredLogger, mode, chain: pairChain, walletIndex: pairWalletIndex });
   }
 
   /**
@@ -629,8 +632,8 @@ Examples:
    */
   displayThresholdInfo(info, pair) {
     const cfg = pair.executor?.config || {};
-    const requireLido = cfg.requireLido ?? false;
-    const valueLabel = requireLido ? 'Ratio' : 'Price';
+    const isDetrended = !!(cfg.detrendSymbols?.token0 || cfg.detrendSymbols?.token1);
+    const valueLabel = isDetrended ? 'Detrended Ratio' : 'Mid Price';
     const method = cfg.thresholdMethod || 'percentile';
 
     print(`\n[REPL] Signal Analysis for ${pair.label}:`);
@@ -1502,7 +1505,6 @@ Examples:
         lendingProviderManager,
         chain: cfg.chain,
         approveToken: cfg.approveToken ?? false,
-        requireLido: cfg.requireLido ?? false,
         signalPrice: null,
         cfg,
         getPosition: async () => {
@@ -2011,7 +2013,6 @@ Examples:
     print(`    windowBlocks: ${cfg.windowBlocks ?? 'N/A'}`);
     print(`    timeWindowDays: ${cfg.timeWindowDays ?? 'N/A'}`);
     print(`    binSize: ${cfg.binSize ?? 'N/A'}`);
-    print(`    requireLido: ${cfg.requireLido ?? false}`);
     print(`    safetyMarginPercent: ${cfg.safetyMarginPercent ?? 'N/A'}`);
     print(`    roundingMarginPercent: ${cfg.roundingMarginPercent ?? 'N/A'}`);
     print(`    targetNumTrades: ${cfg.targetNumTrades ?? 'N/A'}`);
@@ -2709,8 +2710,11 @@ Examples:
    *
    * @param {string} filePath - Path to JSON command file
    * @param {string} [runDir] - Run directory for writing the test report
+   * @param {Object} [filters] - Optional filters to restrict which commands run
+   * @param {string} [filters.chain] - Only run commands for pairs on this chain
+   * @param {number} [filters.walletIndex] - Only run commands for pairs with this wallet index
    */
-  async executeCommandFile(filePath, runDir) {
+  async executeCommandFile(filePath, runDir, filters = {}, csvToReplIndex = null) {
     this.commandFileMode = true;
 
     let commands;
@@ -2731,17 +2735,83 @@ Examples:
 
     const startedAt = new Date().toISOString();
     const results = [];
-    const TIMEOUT_MS = 120_000;
+    // Track CSV pair indices that have had a failure — skip all subsequent commands for that pair
+    const failedPairs = new Set();
+    // Chain-aware timeouts: Base has 2s blocks, DC pairs use block-wait
+    const TIMEOUT_BASE_MS = 20_000;
+    const TIMEOUT_MAINNET_MS = 120_000;
+    const TIMEOUT_DC_MS = 20_000;
+
+    // Wait for N real block events on an executor (for DC inject spacing)
+    function _waitForBlocks(executor, n, timeoutMs) {
+      if (n <= 0) return Promise.resolve();
+      return new Promise(resolve => {
+        let count = 0;
+        const timer = setTimeout(() => {
+          executor.removeListener('newBlock', onBlock);
+          resolve(); // graceful timeout — don't reject
+        }, timeoutMs);
+        const onBlock = () => {
+          if (++count >= n) {
+            clearTimeout(timer);
+            executor.removeListener('newBlock', onBlock);
+            resolve();
+          }
+        };
+        executor.on('newBlock', onBlock);
+      });
+    }
 
     for (let i = 0; i < commands.length; i++) {
       const entry = commands[i];
-      const { pair: pairIndex, command, skip } = entry;
+      const { pair: csvPairIndex, command, skip } = entry;
+
+      // Skip comment-only entries (no pair, no command — just _comment metadata)
+      if (csvPairIndex == null && !command) continue;
+
+      // Translate CSV row index to REPL pair index (handles failed pair gaps)
+      let pairIndex = csvPairIndex;
+      if (csvPairIndex != null && csvToReplIndex) {
+        const mapped = csvToReplIndex.get(csvPairIndex);
+        if (mapped == null) {
+          print(`[CommandFile] [${i + 1}/${commands.length}] SKIPPED: pair ${csvPairIndex} failed to initialize`);
+          results.push({ index: i, command, pair: csvPairIndex, skipped: true, reason: 'pair failed to initialize' });
+          continue;
+        }
+        pairIndex = mapped;
+      }
 
       // Skip entries marked with "skip": true (allows commenting out commands in JSON)
       if (skip) {
         print(`[CommandFile] [${i + 1}/${commands.length}] SKIPPED: ${command} (${entry._comment ?? 'skip=true'})`);
         results.push({ index: i, command, skipped: true });
         continue;
+      }
+
+      // Apply pair index filter (uses CSV pair index, before REPL mapping)
+      if (filters.pairIndices && csvPairIndex != null && !filters.pairIndices.has(csvPairIndex)) {
+        print(`[CommandFile] [${i + 1}/${commands.length}] FILTERED: pair=${csvPairIndex} (not in --command-pairs)`);
+        results.push({ index: i, command, pair: csvPairIndex, skipped: true, reason: `pair filter` });
+        continue;
+      }
+
+      // Apply chain/wallet filters if specified
+      if (pairIndex != null && (filters.chain || filters.walletIndex != null)) {
+        const pairData = this.pairs[pairIndex];
+        if (pairData) {
+          const pairChain = pairData.chain ?? pairData.executor?.config?.chain ?? null;
+          const pairWallet = pairData.walletIndex;
+          if (filters.chain && pairChain !== filters.chain) {
+            print(`[CommandFile] [${i + 1}/${commands.length}] FILTERED: pair=${pairIndex} (chain=${pairChain}, want ${filters.chain})`);
+            results.push({ index: i, command, pair: pairIndex, skipped: true, reason: `chain filter: ${filters.chain}` });
+            continue;
+          }
+          if (filters.walletIndex != null && pairWallet !== filters.walletIndex) {
+            print(`[CommandFile] [${i + 1}/${commands.length}] FILTERED: pair=${pairIndex} (wallet=${pairWallet}, want ${filters.walletIndex})`);
+            results.push({ index: i, command, pair: pairIndex, skipped: true, reason: `wallet filter: ${filters.walletIndex}` });
+            continue;
+          }
+        }
       }
 
       if (command == null || typeof command !== 'string') {
@@ -2765,11 +2835,20 @@ Examples:
       const cmdLower = command.toLowerCase();
       const isSignalArm = cmdLower.startsWith('signal arm');
       const isSignalInject = cmdLower.startsWith('signal inject');
+
+      // Skip signal commands for pairs that have already had a failure
+      if ((isSignalArm || isSignalInject) && csvPairIndex != null && failedPairs.has(csvPairIndex)) {
+        print(`[CommandFile] [${i + 1}/${commands.length}] SKIPPED: pair ${csvPairIndex} had a prior failure — "${command}" (${entry._comment ?? ''})`);
+        results.push({ index: i, command, pair: this.activePairIndex, skipped: true, reason: `pair ${csvPairIndex} aborted after earlier failure` });
+        continue;
+      }
+
       print(`\n[CommandFile] [${i + 1}/${commands.length}] pair=${this.activePairIndex} cmd="${command}"`);
 
       if (isSignalArm || isSignalInject) {
         // Common validation
         if (!pair.executor.isPaused()) {
+          if (csvPairIndex != null) failedPairs.add(csvPairIndex);
           results.push({ index: i, command, pair: this.activePairIndex, success: false, error: 'Executor not paused (manualSignal must be true)' });
           continue;
         }
@@ -2782,10 +2861,12 @@ Examples:
           const signalArg = armParts[2]?.toUpperCase() ?? null;
           const signalToArm = signalArg && VALID_SIGNALS.includes(signalArg) ? signalArg : null;
           if (signalArg && !signalToArm) {
+            if (csvPairIndex != null) failedPairs.add(csvPairIndex);
             results.push({ index: i, command, pair: this.activePairIndex, success: false, error: `Invalid signal: ${signalArg}` });
             continue;
           }
           if (!pair.executor?.armSignal) {
+            if (csvPairIndex != null) failedPairs.add(csvPairIndex);
             results.push({ index: i, command, pair: this.activePairIndex, success: false, error: 'Executor does not support armSignal' });
             continue;
           }
@@ -2800,13 +2881,39 @@ Examples:
           const bpsArg = injectParts[2];
           const bpsDiff = Number(bpsArg);
           if (!Number.isFinite(bpsDiff)) {
+            if (csvPairIndex != null) failedPairs.add(csvPairIndex);
             results.push({ index: i, command, pair: this.activePairIndex, success: false, error: `Invalid BPS value: ${bpsArg}` });
             continue;
           }
           if (!pair.executor?.injectSignal) {
+            if (csvPairIndex != null) failedPairs.add(csvPairIndex);
             results.push({ index: i, command, pair: this.activePairIndex, success: false, error: 'Executor does not support injectSignal' });
             continue;
           }
+
+          // DC pairs: arm + wait for block trigger (two-phase)
+          const isDCInject = pair.mode === 'dataCollection';
+          if (isDCInject) {
+            const sign = bpsDiff >= 0 ? '+' : '';
+            const info = pair.executor.injectSignal(bpsDiff, { armOnly: true });
+            if (!info) {
+              if (csvPairIndex != null) failedPairs.add(csvPairIndex);
+              results.push({ index: i, command, pair: this.activePairIndex, success: false, error: 'DC injectSignal arm failed (insufficient data or mean not available)' });
+              continue;
+            }
+            print(`[CommandFile] [${i + 1}/${commands.length}] pair=${this.activePairIndex} Armed DC inject ${sign}${bpsDiff} BPS — expected: ${info.expectedSignal}, waiting for block trigger...`);
+            const pairChainDC = pair.chain ?? '';
+            const blocksToWait = (pairChainDC === 'base' || pairChainDC === 'arbitrum') ? 3 : 2;
+            const dcTimeoutMs = TIMEOUT_DC_MS + blocksToWait * 15000; // generous timeout
+            await _waitForBlocks(pair.executor, blocksToWait, dcTimeoutMs);
+            results.push({
+              index: i, command, pair: this.activePairIndex, label: pair.label,
+              success: true, action: info.expectedSignal, error: null,
+            });
+            continue;
+          }
+
+          // Trade pairs: arm + wait for injectedSignalComplete (existing flow)
           eventName = 'injectedSignalComplete';
           startFn = () => {
             const info = pair.executor.injectSignal(bpsDiff);
@@ -2819,13 +2926,16 @@ Examples:
           };
         }
 
-        // Wait for completion event with timeout
+        // Wait for completion event with chain-aware timeout (trade pairs only — DC inject handled above via continue)
+        const pairChain = pair.chain ?? '';
+        const timeoutMs = (pairChain === 'base' || pairChain === 'arbitrum') ? TIMEOUT_BASE_MS
+          : TIMEOUT_MAINNET_MS;
         try {
           const result = await new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
               pair.executor.removeListener(eventName, onComplete);
-              reject(new Error(`Timed out after ${TIMEOUT_MS / 1000}s`));
-            }, TIMEOUT_MS);
+              reject(new Error(`Timed out after ${timeoutMs / 1000}s`));
+            }, timeoutMs);
 
             const onComplete = (res) => {
               clearTimeout(timer);
@@ -2850,14 +2960,17 @@ Examples:
             pair: this.activePairIndex,
             label: pair.label,
             success,
+            action: result?.action ?? null,
             position: result?.position ?? null,
             error: success ? null : 'Pipeline returned null',
           });
 
           if (!success) {
+            if (csvPairIndex != null) failedPairs.add(csvPairIndex);
             print(`[CommandFile] Command ${i} pipeline returned null (failed)`);
           }
         } catch (err) {
+          if (csvPairIndex != null) failedPairs.add(csvPairIndex);
           console.error(`[CommandFile] Command ${i} failed: ${err.message}`);
           results.push({
             index: i,
@@ -2881,14 +2994,17 @@ Examples:
     }
 
     // Write test report
+    const pairAborted = results.filter(r => r.skipped && r.reason?.includes('aborted after earlier failure')).length;
     const report = {
       commandFile: path.basename(filePath),
       startedAt,
       completedAt: new Date().toISOString(),
       totalCommands: commands.length,
       skipped: results.filter(r => r.skipped).length,
+      pairAborted,
       succeeded: results.filter(r => !r.skipped && r.success).length,
       failed: results.filter(r => !r.skipped && !r.success).length,
+      failedPairs: [...failedPairs],
       results,
     };
 
@@ -2902,13 +3018,17 @@ Examples:
     }
 
     // Summary
-    print(`\n[CommandFile] Done: ${report.succeeded}/${report.totalCommands} succeeded, ${report.failed} failed`);
+    const abortedMsg = pairAborted > 0 ? `, ${pairAborted} pair-aborted` : '';
+    print(`\n[CommandFile] Done: ${report.succeeded}/${report.totalCommands} succeeded, ${report.failed} failed${abortedMsg}`);
 
     if (report.failed > 0) {
       print('[CommandFile] Failed commands:');
       for (const r of results.filter(r => !r.skipped && !r.success)) {
         print(`  [${r.index}] "${r.command}" — ${r.error}`);
       }
+    }
+    if (failedPairs.size > 0) {
+      print(`[CommandFile] Pairs with failures (remaining commands skipped): ${[...failedPairs].join(', ')}`);
     }
 
     // Exit with appropriate code via shutdown (flushes loggers, stops WS, then exits)

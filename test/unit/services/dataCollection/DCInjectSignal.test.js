@@ -112,7 +112,7 @@ function createExecutor(overrides = {}) {
   const executor = new DataCollectionExecutor({
     dataStore: createMockDataStore(),
     cleanDataManager: createMockCleanDataManager(strategy, cleanData),
-    signalExecutor: { getThresholdInfo: () => thresholdResult, getThresholdInfoBatch: (_d, _c, _r, bps) => bps.map(() => thresholdResult) },
+    signalExecutor: { getThresholdInfo: () => thresholdResult, getThresholdInfoBatch: (_d, _c, bps) => bps.map(() => thresholdResult) },
     virtualPositionTracker: new VirtualPositionTracker(),
     ndjsonLogger: new NdjsonLogger(outputFile),
     dcBpsValues: overrides.dcBpsValues ?? [1, 2],
@@ -140,7 +140,7 @@ await testAsync('injectSignal returns result with null targetMidPrice when insuf
   const executor = new DataCollectionExecutor({
     dataStore: createMockDataStore(),
     cleanDataManager: createMockCleanDataManager(strategy, cleanData),
-    signalExecutor: { getThresholdInfo: () => null, getThresholdInfoBatch: (_d, _c, _r, bps) => bps.map(() => null) },
+    signalExecutor: { getThresholdInfo: () => null, getThresholdInfoBatch: (_d, _c, bps) => bps.map(() => null) },
     virtualPositionTracker: new VirtualPositionTracker(),
     ndjsonLogger: new NdjsonLogger(outputFile),
     dcBpsValues: [1],
@@ -171,7 +171,7 @@ await testAsync('injectSignal returns result with null targetMidPrice when thres
   const executor = new DataCollectionExecutor({
     dataStore: createMockDataStore(),
     cleanDataManager: createMockCleanDataManager(strategy, cleanData),
-    signalExecutor: { getThresholdInfo: () => ({ thresholds: { mu: 1.0 } }), getThresholdInfoBatch: (_d, _c, _r, bps) => bps.map(() => ({ thresholds: { mu: 1.0 } })) }, // no meanMidPrice
+    signalExecutor: { getThresholdInfo: () => ({ thresholds: { mu: 1.0 } }), getThresholdInfoBatch: (_d, _c, bps) => bps.map(() => ({ thresholds: { mu: 1.0 } })) }, // no meanMidPrice
     virtualPositionTracker: new VirtualPositionTracker(),
     ndjsonLogger: new NdjsonLogger(outputFile),
     dcBpsValues: [1],
@@ -443,7 +443,7 @@ await testAsync('inject in opposite direction triggers new position change', asy
   };
   const signalExecutor = {
     getThresholdInfo: (data) => makeThresholdResult(data),
-    getThresholdInfoBatch: (data, _config, _requireLido, bpsArray) => bpsArray.map(() => makeThresholdResult(data)),
+    getThresholdInfoBatch: (data, _config, bpsArray) => bpsArray.map(() => makeThresholdResult(data)),
   };
 
   const outputFile = path.join(tempDir, 'opposite.ndjson');
@@ -605,7 +605,7 @@ await testAsync('injectSignal uses reference window mean, not full unwindowed me
   };
   const signalExecutor = {
     getThresholdInfo: (data, config) => makeResult(data, config.signalBps),
-    getThresholdInfoBatch: (data, _config, _requireLido, bpsArray) =>
+    getThresholdInfoBatch: (data, _config, bpsArray) =>
       bpsArray.map(bps => makeResult(data, bps)),
   };
 

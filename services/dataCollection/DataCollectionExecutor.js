@@ -64,8 +64,6 @@ export class DataCollectionExecutor extends EventEmitter {
    * @param {string|null} [config.dcQuoteBlocksOverrides=null] - Compact map "windowBlocks:bps=numBlocks,..."
    * @param {string} config.chain - Chain name
    * @param {string} config.poolAddress - Pool address
-   * @param {boolean} [config.requireLido=false] - Whether Lido ratio mode is used
-   * @param {Object} [config.lidoFetcher] - LidoFetcher instance (if requireLido)
    * @param {string} [config.queueName='dc-runSignal'] - Queue name for serial debouncing
    * @param {string} [config.token0Address] - Token0 address (for quote direction)
    * @param {string} [config.token1Address] - Token1 address (for quote direction)
@@ -101,7 +99,6 @@ export class DataCollectionExecutor extends EventEmitter {
     this.dcDisplayAmountsToken1 = config.dcDisplayAmountsToken1 ?? this.dcQuoteAmountsToken1;
     this.chain = config.chain;
     this.poolAddress = config.poolAddress;
-    this.requireLido = config.requireLido ?? false;
     this.queueName = String(config.queueName ?? 'dc-runSignal');
     this.token0Address = config.token0Address ?? null;
     this.token1Address = config.token1Address ?? null;
@@ -154,8 +151,11 @@ export class DataCollectionExecutor extends EventEmitter {
     const testPath = baseName.endsWith('_test') ? mainPath : baseName + '_test' + ext;
     this.injectLogger = new NdjsonLogger(testPath);
 
-    // LidoFetcher (optional)
-    this.lidoFetcher = config.lidoFetcher ?? null;
+    // Generic rate fetcher (optional, used for detrending yield-bearing tokens)
+    this.rateFetcher = config.rateFetcher ?? null;
+    this.detrendSymbols = config.detrendSymbols ?? { token0: null, token1: null };
+    this.requireDetrend = !!(this.detrendSymbols.token0 || this.detrendSymbols.token1);
+
     this.ready = null;
 
     // Initialize serial queue with per-queue debounce (avoids clobbering trade pair's debounce)
@@ -165,12 +165,14 @@ export class DataCollectionExecutor extends EventEmitter {
     console.log(
       `[DCExecutor] Initializing: pool=${this.poolAddress}, ` +
       `windowBlocks=[${this.dcWindowBlocks}], bps=[${this.dcBpsValues}], ` +
-      `fetchQuotes=${this.dcFetchQuotes}, debounce=${debounceSecs}s${this.paused ? ', paused=true (use \'resume\' to start)' : ''}`
+      `fetchQuotes=${this.dcFetchQuotes}, ` +
+      `detrend=${this.requireDetrend ? `token0=${this.detrendSymbols.token0}, token1=${this.detrendSymbols.token1}` : 'none'}, ` +
+      `debounce=${debounceSecs}s${this.paused ? ', paused=true (use \'resume\' to start)' : ''}`
     );
 
-    // Initialize Lido if required
-    if (this.requireLido && this.lidoFetcher) {
-      this.ready = this._initLidoFetching();
+    // Initialize rate fetching if required
+    if (this.requireDetrend && this.rateFetcher) {
+      this.ready = this._initRateFetching();
     }
 
     // Build initial clean data
@@ -197,9 +199,75 @@ export class DataCollectionExecutor extends EventEmitter {
       }
     });
 
-    // Forward newBlock events to strategy + fire any ready delayed quotes
-    this.on('newBlock', (blockNumber) => {
+    // Forward newBlock events to strategy + fire armed injects + fire delayed quotes
+    this.on('newBlock', async (blockNumber) => {
       try {
+        // Check for armed inject trigger (from command file's armOnly mode)
+        if (this.injectedSignal?.armed) {
+          // Reject stale injects (>60s since arm)
+          if (Date.now() - this.injectedSignal.armedAt > 60000) {
+            console.warn('[DCExecutor] Dropping stale armed inject (>60s old)');
+            this.injectedSignal = null;
+          } else {
+            this.injectedSignal.armed = false;
+            const { sqrtPriceX96, tick, midPrice, bpsDiff, targetMidPrice, meanMidPrice } = this.injectedSignal;
+            this.injectedSignal = null;
+
+            // Pause to prevent concurrent runDCPipeline from dataReady
+            const wasPaused = this.paused;
+            this.paused = true;
+            try {
+              const lastSwap = this.dataStore.getSwaps().at(-1);
+              const fakeSwap = {
+                sqrtPriceX96: sqrtPriceX96.toString(),
+                tick,
+                blockNumber,
+                timestamp: Math.floor(Date.now() / 1000),
+                sender: lastSwap?.sender ?? '0x0',
+                recipient: lastSwap?.recipient ?? '0x0',
+                amount0: '0',
+                amount1: '0',
+                liquidity: lastSwap?.liquidity ?? '0',
+                dummy: true,
+                ...(midPrice != null && { midPrice }),
+              };
+              const normalized = await this.dataStore.appendSwap(fakeSwap);
+              if (this.strategy.onSwap) this.strategy.onSwap(normalized);
+              // Advance strategy's block cursor so updateClean() includes the injected block
+              if (this.strategy.onNewBlock) this.strategy.onNewBlock(blockNumber);
+
+              this.cleanDataManager.updateClean();
+
+              // Write inject record
+              const totalCombos = this.dcWindowBlocks.length * this.dcBpsValues.length;
+              const injectRecord = {
+                type: 'inject', timestamp: Math.floor(Date.now() / 1000),
+                blockNumber, bpsDiff, targetMidPrice, meanMidPrice,
+                pool: this.poolAddress, chain: this.chain, totalCombos,
+              };
+              this.injectLogger?.log(injectRecord);
+
+              // Sweep + schedule + detect (reuse existing helpers)
+              const results = await this._sweepCombos({ logger: this.injectLogger });
+              this._scheduleQuoteEntries(results.triggeredCombos, blockNumber, this.injectLogger);
+              const entries = this._detectThresholdEntries(results.allCombos);
+              if (entries.length > 0) {
+                this._scheduleQuoteEntries(entries, blockNumber, this.injectLogger, { quoteType: 'threshold_entry' });
+                for (const rec of entries) { this.injectLogger?.log({ type: 'threshold_entry', ...rec }); this.totalRecordsLogged++; }
+              }
+              const samples = this._detectInThresholdSamples(results.allCombos, blockNumber);
+              if (samples.length > 0) {
+                this._scheduleQuoteEntries(samples, blockNumber, this.injectLogger, { quoteType: 'in_threshold', numBlocksOverride: 1 });
+                for (const rec of samples) { this.injectLogger?.log({ type: 'in_threshold', ...rec }); this.totalRecordsLogged++; }
+              }
+
+              console.log(`[DCExecutor] Block-triggered inject at block ${blockNumber}: ${bpsDiff > 0 ? '+' : ''}${bpsDiff} BPS, ${results.triggeredCombos.length} combos triggered`);
+            } finally {
+              this.paused = wasPaused;
+            }
+          }
+        }
+
         if (this.strategy.onNewBlock) {
           this.strategy.onNewBlock(blockNumber);
         }
@@ -449,7 +517,7 @@ export class DataCollectionExecutor extends EventEmitter {
       const batchStart = Date.now();
       const comboConfig = { ...this.pairConfig, thresholdMethod: 'bps' };
       const batchResults = this.signalExecutor.getThresholdInfoBatch(
-        slicedCleanData, comboConfig, this.requireLido, this.dcBpsValues
+        slicedCleanData, comboConfig, this.dcBpsValues
       );
 
       if (!batchResults) {
@@ -496,18 +564,102 @@ export class DataCollectionExecutor extends EventEmitter {
    * All quote offsets (0..K-1) fire in parallel with a timeout.
    *
    * @param {number} bpsDiff - BPS offset from mean (positive = above, negative = below)
-   * @returns {Promise<Object|null>} Injection results with cycleResult for timeline, or null if failed
+   * @param {Object} [opts={}] - Options
+   * @param {boolean} [opts.armOnly=false] - If true, arm for next-block trigger (command file mode).
+   *   If false (default), execute immediately (interactive REPL mode).
+   * @returns {Promise<Object|null>|Object|null} Injection results, or arm info if armOnly
    */
-  async injectSignal(bpsDiff) {
+  injectSignal(bpsDiff, { armOnly = false } = {}) {
+    if (armOnly) return this._armInjectSignal(bpsDiff);
+    return this._executeInjectSignal(bpsDiff);
+  }
+
+  /**
+   * ARM mode: compute target price and store for next-block trigger.
+   * Synchronous — returns immediately. Trigger fires in onNewBlock handler.
+   * @private
+   */
+  _armInjectSignal(bpsDiff) {
+    if (this.injectedSignal?.armed) {
+      console.warn('[DCExecutor] Previous inject still armed — overwriting');
+    }
+
+    try {
+      this.cleanDataManager.updateClean();
+    } catch (err) {
+      console.warn(`[DCExecutor] updateClean failed in armInject: ${err.message}`);
+      return null;
+    }
+
+    const cleanData = this.cleanDataManager.getCleanData();
+    if (!cleanData || cleanData.length < 2) return null;
+
+    const latestBlockForRef = cleanData[cleanData.length - 1].blockNumber;
+    const refWindow = this.dcWindowBlocks[0];
+    const refCutoff = latestBlockForRef - refWindow;
+    const refStartIdx = binarySearchBlockCutoff(cleanData, refCutoff);
+    const refCleanData = cleanData.slice(refStartIdx);
+
+    const comboConfig = { ...this.pairConfig, thresholdMethod: 'bps', signalBps: this.dcBpsValues[0] };
+    const thresholdInfo = this.signalExecutor.getThresholdInfo(refCleanData, comboConfig);
+    const meanMidPrice = thresholdInfo?.meanMidPrice;
+    if (!Number.isFinite(meanMidPrice) || meanMidPrice <= 0) return null;
+
+    const targetMidPrice = meanMidPrice * (1 + bpsDiff / 10000);
+
+    // Convert midPrice -> sqrtPriceX96 and tick
+    const sqrtPriceX96 = BigInt(Math.round(Math.sqrt(targetMidPrice) * (2 ** 96)));
+    const tick = Math.floor(Math.log(targetMidPrice) / Math.log(1.0001));
+
+    // Determine expected signal for logging
+    const mu = thresholdInfo.thresholds?.mu;
+    const high = thresholdInfo.thresholds?.thresholdHigh;
+    const low = thresholdInfo.thresholds?.thresholdLow;
+    const tv = mu * (1 + bpsDiff / 10000);
+    let expectedSignal;
+    if (tv >= high) expectedSignal = 'TOKEN1_BUY';
+    else if (tv >= mu) expectedSignal = 'TOKEN0_MEAN_REVERT';
+    else if (tv > low) expectedSignal = 'TOKEN1_MEAN_REVERT';
+    else expectedSignal = 'TOKEN0_BUY';
+
+    // Check if pool uses midPrice directly (non-Uniswap adapters)
+    const lastSwap = this.dataStore.getSwaps().at(-1);
+    const usesMidPrice = lastSwap?.midPrice != null && (!lastSwap?.sqrtPriceX96 || lastSwap.sqrtPriceX96 === '0');
+    const midPrice = usesMidPrice ? targetMidPrice : null;
+
+    this.injectedSignal = {
+      bpsDiff, sqrtPriceX96, tick, targetMidPrice, meanMidPrice, midPrice,
+      armed: true, armedAt: Date.now(),
+    };
+
+    return { bpsDiff, targetMidPrice, meanMidPrice, expectedSignal };
+  }
+
+  /**
+   * IMMEDIATE mode: execute inject synchronously (interactive REPL).
+   * Original async behavior — creates fake swap, sweeps, fires quotes immediately.
+   * @private
+   */
+  async _executeInjectSignal(bpsDiff) {
     startCycle('DC_INJECT');
 
-    this.cleanDataManager.updateClean();
+    try {
+      this.cleanDataManager.updateClean();
+    } catch (err) {
+      console.warn(`[DCExecutor] updateClean failed in injectSignal: ${err.message}`);
+      const cycleResult = endCycle();
+      const earlyResult = { bpsDiff, targetMidPrice: null, meanMidPrice: null, triggeredCombos: [], quoteGroups: [], totalCombos: 0, cycleMs: 0, cycleResult };
+      this.emit('injectedSignalComplete', earlyResult);
+      return earlyResult;
+    }
     logMilestone('UPDATE_CLEAN');
 
     const cleanData = this.cleanDataManager.getCleanData();
     if (!cleanData || cleanData.length < 2) {
       const cycleResult = endCycle();
-      return { bpsDiff, targetMidPrice: null, meanMidPrice: null, triggeredCombos: [], quoteGroups: [], totalCombos: 0, cycleMs: 0, cycleResult };
+      const earlyResult = { bpsDiff, targetMidPrice: null, meanMidPrice: null, triggeredCombos: [], quoteGroups: [], totalCombos: 0, cycleMs: 0, cycleResult };
+      this.emit('injectedSignalComplete', earlyResult);
+      return earlyResult;
     }
 
     // BPS offset is relative to dcWindowBlocks[0]'s mean. A single injected price
@@ -519,11 +671,13 @@ export class DataCollectionExecutor extends EventEmitter {
     const refCleanData = cleanData.slice(refStartIdx);
 
     const comboConfig = { ...this.pairConfig, thresholdMethod: 'bps', signalBps: this.dcBpsValues[0] };
-    const thresholdInfo = this.signalExecutor.getThresholdInfo(refCleanData, comboConfig, this.requireLido);
+    const thresholdInfo = this.signalExecutor.getThresholdInfo(refCleanData, comboConfig);
     const meanMidPrice = thresholdInfo?.meanMidPrice;
     if (!Number.isFinite(meanMidPrice) || meanMidPrice <= 0) {
       const cycleResult = endCycle();
-      return { bpsDiff, targetMidPrice: null, meanMidPrice: null, triggeredCombos: [], quoteGroups: [], totalCombos: 0, cycleMs: 0, cycleResult };
+      const earlyResult = { bpsDiff, targetMidPrice: null, meanMidPrice: null, triggeredCombos: [], quoteGroups: [], totalCombos: 0, cycleMs: 0, cycleResult };
+      this.emit('injectedSignalComplete', earlyResult);
+      return earlyResult;
     }
 
     const targetMidPrice = meanMidPrice * (1 + bpsDiff / 10000);
@@ -534,6 +688,9 @@ export class DataCollectionExecutor extends EventEmitter {
     const tick = Math.floor(Math.log(targetMidPrice) / Math.log(1.0001));
     const lastSwap = this.dataStore.getSwaps().at(-1);
     const latestBlock = cleanData[cleanData.length - 1].blockNumber;
+
+    // Detect non-Uniswap pools that use midPrice directly (Curve, Fluid, Aerodrome)
+    const usesMidPrice = lastSwap?.midPrice != null && (!lastSwap?.sqrtPriceX96 || lastSwap.sqrtPriceX96 === '0');
 
     const fakeSwap = {
       sqrtPriceX96: sqrtPriceX96.toString(),
@@ -546,6 +703,7 @@ export class DataCollectionExecutor extends EventEmitter {
       amount1: '0',
       liquidity: lastSwap?.liquidity ?? '0',
       dummy: true,
+      ...(usesMidPrice && { midPrice: targetMidPrice }),
     };
 
     // Temporarily pause to prevent strategy.onSwap from triggering a spurious
@@ -621,7 +779,7 @@ export class DataCollectionExecutor extends EventEmitter {
 
       const cycleResult = endCycle();
 
-      return {
+      const result = {
         ...results,
         bpsDiff,
         targetMidPrice,
@@ -630,6 +788,9 @@ export class DataCollectionExecutor extends EventEmitter {
         quoteGroups: [],
         delayedRecords: [],
       };
+      // Emit completion event so command file handler doesn't time out
+      this.emit('injectedSignalComplete', result);
+      return result;
     } finally {
       this.paused = wasPaused;
     }
@@ -952,23 +1113,37 @@ export class DataCollectionExecutor extends EventEmitter {
   }
 
   /**
-   * Initialize Lido fetching.
+   * Initialize generic rate fetching for detrending.
    * @private
    */
-  async _initLidoFetching() {
-    if (!this.requireLido || !this.lidoFetcher) return;
-    try {
-      if (!this.lidoFetcher.isInitialized()) {
-        await this.lidoFetcher.initialize();
+  async _initRateFetching() {
+    if (!this.requireDetrend || !this.rateFetcher) return;
+
+    this._unsubRate = this.rateFetcher.subscribe((rateMap) => {
+      try {
+        for (const [symbol, record] of rateMap) {
+          this.dataStore.appendRate(symbol, record);
+        }
+      } catch (err) {
+        console.error('[DCExecutor] Rate append failed:', err.message);
       }
-      const record = await this.lidoFetcher.fetchCurrent();
-      await this.dataStore.appendLido(record);
-      this.lidoFetcher.startPolling(async (rec) => {
-        try { await this.dataStore.appendLido(rec); }
-        catch (err) { console.error('[DCExecutor] Lido append failed:', err.message); }
-      });
+    });
+
+    try {
+      if (!this.rateFetcher.isInitialized()) {
+        throw new Error('[DCExecutor] RateFetcher must be pre-initialized with a provider (call initialize() in initializeDCPair)');
+      }
+
+      const rateMap = await this.rateFetcher.fetchCurrentOnce();
+      for (const [symbol, record] of rateMap) {
+        this.dataStore.appendRate(symbol, record);
+      }
+
+      this.rateFetcher.startPolling();
     } catch (err) {
-      console.error('[DCExecutor] initLidoFetching failed:', err.message);
+      this._unsubRate();
+      this._unsubRate = null;
+      console.error('[DCExecutor] initRateFetching failed:', err.message);
       throw err;
     }
   }
@@ -1017,7 +1192,7 @@ export class DataCollectionExecutor extends EventEmitter {
       thresholdMethod: 'bps',
       signalBps: bps,
     };
-    return this.signalExecutor.getThresholdInfo(slicedCleanData, comboConfig, this.requireLido);
+    return this.signalExecutor.getThresholdInfo(slicedCleanData, comboConfig);
   }
 
 
@@ -1051,7 +1226,8 @@ export class DataCollectionExecutor extends EventEmitter {
   stop() {
     if (this.strategy.stopBinTick) this.strategy.stopBinTick();
     if (this.strategy.stop) this.strategy.stop();
-    if (this.lidoFetcher) this.lidoFetcher.stopPolling();
+    // Unsubscribe from shared fetchers (auto-stops polling when last subscriber leaves)
+    if (this._unsubRate) { this._unsubRate(); this._unsubRate = null; }
     this._pendingQuoteBlocks = [];
   }
 
