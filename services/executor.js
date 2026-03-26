@@ -5,14 +5,12 @@
  * - Wires DataStore, CleanDataManager, and SignalExecutor together
  * - Forwards events to strategy (newSwap, newBlock)
  * - Listens to strategy's 'dataReady' events to trigger pipeline
- * - Coordinates Lido fetching via LidoFetcher (if required)
  * - Coordinates the data flow: raw → clean → signal
  *
  * Does NOT handle:
  * - Raw data storage (delegated to DataStore)
  * - Data aggregation (delegated to CleanDataManager)
  * - Signal calculation (delegated to SignalExecutor)
- * - Lido fetching logic (delegated to LidoFetcher)
  * - Timing logic (delegated to strategy)
  */
 
@@ -29,8 +27,6 @@ export class Executor extends EventEmitter {
    * @param {Object} config.dataStore - DataStore instance for raw data
    * @param {Object} config.cleanDataManager - CleanDataManager instance for clean data
    * @param {Object} config.signalExecutor - SignalExecutor instance for signal execution
-   * @param {boolean} [config.requireLido] - Whether Lido data is required
-   * @param {Object} [config.lidoFetcher] - LidoFetcher instance (required if requireLido=true)
    * @param {string} [config.queueName] - Queue name for serial debouncing
    * @param {Object} [config.loggerContext] - Logger context for ALS (prefix, stream, etc.)
    */
@@ -54,7 +50,6 @@ export class Executor extends EventEmitter {
     this.signalExecutor = config.signalExecutor;
     this.strategy = config.cleanDataManager.strategy;
 
-    this.requireLido = config.requireLido ?? false;
     this.queueName = String(config.queueName ?? 'runSignal');
     this.cycleCount = 0;
     // Start paused if manualSignal mode is enabled
@@ -81,15 +76,12 @@ export class Executor extends EventEmitter {
 
     this.swapConsumer = null;        // consumer handle from shared swap subscription (set by pairInitializer)
 
-    // LidoFetcher (optional, required if requireLido=true)
-    this.lidoFetcher = config.lidoFetcher ?? null;
-
-    if (this.requireLido && !this.lidoFetcher) {
-      throw new Error('[Executor] config.lidoFetcher is required when requireLido=true');
-    }
+    // Generic rate fetcher (optional, used for detrending yield-bearing tokens)
+    this.rateFetcher = config.rateFetcher ?? null;
+    this.detrendSymbols = config.detrendSymbols ?? { token0: null, token1: null };
+    this.requireDetrend = !!(this.detrendSymbols.token0 || this.detrendSymbols.token1);
 
     // Ready promise - resolves when async initialization completes
-    // Await this before using the executor to ensure Lido data is available
     this.ready = null;
 
     // Initialize serial queue with strategy-recommended debounce
@@ -97,8 +89,8 @@ export class Executor extends EventEmitter {
     initSerialQueue({ minGapSecs: debounceSecs });
 
     console.log(
-      `[Executor] Initializing with ${this.dataStore.getSwaps().length} swaps ` +
-      `and ${this.dataStore.getLido().length} Lido records. Lido required: ${this.requireLido}, ` +
+      `[Executor] Initializing with ${this.dataStore.getSwaps().length} swaps. ` +
+      `detrend: ${this.requireDetrend ? `token0=${this.detrendSymbols.token0}, token1=${this.detrendSymbols.token1}` : 'none'}, ` +
       `debounce: ${debounceSecs}s`
     );
 
@@ -107,10 +99,10 @@ export class Executor extends EventEmitter {
       console.log('[Executor] MANUAL SIGNAL MODE - use "signal arm <signal>" to trigger on next block');
     }
 
-    // Initialize Lido fetching if required
+    // Initialize rate fetching if required
     // Set this.ready so callers can await initialization
-    if (this.requireLido) {
-      this.ready = this.initLidoFetching();
+    if (this.requireDetrend) {
+      this.ready = this.initRateFetching();
     }
 
     // Build initial clean data
@@ -184,26 +176,33 @@ export class Executor extends EventEmitter {
 
           const lastSwap = this.dataStore.getSwaps().at(-1);
           if (lastSwap) {
-            if (!lastSwap.sqrtPriceX96) {
-              console.error('[Executor] Cannot inject dummy swap: lastSwap missing sqrtPriceX96');
+            // Non-Uniswap pools have midPrice directly, Uniswap pools have sqrtPriceX96
+            if (!lastSwap.sqrtPriceX96 && lastSwap.midPrice == null) {
+              console.error('[Executor] Cannot inject dummy swap: lastSwap missing both sqrtPriceX96 and midPrice');
               return;
             }
             this.armedSignal.armed = false; // One-shot: mark as triggered
             console.log(`[Executor] Injecting dummy Swap event for block ${blockNumber}, armed signal: ${this.armedSignal.signal}`);
-            await this._emitDummySwap(blockNumber, BigInt(lastSwap.sqrtPriceX96), Number(lastSwap.tick));
+            const hasSqrtPrice = lastSwap.sqrtPriceX96 && lastSwap.sqrtPriceX96 !== '0';
+            await this._emitDummySwap(
+              blockNumber,
+              hasSqrtPrice ? BigInt(lastSwap.sqrtPriceX96) : 0n,
+              hasSqrtPrice ? Number(lastSwap.tick) : 0,
+              hasSqrtPrice ? null : lastSwap.midPrice
+            );
           }
         }
         // ── Injected signal mode: inject swap at COMPUTED price ──
         else if (this.injectedSignal?.armed) {
           startCycle('INJECTED_SIGNAL', this.config.pairIndex);
 
-          const { bpsDiff, targetMidPrice, sqrtPriceX96, tick } = this.injectedSignal;
+          const { bpsDiff, targetMidPrice, sqrtPriceX96, tick, midPrice: injectedMidPrice } = this.injectedSignal;
           this.injectedSignal.armed = false; // One-shot: mark as triggered
           console.log(
             `[Executor] Injecting swap at ${bpsDiff > 0 ? '+' : ''}${bpsDiff} BPS ` +
             `from mean for block ${blockNumber}, target midPrice=${targetMidPrice.toFixed(8)}`
           );
-          await this._emitDummySwap(blockNumber, sqrtPriceX96, tick);
+          await this._emitDummySwap(blockNumber, sqrtPriceX96, tick, injectedMidPrice ?? null);
         }
       } catch (error) {
         console.error(`[Executor] newBlock failed @${blockNumber}:`, error);
@@ -218,31 +217,40 @@ export class Executor extends EventEmitter {
   }
 
   /**
-   * Initialize Lido fetching: fetch initial data and start polling.
+   * Initialize generic rate fetching: subscribe, fetch initial data, and start polling.
+   * Uses subscribe/startPolling pattern so multiple executors sharing a RateFetcher
+   * all receive polled updates (not just the first).
    */
-  async initLidoFetching() {
-    if (!this.requireLido || !this.lidoFetcher) return;
+  async initRateFetching() {
+    if (!this.requireDetrend || !this.rateFetcher) return;
+
+    this._unsubRate = this.rateFetcher.subscribe((rateMap) => {
+      try {
+        for (const [symbol, record] of rateMap) {
+          this.dataStore.appendRate(symbol, record);
+        }
+      } catch (err) {
+        console.error('[Executor] Failed to store rate record:', err);
+      }
+    });
 
     try {
-      // Ensure LidoFetcher is initialized
-      if (!this.lidoFetcher.isInitialized()) {
-        await this.lidoFetcher.initialize();
+      if (!this.rateFetcher.isInitialized()) {
+        const provider = this.config.signer?.provider;
+        if (!provider) throw new Error('[Executor] No provider available for RateFetcher initialization');
+        await this.rateFetcher.initialize(provider);
       }
 
-      // Fetch initial Lido data
-      const record = await this.lidoFetcher.fetchCurrent();
-      await this.dataStore.appendLido(record);
+      const rateMap = await this.rateFetcher.fetchCurrentOnce();
+      for (const [symbol, record] of rateMap) {
+        this.dataStore.appendRate(symbol, record);
+      }
 
-      // Start polling - store each fetched record in DataStore
-      this.lidoFetcher.startPolling(async (record) => {
-        try {
-          await this.dataStore.appendLido(record);
-        } catch (err) {
-          console.error('[Executor] Failed to store Lido record:', err);
-        }
-      });
+      this.rateFetcher.startPolling();
     } catch (err) {
-      console.error('[Executor] initLidoFetching failed:', err);
+      this._unsubRate();
+      this._unsubRate = null;
+      console.error('[Executor] initRateFetching failed:', err);
       throw err;
     }
   }
@@ -272,7 +280,7 @@ export class Executor extends EventEmitter {
           dryRun: this.config.dryRun ?? false,
           forcedSignal: options.forcedSignal ?? null,
         };
-        result = await this.signalExecutor.execute(cleanData, this.config, this.requireLido, execOptions);
+        result = await this.signalExecutor.execute(cleanData, this.config, execOptions);
       } catch (err) {
         console.error('[Executor] runPipeline failed:', err);
         // Non-breaking: continue
@@ -331,9 +339,8 @@ export class Executor extends EventEmitter {
    * The pipeline computes the signal naturally from the injected price (no forcing).
    * Requires manual signal mode (paused).
    *
-   * For non-Lido mode: targetMidPrice = mu * (1 + bpsDiff/10000)
-   * For Lido mode:     targetRatio = mu * (1 + bpsDiff/10000)
-   *                    targetMidPrice = targetRatio * currentLidoPrice
+   * targetMidPrice = mu * (1 + bpsDiff/10000)
+   * For detrended pairs: mu is in detrended space, reversed via rate0/rate1
    *
    * @param {number} bpsDiff - BPS offset from mean (positive = above, negative = below)
    * @returns {Object|null} Injection info, or null if failed
@@ -352,13 +359,13 @@ export class Executor extends EventEmitter {
       return null;
     }
 
-    const thresholdInfo = this.signalExecutor.getThresholdInfo(cleanData, this.config, this.requireLido);
+    const thresholdInfo = this.signalExecutor.getThresholdInfo(cleanData, this.config);
     if (!thresholdInfo) {
       console.error('[Executor] injectSignal: unable to compute thresholds');
       return null;
     }
 
-    // meanMidPrice is already Lido-adjusted (mu * lidoPrice) by getThresholdInfo
+    // meanMidPrice is already detrend-adjusted (mu * rate0 / rate1) by getThresholdInfo
     const { meanMidPrice } = thresholdInfo;
     if (!meanMidPrice || meanMidPrice <= 0) {
       console.error('[Executor] injectSignal: mean mid price not available');
@@ -371,16 +378,26 @@ export class Executor extends EventEmitter {
       `target_midPrice=${targetMidPrice.toFixed(8)}`
     );
 
-    // Convert midPrice → sqrtPriceX96
-    // midPrice = (sqrtPriceX96 / 2^96)^2 → sqrtPriceX96 = sqrt(midPrice) * 2^96
-    const sqrtPriceX96 = BigInt(Math.round(Math.sqrt(targetMidPrice) * (2 ** 96)));
+    // For Uniswap V3: convert midPrice → sqrtPriceX96
+    // For non-Uniswap: pass midPrice directly
+    const isUniswap = !this.config.dex || this.config.dex === 'uniswap-v3';
 
-    // Approximate tick: tick = floor(log(midPrice) / log(1.0001))
-    const tick = Math.floor(Math.log(targetMidPrice) / Math.log(1.0001));
+    let sqrtPriceX96, tick, injectedMidPrice;
+    if (isUniswap) {
+      // midPrice = (sqrtPriceX96 / 2^96)^2 → sqrtPriceX96 = sqrt(midPrice) * 2^96
+      sqrtPriceX96 = BigInt(Math.round(Math.sqrt(targetMidPrice) * (2 ** 96)));
+      // Approximate tick: tick = floor(log(midPrice) / log(1.0001))
+      tick = Math.floor(Math.log(targetMidPrice) / Math.log(1.0001));
+      injectedMidPrice = null;
+    } else {
+      sqrtPriceX96 = 0n;
+      tick = 0;
+      injectedMidPrice = targetMidPrice;
+    }
 
     // Compute expected signal at target price (what the pipeline will compute after inject)
     // targetValue in threshold space: mu * (1 + bpsDiff/10000)
-    // Works for both Lido (ratio space) and non-Lido (price space) since mu is always in threshold space
+    // Works for both detrended (ratio space) and raw (price space) since mu is always in threshold space
     const { mu, thresholdHigh, thresholdLow } = thresholdInfo.thresholds;
     const targetValue = mu * (1 + bpsDiff / 10000);
     let expectedSignal;
@@ -394,6 +411,7 @@ export class Executor extends EventEmitter {
       sqrtPriceX96,
       tick,
       targetMidPrice,
+      midPrice: injectedMidPrice,
       armed: true,
     };
 
@@ -419,7 +437,7 @@ export class Executor extends EventEmitter {
   getThresholdInfo() {
     this.cleanDataManager.updateClean();
     const cleanData = this.cleanDataManager.getCleanData();
-    return this.signalExecutor.getThresholdInfo(cleanData, this.config, this.requireLido);
+    return this.signalExecutor.getThresholdInfo(cleanData, this.config);
   }
 
   /**
@@ -461,7 +479,7 @@ export class Executor extends EventEmitter {
 
 
   /**
-   * Stop all background processes (strategy timers, Lido polling, etc.).
+   * Stop all background processes (strategy timers, rate polling, etc.).
    */
   /**
    * End cycle analysis in the correct logger context (ALS).
@@ -481,9 +499,14 @@ export class Executor extends EventEmitter {
 
   /**
    * Inject a dummy swap event via the consumer.
+   * Supports both Uniswap V3 (sqrtPriceX96 as BigInt) and non-Uniswap (midPrice as number) pools.
+   * @param {number} blockNumber
+   * @param {BigInt|string} sqrtPriceX96 - sqrtPriceX96 value (BigInt for Uniswap, '0' for non-Uniswap)
+   * @param {number} tick - tick value (0 for non-Uniswap)
+   * @param {number|null} [midPrice] - pre-computed midPrice (for non-Uniswap adapters)
    * @private
    */
-  async _emitDummySwap(blockNumber, sqrtPriceX96, tick) {
+  async _emitDummySwap(blockNumber, sqrtPriceX96, tick, midPrice = null) {
     if (!this.swapConsumer) {
       console.warn('[Executor] Cannot inject dummy swap: swapConsumer not set');
       return false;
@@ -500,6 +523,7 @@ export class Executor extends EventEmitter {
       liquidity: lastSwap.liquidity != null ? BigInt(lastSwap.liquidity) : 0n,
       tick,
       blockNumber,
+      midPrice,
     });
     return true;
   }
@@ -513,9 +537,10 @@ export class Executor extends EventEmitter {
       this.strategy.stop();
     }
 
-    // Stop Lido polling
-    if (this.lidoFetcher) {
-      this.lidoFetcher.stopPolling();
+    // Unsubscribe from shared fetchers (auto-stops polling when last subscriber leaves)
+    if (this._unsubRate) {
+      this._unsubRate();
+      this._unsubRate = null;
     }
   }
 }

@@ -1,8 +1,8 @@
 /**
- * DataStore - Manages raw data storage for swaps and Lido.
+ * DataStore - Manages raw data storage for swaps and generic exchange rates.
  *
  * Responsibilities:
- * - Stores raw swap and Lido arrays in memory
+ * - Stores raw swap and exchange rate arrays in memory
  * - Handles data normalization (timestamp, midPrice calculation)
  * - Persists data to files
  * - Trims old data beyond the configured window
@@ -20,46 +20,39 @@ export class DataStore {
   /**
    * @param {Object} config
    * @param {string} config.swapFilePath - Path to swap history file
-   * @param {string} config.lidoFilePath - Path to Lido history file
    * @param {number} [config.timeWindowDays] - Days of data to retain (time-based mode)
    * @param {number} [config.windowBlocks] - Number of blocks to retain (block-based mode)
-   * @param {number} [config.lidoWindowSecs] - Seconds of Lido data to retain (always time-based, since Lido is mainnet-only)
    */
   constructor(config) {
     if (!config.swapFilePath) {
       throw new Error('[DataStore] config.swapFilePath is required');
-    }
-    if (!config.lidoFilePath) {
-      throw new Error('[DataStore] config.lidoFilePath is required');
     }
     if (!config.timeWindowDays && !config.windowBlocks) {
       throw new Error('[DataStore] Either config.timeWindowDays or config.windowBlocks is required');
     }
 
     this.swapFilePath = config.swapFilePath;
-    this.lidoFilePath = config.lidoFilePath;
     this.timeWindowDays = config.timeWindowDays;
     this.windowBlocks = config.windowBlocks;
-    // Lido is always on Ethereum mainnet, so trim by time regardless of swap trimming mode.
-    // Caller should derive this from the swap window with a 1.2x buffer.
-    this.lidoWindowSecs = config.lidoWindowSecs;
 
     this.swaps = [];
-    this.lido = [];
+    this.rates = {};                    // Generic exchange rates keyed by symbol
     this.latestBlockNumber = null;      // For swap block-based trimming
   }
 
   /**
    * Initialize with historical data.
    * @param {Array<Object>} swaps - Historical swaps
-   * @param {Array<Object>} lido - Historical Lido records
+   * @param {Object} [opts] - Options object: { rates?: { [symbol]: Array<{ blockNumber, rate, timestamp }> } }
    */
-  initialize(swaps, lido) {
+  initialize(swaps, opts) {
     this.swaps = swaps.map(s => this.normalizeSwap(s));
-    this.lido = lido.map(r => this.normalizeLido(r));
 
-    // Ensure Lido records are sorted by timestamp (required for pointer-based matching)
-    this.lido.sort((a, b) => a.timestamp - b.timestamp);
+    if (opts && typeof opts === 'object' && !Array.isArray(opts)) {
+      if (opts.rates) {
+        this.rates = { ...opts.rates };
+      }
+    }
 
     // Track latest block for block-based trimming (swaps only)
     if (this.windowBlocks) {
@@ -69,9 +62,8 @@ export class DataStore {
     }
 
     this.trimSwaps();
-    this.trimLido();
 
-    console.log(`[DataStore] Initialized with ${this.swaps.length} swaps and ${this.lido.length} Lido records`);
+    console.log(`[DataStore] Initialized with ${this.swaps.length} swaps`);
   }
 
   /**
@@ -92,62 +84,21 @@ export class DataStore {
       normalized.blockNumber = Number(normalized.blockNumber);
     }
 
-    // Calculate midPrice from sqrtPriceX96 if not already present
-    if (normalized.midPrice === undefined && swap.sqrtPriceX96) {
+    // Use pre-computed midPrice if present (non-Uniswap adapters), else derive from sqrtPriceX96
+    if (normalized.midPrice != null) {
+      normalized.midPrice = Number(normalized.midPrice);
+    } else if (swap.sqrtPriceX96) {
       const sqrtPrice = Number(swap.sqrtPriceX96);
       const sqrtRatio = sqrtPrice / Math.pow(2, 96);
       normalized.midPrice = Math.pow(sqrtRatio, 2);
+    }
 
-      // Validate calculated midPrice
-      if (!Number.isFinite(normalized.midPrice)) {
-        throw new Error(`[DataStore] Invalid midPrice calculated from sqrtPriceX96=${swap.sqrtPriceX96}`);
-      }
+    // Validate calculated/provided midPrice
+    if (normalized.midPrice != null && !Number.isFinite(normalized.midPrice)) {
+      throw new Error(`[DataStore] Invalid midPrice: ${normalized.midPrice} (sqrtPriceX96=${swap.sqrtPriceX96})`);
     }
 
     return normalized;
-  }
-
-  /**
-   * Normalize a Lido record.
-   * @param {Object} record - Raw Lido record
-   * @returns {Object} - Normalized Lido record with timestamp, blockNumber, and lidoPrice
-   */
-  normalizeLido(record) {
-    // GraphQL returns blockTime, but we also support timestamp for compatibility
-    const timestamp = Number(record.blockTime || record.timestamp);
-
-    // GraphQL returns block, normalize to blockNumber
-    const blockNumber = record.block !== undefined
-      ? Number(record.block)
-      : (record.blockNumber !== undefined ? Number(record.blockNumber) : undefined);
-
-    const totalPooledEther = Number(record.totalPooledEther);
-    const totalShares = Number(record.totalShares);
-
-    // Calculate or use provided lidoPrice
-    let lidoPrice;
-    if (record.lidoPrice !== undefined) {
-      lidoPrice = Number(record.lidoPrice);
-    } else {
-      // Validate denominator before division
-      if (!totalPooledEther || totalPooledEther === 0) {
-        throw new Error(`[DataStore] Cannot normalize Lido record: totalPooledEther is ${totalPooledEther}`);
-      }
-      lidoPrice = totalShares / totalPooledEther;
-    }
-
-    // Validate numeric results
-    if (!Number.isFinite(lidoPrice)) {
-      throw new Error(`[DataStore] Invalid lidoPrice calculated: ${lidoPrice}`);
-    }
-
-    return {
-      timestamp,
-      blockNumber,
-      totalPooledEther,
-      totalShares,
-      lidoPrice,
-    };
   }
 
   /**
@@ -162,7 +113,7 @@ export class DataStore {
 
     // Update latest block for block-based trimming
     if (this.windowBlocks && normalized.blockNumber) {
-      this.latestBlockNumber = Math.max(this.latestBlockNumber || 0, normalized.blockNumber);
+      this.latestBlockNumber = Math.max(this.latestBlockNumber ?? 0, normalized.blockNumber);
     }
 
     this.trimSwaps();
@@ -180,25 +131,6 @@ export class DataStore {
     console.log(`[DataStore] Appended ${label} @${normalized.timestamp}, n=${this.swaps.length}`);
 
     return normalized;
-  }
-
-  /**
-   * Append a new Lido record to memory and persist to file.
-   * @param {Object} record - New Lido record
-   */
-  async appendLido(record) {
-    const normalized = this.normalizeLido(record);
-    this.lido.push(normalized);
-
-    this.trimLido();
-
-    await fs.promises.appendFile(
-      this.lidoFilePath,
-      JSON.stringify(normalized) + os.EOL,
-      { encoding: 'utf8' }
-    );
-
-    console.log(`[DataStore] Appended Lido @${normalized.timestamp}, n=${this.lido.length}`);
   }
 
   /**
@@ -226,22 +158,6 @@ export class DataStore {
   }
 
   /**
-   * Trim Lido records by time. Lido is always on Ethereum mainnet, so block-based
-   * trimming using L2 windowBlocks would retain far more data than needed.
-   * Uses lidoWindowSecs if configured, otherwise falls back to timeWindowDays.
-   */
-  trimLido() {
-    const windowSecs = this.lidoWindowSecs || (this.timeWindowDays ? this.timeWindowDays * 24 * 3600 : null);
-    if (!windowSecs) return;
-
-    const cutoff = Math.floor(Date.now() / 1000) - windowSecs;
-    const firstInRange = this.lido.findIndex(r => r.timestamp >= cutoff);
-    if (firstInRange > 0) {
-      this.lido.splice(0, firstInRange);
-    }
-  }
-
-  /**
    * Trim records older than the configured time window.
    * @param {Array<Object>} data - Array to trim (modified in place)
    */
@@ -263,14 +179,6 @@ export class DataStore {
   }
 
   /**
-   * Get all Lido records.
-   * @returns {Array<Object>}
-   */
-  getLido() {
-    return this.lido;
-  }
-
-  /**
    * Get the latest swap.
    * @returns {Object|null}
    */
@@ -279,10 +187,48 @@ export class DataStore {
   }
 
   /**
-   * Get the latest Lido record.
-   * @returns {Object|null}
+   * Append a generic exchange rate record.
+   * @param {string} symbol - Rate symbol (e.g., 'wstETH', 'rETH')
+   * @param {Object} record - { blockNumber, rate, timestamp }
    */
-  getLatestLido() {
-    return this.lido.length > 0 ? this.lido[this.lido.length - 1] : null;
+  appendRate(symbol, record) {
+    if (!this.rates[symbol]) {
+      this.rates[symbol] = [];
+    }
+    this.rates[symbol].push(record);
+  }
+
+  /**
+   * Get all exchange rates, keyed by symbol.
+   * @returns {Object} - { [symbol]: Array<{ blockNumber, rate, timestamp }> }
+   */
+  getRates() {
+    return this.rates;
+  }
+
+  /**
+   * Get exchange rates for a specific symbol.
+   * @param {string} symbol - Rate symbol (e.g., 'wstETH', 'rETH')
+   * @returns {Array<Object>} - Array of { blockNumber, rate, timestamp }
+   */
+  getRate(symbol) {
+    return this.rates[symbol] ?? [];
+  }
+
+  /**
+   * Trim each symbol's rate array by time window.
+   * @param {number} windowSecs - Seconds of data to retain
+   */
+  trimRates(windowSecs) {
+    if (!windowSecs) return;
+
+    const cutoff = Math.floor(Date.now() / 1000) - windowSecs;
+    for (const symbol of Object.keys(this.rates)) {
+      const arr = this.rates[symbol];
+      const firstInRange = arr.findIndex(r => r.timestamp >= cutoff);
+      if (firstInRange > 0) {
+        arr.splice(0, firstInRange);
+      }
+    }
   }
 }

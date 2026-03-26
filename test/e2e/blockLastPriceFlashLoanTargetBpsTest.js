@@ -289,7 +289,7 @@ async function unwindToNeutral(signalExecutor, executorConfig, cleanData, tokenS
     signalExecutor.invalidateCaches(executorConfig);
 
     try {
-      const result = await signalExecutor.execute(cleanData, executorConfig, CONFIG.requireLido, {
+      const result = await signalExecutor.execute(cleanData, executorConfig, {
         dryRun: false,
         forcedSignal: unwindSignal,
       });
@@ -544,7 +544,7 @@ async function main() {
 
     // Execute with forced signal
     signalExecutor.invalidateCaches(executorConfig);
-    const round1Result = await signalExecutor.execute(cleanData, executorConfig, CONFIG.requireLido, {
+    const round1Result = await signalExecutor.execute(cleanData, executorConfig, {
       dryRun: false,
       forcedSignal: Signal.TOKEN1_BUY,
     });
@@ -583,7 +583,7 @@ async function main() {
 
     // Execute with forced signal
     signalExecutor.invalidateCaches(executorConfig);
-    const round2Result = await signalExecutor.execute(cleanData, executorConfig, CONFIG.requireLido, {
+    const round2Result = await signalExecutor.execute(cleanData, executorConfig, {
       dryRun: false,
       forcedSignal: Signal.TOKEN0_BUY,
     });

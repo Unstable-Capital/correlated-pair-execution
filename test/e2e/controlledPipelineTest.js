@@ -496,7 +496,6 @@ async function main() {
     const result = await signalExecutor.execute(
       cleanData,
       executorConfig,
-      CONFIG.requireLido,
       { blockNumber: currentBlock, dryRun: skipExecution }
     );
 

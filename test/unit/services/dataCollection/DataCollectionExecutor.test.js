@@ -75,7 +75,7 @@ function createMockCleanDataManager(strategy, initialCleanData = []) {
 function createMockSignalExecutor(thresholdResult) {
   return {
     getThresholdInfo: () => thresholdResult,
-    getThresholdInfoBatch: (_cleanData, _config, _requireLido, bpsArray) =>
+    getThresholdInfoBatch: (_cleanData, _config, bpsArray) =>
       bpsArray.map(() => thresholdResult),
   };
 }
@@ -286,7 +286,7 @@ if (await testAsync('binary search correctly slices cleanData for different wind
       }
       return thresholdResult;
     },
-    getThresholdInfoBatch: (data, config, _requireLido, bpsArray) => {
+    getThresholdInfoBatch: (data, config, bpsArray) => {
       // Validate sliced data via same assertions
       callCount++;
       assert.ok(data.length <= 501, `Small window: expected <=501, got ${data.length}`);
@@ -326,7 +326,7 @@ if (await testAsync('pause prevents pipeline from running', async () => {
   let signalCalled = false;
   const signalExecutor = {
     getThresholdInfo: () => { signalCalled = true; return null; },
-    getThresholdInfoBatch: (_d, _c, _r, bpsArray) => { signalCalled = true; return bpsArray.map(() => null); },
+    getThresholdInfoBatch: (_d, _c, bpsArray) => { signalCalled = true; return bpsArray.map(() => null); },
   };
 
   const outputFile = path.join(tempDir, 'pipeline4.ndjson');

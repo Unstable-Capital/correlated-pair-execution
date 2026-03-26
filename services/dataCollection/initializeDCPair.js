@@ -10,7 +10,6 @@ import { ethers } from 'ethers';
 import path from 'path';
 import fs from 'fs';
 import { fetchHistoricalByBlock } from '../fetchHistorical.js';
-import { fetchHistoricalLido } from '../fetchHistoricalLido.js';
 import { DataStore } from '../dataStore.js';
 import { CleanDataManager } from '../cleanDataManager.js';
 import { BlockLastPriceStrategy } from '../strategies/aggregation/BlockLastPriceStrategy.js';
@@ -18,8 +17,9 @@ import { createSignalExecutor } from '../SignalExecutor.js';
 import { ArithmeticMeanStrategy } from '../strategies/mean/ArithmeticMeanStrategy.js';
 import { retry } from '../retry.js';
 import { chainId as chainIds, avgBlockTimeMs } from '../../config/chains.js';
-import { wstethAddresses } from '../../config/addresses.js';
+import { createPoolAdapter } from '../poolAdapters/registry.js';
 import { loadNdjson } from '../rawDataCache/helpers.js';
+import { parseDetrendSymbols, resolveCurveCoinMapping, fetchPoolFee } from '../pairHelpers.js';
 
 import { erc20Abi } from '../../config/abis/index.js';
 
@@ -35,21 +35,23 @@ import { getBaselineSlippage } from '../../aggregator/slippageConfig.js';
  * @param {Object} config - Global configuration from parseConfig()
  * @param {number} i - Pair index
  * @param {string} runRootDir - Root directory for this run's output
- * @param {Object|null} sharedLidoFetcher - Shared LidoFetcher instance (if any pair requires Lido)
  * @param {Function} [registerFn] - Optional callback to register executor with REPL: ({ executor, label }) => void
+ * @param {import('../rateFetcher.js').RateFetcher|null} sharedRateFetcher - Shared RateFetcher instance (if any pair requires detrending)
  */
-export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher = null, registerFn = null) {
+export async function initializeDCPair(config, i, runRootDir, registerFn = null, sharedRateFetcher = null) {
   const pairPrefix = `[DC Pair ${i}]`;
 
   const chain = config.chain[i];
   const token0 = config.token0[i];
   const token1 = config.token1[i];
   const poolAddress = config.poolAddress[i];
-  const requireLido = config.requireLido[i] ?? false;
-  const lidoInvert = requireLido && wstethAddresses[chain]
-    ? token0.toLowerCase() === wstethAddresses[chain]
-    : false;
   const skipOutlierRemoval = config.skipOutlierRemoval[i] ?? false;
+
+  // Parse detrend string into { token0: symbolOrNull, token1: symbolOrNull }
+  const detrendSymbols = parseDetrendSymbols(
+    config.detrend[i], token0, token1, chain, `${pairPrefix} `,
+  );
+  const requireDetrend = !!(detrendSymbols.token0 || detrendSymbols.token1);
 
   // Parse DC-specific config (windowBlocks already derived from max(dcWindowBlocks) by configParser)
   const dcBpsValues = config.dcBpsValues[i].split(',').map(s => Number(s.trim()));
@@ -77,9 +79,11 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
   const provider = config.provider[i];
 
   // Fetch token decimals for human-readable → wei conversion
+  // Always fetch for non-Uniswap pools (Curve/Fluid need decimals for midPrice)
+  const dex = config.dex?.[i] ?? 'uniswap-v3';
   let token0Decimals = 18;
   let token1Decimals = 18;
-  if (dcDisplayAmountsToken0.length > 0 || dcDisplayAmountsToken1.length > 0) {
+  if (dex !== 'uniswap-v3' || dcDisplayAmountsToken0.length > 0 || dcDisplayAmountsToken1.length > 0) {
     const token0Contract = new ethers.Contract(token0, erc20Abi, provider);
     const token1Contract = new ethers.Contract(token1, erc20Abi, provider);
     [token0Decimals, token1Decimals] = await Promise.all([
@@ -125,8 +129,7 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
     `bps=[${dcBpsValues}], windowBlocks=[${dcWindowBlocks}], ` +
     `fetchQuotes=${dcFetchQuotes}, amountsT0=[${dcDisplayAmountsToken0}], amountsT1=[${dcDisplayAmountsToken1}], ` +
     `quoteBlocksDefault=${dcQuoteBlocksDefault}, ` +
-    `samplePeriod=${dcSamplePeriodMinutes}min (${dcSamplePeriodBlocks} blocks), output=${dcOutputFile}` +
-    (lidoInvert ? ', lidoInvert=true (wstETH is token0)' : '')
+    `samplePeriod=${dcSamplePeriodMinutes}min (${dcSamplePeriodBlocks} blocks), output=${dcOutputFile}`
   );
 
   // Create data directory
@@ -138,8 +141,33 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
   }
 
   const swapFilePath = path.join(dataDir, `${chain}_dc_swap.ndjson`);
-  const lidoFilePath = path.join(dataDir, `${chain}_dc_lido.ndjson`);
   const cleanFilePath = path.join(dataDir, `${chain}_dc_swap_clean.ndjson`);
+
+  // Create pool adapter early — needed for adapter-aware historical fetch
+  const adapterOpts = {
+    token0Address: token0, token1Address: token1,
+    token0Decimals, token1Decimals,
+  };
+  if (dex === 'curve') {
+    const { coinMapping, poolVariant } = await resolveCurveCoinMapping(
+      poolAddress, token0, token1, provider, ethers,
+    );
+    adapterOpts.coinMapping = coinMapping;
+    adapterOpts.poolVariant = poolVariant;
+  }
+  // Fetch pool fee for non-Uniswap DEXes
+  if (dex === 'curve' || dex === 'fluid-dex') {
+    adapterOpts.feeRate = await fetchPoolFee(poolAddress, dex, provider, ethers);
+  }
+  const adapter = createPoolAdapter(dex, adapterOpts);
+
+  const historyOpts = {
+    provider,
+    tokenInfo: {
+      token0: { decimals: token0Decimals, address: token0 },
+      token1: { decimals: token1Decimals, address: token1 },
+    },
+  };
 
   // Fetch historical swaps
   let historicalSwaps;
@@ -154,6 +182,7 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
       maxWindowBlocks,
       chain,
       currentBlock,
+      { adapter, ...historyOpts },
     );
     console.log(`${pairPrefix} Loaded ${historicalSwaps.length} historical swaps.`);
   } catch (err) {
@@ -161,55 +190,37 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
     throw err;
   }
 
-  // Fetch historical Lido data if required (mirrors production pairInitializer)
-  let historicalLido = [];
-  let lidoWindowSecs = null;
-  if (requireLido) {
-    const numericChainId = chainIds[chain];
-    const blockTimeMs = avgBlockTimeMs[numericChainId];
-    if (!blockTimeMs) throw new Error(`No block time configured for chain ${chain} (chainId ${numericChainId})`);
-    lidoWindowSecs = Math.ceil(maxWindowBlocks * blockTimeMs / 1000 * 1.2);
-    const lidoWindowDays = Math.ceil(lidoWindowSecs / 86400);
-    console.log(`${pairPrefix} Lido window: ${maxWindowBlocks} blocks × ${blockTimeMs}ms × 1.2 = ${lidoWindowSecs}s (${(lidoWindowSecs / 86400).toFixed(1)} days)`);
-    try {
-      const rawLido = await fetchHistoricalLido(lidoWindowDays);
-      historicalLido = rawLido.map(rec => {
-        const totalPooledEther = Number(rec.totalPooledEther);
-        if (!Number.isFinite(totalPooledEther) || totalPooledEther === 0) {
-          throw new Error(`Invalid totalPooledEther: ${rec.totalPooledEther}`);
-        }
-        return {
-          blockNumber:      Number(rec.block),
-          timestamp:        Number(rec.blockTime),
-          totalPooledEther,
-          totalShares:      Number(rec.totalShares),
-          lidoPrice:        Number(rec.totalShares) / totalPooledEther,
-        };
-      });
-      console.log(`${pairPrefix} Loaded ${historicalLido.length} historical Lido records.`);
-    } catch (err) {
-      console.error(`${pairPrefix} Failed to fetch historical Lido:`, err);
-      throw err;
+  // Fetch historical rate data for generic detrending
+  let historicalRates = {};
+  if (requireDetrend) {
+    const { ensureRateCached, readCachedRate } = await import('../rawDataCache/rateCache.js');
+    const currentBlock = await retry(() => provider.getBlockNumber(), {
+      label: `${pairPrefix} getBlockNumber (rates)`
+    });
+    const startBlock = currentBlock - maxWindowBlocks;
+    const endBlock = currentBlock;
+
+    for (const sym of [detrendSymbols.token0, detrendSymbols.token1].filter(Boolean)) {
+      await ensureRateCached(sym, startBlock, endBlock, chain, provider);
+      historicalRates[sym] = await readCachedRate(sym, startBlock, endBlock, chain);
+      console.log(`${pairPrefix} Loaded ${historicalRates[sym].length} historical rate records for ${sym}`);
     }
   }
 
   // Create DataStore
   const dataStoreConfig = {
     swapFilePath,
-    lidoFilePath,
     windowBlocks: maxWindowBlocks,
   };
-  if (lidoWindowSecs) {
-    dataStoreConfig.lidoWindowSecs = lidoWindowSecs;
-  }
   const dataStore = new DataStore(dataStoreConfig);
-  dataStore.initialize(historicalSwaps, historicalLido);
+  dataStore.initialize(historicalSwaps, { rates: historicalRates });
 
   // Create aggregation strategy (blockLastPrice only for DC)
   const aggregationStrategy = new BlockLastPriceStrategy({
     windowBlocks: maxWindowBlocks,
     chainId: chainIds[chain],
-    requireLido: requireLido,
+    detrendSymbols,
+    feeRate: adapterOpts.feeRate ?? 0,
   });
 
   // Create CleanDataManager
@@ -217,7 +228,7 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
     strategy: aggregationStrategy,
     dataStore,
     cleanFilePath,
-    requireLido,
+    detrendSymbols,
   });
 
   // Create mean strategy with WASM
@@ -251,8 +262,14 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
     signalBps: dcBpsValues[0], // Will be overridden per-combo
     highPercentile: config.highPercentile[i],
     lowPercentile: config.lowPercentile[i],
-    lidoInvert,
+    detrendSymbols,
   };
+
+  // Pre-initialize shared RateFetcher with a provider (DCExecutor requires it to be initialized)
+  if (requireDetrend && sharedRateFetcher && !sharedRateFetcher.isInitialized()) {
+    await sharedRateFetcher.initialize(provider);
+    console.log(`${pairPrefix} Pre-initialized shared RateFetcher with provider`);
+  }
 
   // Create DataCollectionExecutor
   const executor = new DataCollectionExecutor({
@@ -274,8 +291,8 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
     dcSamplePeriodBlocks,
     chain,
     poolAddress,
-    requireLido,
-    lidoFetcher: requireLido ? sharedLidoFetcher : null,
+    rateFetcher: requireDetrend ? sharedRateFetcher : null,
+    detrendSymbols,
     queueName: `dc-runSignal-${i}`,
     token0Address: token0,
     token1Address: token1,
@@ -347,10 +364,19 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
   executor.writeSessionStart(resumeInfo);
 
   // Use shared swap subscription from config (one WSS per chain+pool)
-  const sharedSwapSub = config.swapSubscriptions[i];
-  sharedSwapSub.addConsumer(
-    async (swap) => { executor.emit('newSwap', swap); }
-  );
+  // Reuse adapter created earlier for historical fetch
+  let sharedSwapSub = config.swapSubscriptions[i];
+  if (!sharedSwapSub) {
+    const wsSub = config.wsBlockSubscriptions[i];
+    if (wsSub) {
+      sharedSwapSub = wsSub.addSwapPool(poolAddress, adapter);
+    }
+  }
+  if (sharedSwapSub) {
+    sharedSwapSub.addConsumer(
+      async (swap) => { executor.emit('newSwap', swap); }
+    );
+  }
 
   // Subscribe to block events for BlockLastPriceStrategy
   provider.on('block', (blockNumber) => {
@@ -360,7 +386,7 @@ export async function initializeDCPair(config, i, runRootDir, sharedLidoFetcher 
   // Register with REPL if callback provided
   if (registerFn) {
     const label = `${chain}_${token0.slice(0, 8)}_${token1.slice(0, 8)}_dc`;
-    registerFn({ executor, label });
+    registerFn({ executor, label, chain, walletIndex: config.walletIndex[i], mode: 'dataCollection' });
   }
 
   console.log(`${pairPrefix} Data collection pair initialized and subscribed`);

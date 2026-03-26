@@ -52,59 +52,15 @@ test('creates strategy with custom config', () => {
 });
 
 // extractValues tests
-test('extractValues extracts lastMidPrice in non-Lido mode', () => {
+test('extractValues extracts lastMidPrice', () => {
   const strategy = new ArithmeticMeanStrategy();
   const cleanData = cleanDataFixtures.stable;
 
-  const values = strategy.extractValues(cleanData, false);
+  const values = strategy.extractValues(cleanData);
 
   assert.strictEqual(values.length, 10);
   assert.strictEqual(values[0], 1.0);
   assert.strictEqual(values[1], 1.001);
-});
-
-test('extractValues calculates ratio in Lido mode', () => {
-  const strategy = new ArithmeticMeanStrategy();
-  const cleanData = cleanDataFixtures.withLido;
-
-  const values = strategy.extractValues(cleanData, true);
-
-  assert.strictEqual(values.length, 10);
-  // Ratio = lastMidPrice / lidoPrice = 1.100 / 1.1 = 1.0
-  assertApprox(values[0], 1.0, 0.001);
-});
-
-test('extractValues calculates inverted ratio in Lido mode (wstETH is token0)', () => {
-  const strategy = new ArithmeticMeanStrategy();
-  // Inverted: midPrice = WETH/wstETH ≈ 0.909, lidoPrice = 1.1
-  // Normalized ratio = midPrice * lidoPrice = 0.909 * 1.1 ≈ 1.0
-  const cleanData = cleanDataFixtures.withLido.map(r => ({
-    ...r,
-    lastMidPrice: 1 / r.lastMidPrice, // Invert: wstETH/WETH → WETH/wstETH
-  }));
-
-  const values = strategy.extractValues(cleanData, true, true); // lidoInvert=true
-
-  assert.strictEqual(values.length, 10);
-  // Inverted ratio: (1/1.100) * 1.1 ≈ 1.0
-  assertApprox(values[0], 1.0, 0.001);
-});
-
-test('_extractValuesFast matches extractValues in lidoInvert mode', () => {
-  const strategy = new ArithmeticMeanStrategy();
-  const cleanData = cleanDataFixtures.withLido.map(r => ({
-    ...r,
-    lastMidPrice: 1 / r.lastMidPrice,
-  }));
-
-  const slow = strategy.extractValues(cleanData, true, true);
-  const { values: buf, count } = strategy._extractValuesFast(cleanData, true, true);
-  const fast = Array.from(buf.subarray(0, count));
-
-  assert.strictEqual(slow.length, fast.length);
-  for (let i = 0; i < slow.length; i++) {
-    assertApprox(slow[i], fast[i], 1e-10, `value[${i}]`);
-  }
 });
 
 test('extractValues filters out zero and negative values', () => {
@@ -116,7 +72,7 @@ test('extractValues filters out zero and negative values', () => {
     { lastMidPrice: 1.5 },
   ];
 
-  const values = strategy.extractValues(cleanData, false);
+  const values = strategy.extractValues(cleanData);
 
   assert.strictEqual(values.length, 2);
   assert.strictEqual(values[0], 1.0);
@@ -219,7 +175,7 @@ test('computeThresholds returns null for insufficient data', () => {
   const strategy = new ArithmeticMeanStrategy();
   const cleanData = [{ lastMidPrice: 1.0 }]; // Only 1 record
 
-  const result = strategy.computeThresholds(cleanData, { highPct: 95, lowPct: 5, requireLido: false });
+  const result = strategy.computeThresholds(cleanData, { highPct: 95, lowPct: 5 });
 
   assert.strictEqual(result.mu, null);
   assert.strictEqual(result.thresholdHigh, null);
@@ -230,7 +186,7 @@ test('computeThresholds returns complete result for valid data', () => {
   const strategy = new ArithmeticMeanStrategy();
   const cleanData = cleanDataFixtures.stable;
 
-  const result = strategy.computeThresholds(cleanData, { highPct: 95, lowPct: 5, requireLido: false });
+  const result = strategy.computeThresholds(cleanData, { highPct: 95, lowPct: 5 });
 
   assert.ok(result.mu !== null, 'mu should not be null');
   assert.ok(result.thresholdHigh !== null, 'thresholdHigh should not be null');
@@ -240,48 +196,15 @@ test('computeThresholds returns complete result for valid data', () => {
   assert.ok(result.currentValuePercentile >= 0 && result.currentValuePercentile <= 100, 'percentile in valid range');
 });
 
-test('computeThresholds works with Lido mode', () => {
-  const strategy = new ArithmeticMeanStrategy();
-  const cleanData = cleanDataFixtures.withLido;
-
-  const result = strategy.computeThresholds(cleanData, { highPct: 95, lowPct: 5, requireLido: true });
-
-  assert.ok(result.mu !== null);
-  // In Lido mode, values should be ratios close to 1.0
-  assertApprox(result.mu, 1.0, 0.01, 'mu in Lido mode');
-});
-
 test('computeThresholds handles large dataset', () => {
   const strategy = new ArithmeticMeanStrategy();
   const cleanData = cleanDataFixtures.large;
 
-  const result = strategy.computeThresholds(cleanData, { highPct: 95, lowPct: 5, requireLido: false });
+  const result = strategy.computeThresholds(cleanData, { highPct: 95, lowPct: 5 });
 
   assert.ok(result.mu !== null);
   assert.ok(result.thresholdHigh > result.thresholdLow);
   console.log(`  Large dataset: n=${cleanData.length}, mu=${result.mu.toFixed(6)}, sigma inferred from thresholds`);
-});
-
-test('computeThresholds works with Lido inverted mode (lidoInvert=true)', () => {
-  const strategy = new ArithmeticMeanStrategy();
-  // Invert midPrice (as if wstETH is token0 → WETH/wstETH)
-  const cleanData = cleanDataFixtures.withLido.map(r => ({
-    ...r,
-    lastMidPrice: 1 / r.lastMidPrice,
-  }));
-
-  const result = strategy.computeThresholds(cleanData, {
-    highPct: 95,
-    lowPct: 5,
-    requireLido: true,
-    lidoInvert: true,
-  });
-
-  assert.ok(result.mu !== null, 'mu should not be null');
-  // Inverted ratio = midPrice * lidoPrice ≈ (1/1.1) * 1.1 ≈ 1.0
-  assertApprox(result.mu, 1.0, 0.01, 'mu in Lido inverted mode');
-  assert.ok(result.thresholdHigh > result.thresholdLow, 'thresholds should be ordered');
-  assert.ok(typeof result.currentValue === 'number', 'currentValue should be a number');
 });
 
 console.log('\nAll tests completed');

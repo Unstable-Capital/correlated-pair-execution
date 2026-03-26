@@ -9,7 +9,6 @@ import fs from "fs";
 import { fileURLToPath } from "url";
 import readline from "readline";
 import { fetchHistorical, fetchHistoricalByBlock } from "./fetchHistorical.js";
-import { fetchHistoricalLido } from "./fetchHistoricalLido.js";
 import { Executor } from "./executor.js";
 import { DataStore } from "./dataStore.js";
 import { CleanDataManager } from "./cleanDataManager.js";
@@ -18,14 +17,15 @@ import { BlockLastPriceStrategy } from "./strategies/aggregation/BlockLastPriceS
 import { createSignalExecutor } from "./SignalExecutor.js";
 import { ArithmeticMeanStrategy } from "./strategies/mean/ArithmeticMeanStrategy.js";
 import { erc20Abi, uniswapPoolAbi as poolAbi } from "../config/abis/index.js";
-import { address, wstethAddresses } from "../config/addresses.js";
+import { address } from "../config/addresses.js";
+import { parseDetrendSymbols, resolveCurveCoinMapping, fetchPoolFee } from "./pairHelpers.js";
 import { TokenService } from "./TokenService.js";
 import { getAllApprovalAddresses } from "../aggregator/list.js";
 import { retry } from "./retry.js";
 import { LendingProviderManager } from "../leverage/providers/index.js";
 import { runWithLoggerContext, createFileStream } from "./logger.js";
 import { NdjsonLogger } from "./NdjsonLogger.js";
-import { getFlashLoanExecutorAddress } from "../config/urls.js";
+import { getFlashLoanExecutorAddress, rpcUrl } from "../config/urls.js";
 import { fetchPosition } from "./utils.js";
 import { checkFlashLoanLiquidityForToken, useFlashLoan, FlashLoanExecutor, preApproveFlashLoan } from "../leverage/flashLoan/index.js";
 import { getChainAddresses } from "@morpho-org/blue-sdk";
@@ -37,8 +37,6 @@ import { getBaselineSlippage } from "../aggregator/slippageConfig.js";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Lido history file path
-const LIDO_FILE = process.env.LIDO_FILE || path.join(__dirname, "..", "lidoHistory.ndjson");
 
 /**
  * Prompt user to resolve orphan markets (positions in markets not selected as best markets).
@@ -283,10 +281,10 @@ async function assertPoolTokenOrdering(cfg, pairIndex) {
  * @param {object} config - Global configuration object from parseConfig()
  * @param {number} i - Pair index
  * @param {string} runRootDir - Root directory for this run's output
- * @param {LidoFetcher|null} sharedLidoFetcher - Shared LidoFetcher instance (if any pair requires Lido)
  * @param {Function|null} registerExecutor - Callback to register executor for shutdown
+ * @param {import('./rateFetcher.js').RateFetcher|null} sharedRateFetcher - Shared RateFetcher instance (if any pair requires detrending)
  */
-export async function initializePair(config, i, runRootDir, sharedLidoFetcher = null, registerExecutor = null) {
+export async function initializePair(config, i, runRootDir, registerExecutor = null, sharedRateFetcher = null) {
   const pairCount = config.chain.length;
   const pairPrefix = `[Pair ${i}]`;
 
@@ -297,11 +295,6 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
     signer: config.wallet[i],
     token0: config.token0[i],
     token1: config.token1[i],
-    requireLido: config.requireLido[i],
-    // Autodetect: if wstETH is token0, Lido ratio formula must invert (multiply instead of divide)
-    lidoInvert: config.requireLido[i] && wstethAddresses[config.chain[i]]
-      ? config.token0[i].toLowerCase() === wstethAddresses[config.chain[i]]
-      : false,
     poolAddress: config.poolAddress[i],
     timeWindowDays: config.timeWindowDays[i],
     highPercentile: config.highPercentile[i],
@@ -334,9 +327,20 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
     skipOutlierRemoval: config.skipOutlierRemoval[i],
     // Quote ranking: true = rank by net-of-gas USD value (uses Chainlink ETH/USD), false = rank by gross output
     quoteNetGas: config.quoteNetGas[i],
+    // DEX type: 'uniswap-v3' (default), 'curve', 'fluid-dex'
+    dex: config.dex[i] ?? 'uniswap-v3',
+    // Borrow direction: which lending directions are expected ('token0', 'token1', 'both')
+    borrowDirection: config.borrowDirection?.[i] ?? 'both',
     // Global flags (not per-pair)
     dryRun: config.dryRun ?? false,
   };
+
+  // Parse detrend string into { token0: symbolOrNull, token1: symbolOrNull }
+  cfg.detrendSymbols = parseDetrendSymbols(
+    config.detrend[i], config.token0[i], config.token1[i], config.chain[i],
+  );
+  const detrendSymbols = cfg.detrendSymbols;
+  const requireDetrend = !!(detrendSymbols.token0 || detrendSymbols.token1);
 
   // Prime nonce cache for first transaction (saves ~3s on first tx of each cycle)
   // This goes through the rate limiter queue and caches the result in the provider closure
@@ -368,12 +372,17 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
   }
 
   // Ensure configured token addresses match pool's token0/token1 ordering
-  try {
-    await assertPoolTokenOrdering(cfg, i);
-    console.log(`[Pair ${i}] [Main] Uniswap pool token addresses match config.`);
-  } catch (error) {
-    console.error(`[Pair ${i}] [Main] Uniswap pool token addresses verification failed:`, error?.message || error);
-    process.exit(1);
+  // Only applies to Uniswap V3 pools (Curve/Fluid don't expose token0()/token1() methods)
+  if (cfg.dex === 'uniswap-v3') {
+    try {
+      await assertPoolTokenOrdering(cfg, i);
+      console.log(`[Pair ${i}] [Main] Uniswap pool token addresses match config.`);
+    } catch (error) {
+      console.error(`[Pair ${i}] [Main] Uniswap pool token addresses verification failed:`, error?.message || error);
+      process.exit(1);
+    }
+  } else {
+    console.log(`[Pair ${i}] [Main] Skipping pool token ordering check for ${cfg.dex} pool`);
   }
 
   // Validate slippage config exists for both swap directions (panic early if missing)
@@ -476,12 +485,19 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       // Check for orphan markets (positions in markets not in best markets)
       const orphanMarkets = cfg.lendingProviderManager.getOrphanMarkets();
       if (orphanMarkets.length > 0) {
-        const choice = await promptOrphanMarketResolution({
-          manager: cfg.lendingProviderManager,
-          orphanMarkets,
-          tokenService: cfg.tokenService,
-          userAddress: cfg.signer.address,
-        });
+        let choice;
+        if (config.commandFile) {
+          // Non-interactive mode: auto-include orphans so command-file execution isn't blocked
+          console.log(`[Main] Command-file mode: auto-including ${orphanMarkets.length} orphan market(s)`);
+          choice = 'include';
+        } else {
+          choice = await promptOrphanMarketResolution({
+            manager: cfg.lendingProviderManager,
+            orphanMarkets,
+            tokenService: cfg.tokenService,
+            userAddress: cfg.signer.address,
+          });
+        }
 
         if (choice === 'include') {
           // NOTE: This replaces computed best markets with orphan markets for affected slots
@@ -502,6 +518,24 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
           console.log('[Main] User chose to exit.');
           process.exit(0);
         }
+      }
+
+      // Validate borrowDirection: ensure required borrow markets exist
+      const bestBorrow = cfg.lendingProviderManager.bestMarkets?.bestBorrow;
+      const dir = cfg.borrowDirection;
+      if (dir === 'both' || dir === 'token0') {
+        if (!bestBorrow?.token0) {
+          throw new Error(`borrowDirection=${dir} requires a borrow market for token0, but none was found`);
+        }
+      }
+      if (dir === 'both' || dir === 'token1') {
+        if (!bestBorrow?.token1) {
+          throw new Error(`borrowDirection=${dir} requires a borrow market for token1, but none was found`);
+        }
+      }
+      if (dir !== 'both') {
+        const missing = dir === 'token0' ? 'token1' : 'token0';
+        console.log(`${pairPrefix} [Main] borrowDirection=${dir} — ${missing} borrow signals will be suppressed`);
       }
     } catch (error) {
       console.error('[Main] Failed to initialize lending providers:', error);
@@ -536,11 +570,31 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
 
       // Initialize flash loan executor if configured
       const walletIndex = config.walletIndex[i];
-      const flashLoanExecutorAddress = config.flashLoanExecutorAddress[i] || getFlashLoanExecutorAddress(cfg.chain, walletIndex);
+      const csvExecutorAddr = config.flashLoanExecutorAddress[i];
+      // Validate CSV address is a real Ethereum address (not "0" from misaligned CSV columns)
+      const validCsvAddr = csvExecutorAddr && /^0x[0-9a-fA-F]{40}$/.test(csvExecutorAddr) ? csvExecutorAddr : null;
+      let flashLoanExecutorAddress = validCsvAddr || getFlashLoanExecutorAddress(cfg.chain, walletIndex);
       if (!flashLoanExecutorAddress) {
-        console.error(`[Main] No FlashLoanExecutor address for chain "${cfg.chain}" wallet ${walletIndex}. ` +
-          `Set FLASH_LOAN_EXECUTOR_ADDRESS_${cfg.chain.toUpperCase()}_WALLET${walletIndex} or FLASH_LOAN_EXECUTOR_ADDRESS_${cfg.chain.toUpperCase()}.`);
-        process.exit(1);
+        console.log(`[Pair ${i}] [Main] No executor found for ${cfg.chain} wallet ${walletIndex}, auto-deploying...`);
+        try {
+          const { ensureExecutorDeployed } = await import('./deployExecutor.js');
+          flashLoanExecutorAddress = await ensureExecutorDeployed(
+            cfg.chain, walletIndex,
+            config.wallet[i].privateKey,
+            rpcUrl[cfg.chain],
+          );
+          console.log(`[Pair ${i}] [Main] Executor deployed: ${flashLoanExecutorAddress}`);
+          // Invalidate nonce cache — forge deploy consumed nonces outside ethers/rateLimiter
+          if (cfg.signer.provider.invalidateCachedNonce) {
+            cfg.signer.provider.invalidateCachedNonce();
+          }
+          // Re-prime with fresh nonce from RPC
+          await cfg.signer.provider.send('eth_getTransactionCount', [cfg.signer.address, 'pending']);
+          console.log(`[Pair ${i}] [Main] Nonce cache refreshed after deploy`);
+        } catch (err) {
+          console.error(`[Pair ${i}] [Main] FlashLoanExecutor deployment failed for ${cfg.chain} wallet ${walletIndex}: ${err.message}`);
+          process.exit(1);
+        }
       }
 
       // Verify executor contract is deployed (not an EOA)
@@ -722,6 +776,41 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       console.warn(`[Main] Failed to warm UniswapDirect cache: ${err.message}`);
     }
 
+    // Create pool adapter early — needed for adapter-aware historical fetch
+    // (also reused later for chainWss subscription)
+    const { createPoolAdapter } = await import('./poolAdapters/registry.js');
+    const dex = config.dex[i] ?? 'uniswap-v3';
+    const adapterOpts = {
+      token0Address: cfg.token0,
+      token1Address: cfg.token1,
+      token0Decimals: cfg.tokenService.token0.decimals,
+      token1Decimals: cfg.tokenService.token1.decimals,
+    };
+    // For Curve pools, resolve coinMapping from on-chain coins() to handle multi-coin pools
+    if (dex === 'curve') {
+      const { coinMapping, poolVariant } = await resolveCurveCoinMapping(
+        cfg.poolAddress, cfg.token0, cfg.token1, cfg.signer.provider, ethers,
+      );
+      adapterOpts.coinMapping = coinMapping;
+      adapterOpts.poolVariant = poolVariant;
+      console.log(`${pairPrefix} [Main] Curve coin mapping: ${JSON.stringify(coinMapping)}, variant: ${poolVariant}`);
+    }
+    // Fetch pool fee for non-Uniswap DEXes (used for mid-price adjustment)
+    if (dex === 'curve' || dex === 'fluid-dex') {
+      adapterOpts.feeRate = await fetchPoolFee(cfg.poolAddress, dex, cfg.signer.provider, ethers);
+    }
+    const adapter = createPoolAdapter(dex, adapterOpts);
+    console.log(`${pairPrefix} [Main] Created ${dex} pool adapter with decimals (${cfg.tokenService.token0.decimals}, ${cfg.tokenService.token1.decimals})`);
+
+    // Historical fetch opts — passed through to adapter.fetchHistoricalSwaps()
+    const historyOpts = {
+      provider: cfg.signer.provider,
+      tokenInfo: {
+        token0: { decimals: cfg.tokenService.token0.decimals, address: cfg.token0, symbol: cfg.tokenService.token0.symbol },
+        token1: { decimals: cfg.tokenService.token1.decimals, address: cfg.token1, symbol: cfg.tokenService.token1.symbol },
+      },
+    };
+
     let historicalSwaps;
     try {
       if (cfg.strategyType === 'blockLastPrice') {
@@ -737,6 +826,7 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
           cfg.windowBlocks,
           cfg.chain,
           currentBlock,
+          { adapter, ...historyOpts },
         );
       } else {
         // For time-based strategy, fetch by time window
@@ -744,6 +834,7 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
           cfg.poolAddress,
           cfg.timeWindowDays,
           cfg.chain,
+          { adapter, ...historyOpts },
         );
       }
       console.log(`[Main] Loaded ${historicalSwaps.length} historical swaps.`);
@@ -752,42 +843,24 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       throw err;
     }
 
-    // Compute Lido time window (with 1.2x buffer) once — used for both historical fetch and DataStore trimming.
-    // Lido is always on Ethereum mainnet, so we derive a time-based window from the swap chain's block/time window.
-    let lidoWindowSecs = null;
-    if (cfg.strategyType === 'blockLastPrice' && cfg.windowBlocks) {
-      const numericChainId = chainIds[cfg.chain];
-      const blockTimeMs = avgBlockTimeMs[numericChainId];
-      if (!blockTimeMs) throw new Error(`No block time configured for chain ${cfg.chain} (chainId ${numericChainId}). Add it to avgBlockTimeMs in config/chains.js`);
-      lidoWindowSecs = Math.ceil(cfg.windowBlocks * blockTimeMs / 1000 * 1.2);
-      console.log(`[Main] Lido window: ${cfg.windowBlocks} blocks × ${blockTimeMs}ms × 1.2 = ${lidoWindowSecs}s (${(lidoWindowSecs / 86400).toFixed(1)} days)`);
-    } else if (cfg.timeWindowDays) {
-      lidoWindowSecs = Math.ceil(cfg.timeWindowDays * 24 * 3600 * 1.2);
-      console.log(`[Main] Lido window: ${cfg.timeWindowDays} days × 1.2 = ${lidoWindowSecs}s (${(lidoWindowSecs / 86400).toFixed(1)} days)`);
-    }
+    // Fetch historical rate data for generic detrending
+    let historicalRates = {};
+    if (requireDetrend) {
+      const { ensureRateCached, readCachedRate } = await import('./rawDataCache/rateCache.js');
+      const provider = cfg.signer.provider;
+      const currentBlock = await retry(() => provider.getBlockNumber(), {
+        label: '[Main] getBlockNumber (rates)'
+      });
+      const startBlock = cfg.strategyType === 'blockLastPrice'
+        ? currentBlock - cfg.windowBlocks
+        : currentBlock - Math.ceil((cfg.timeWindowDays * 24 * 3600 * 1000) / (avgBlockTimeMs[chainIds[cfg.chain]] ?? 2000));
+      const endBlock = currentBlock;
 
-    let historicalLido = [];
-    if (cfg.requireLido) {
-      if (cfg.lidoInvert) {
-        console.log(`[Main] Lido invert mode: wstETH is token0, ratio formula will multiply instead of divide`);
+      for (const sym of [detrendSymbols.token0, detrendSymbols.token1].filter(Boolean)) {
+        await ensureRateCached(sym, startBlock, endBlock, cfg.chain, provider);
+        historicalRates[sym] = await readCachedRate(sym, startBlock, endBlock, cfg.chain);
+        console.log(`[Main] Loaded ${historicalRates[sym].length} historical rate records for ${sym}`);
       }
-      try {
-        const lidoWindowDays = lidoWindowSecs ? Math.ceil(lidoWindowSecs / 86400) : cfg.timeWindowDays;
-        const rawLido = await fetchHistoricalLido(lidoWindowDays);
-        historicalLido = rawLido.map(rec => ({
-          blockNumber:      Number(rec.block),
-          timestamp:        Number(rec.blockTime),
-          totalPooledEther: Number(rec.totalPooledEther),
-          totalShares:      Number(rec.totalShares),
-          lidoPrice:        rec.totalPooledEther ? Number(rec.totalShares) / Number(rec.totalPooledEther) : 0
-        }));
-        console.log(`[Main] Loaded ${historicalLido.length} historical Lido records.`);
-      } catch (err) {
-        console.error('[Main] Failed to fetch historical Lido:', err);
-        throw err;
-      }
-    } else {
-      console.log(`[Main] Running in non-Lido mode`);
     }
 
     // Create DataStore and initialize with historical data.
@@ -795,18 +868,14 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
     // when both windowBlocks and timeWindowDays are present in the CSV.
     const dataStoreConfig = {
       swapFilePath: cfg.swapFilePath,
-      lidoFilePath: LIDO_FILE,
     };
     if (cfg.strategyType === 'blockLastPrice' && cfg.windowBlocks) {
       dataStoreConfig.windowBlocks = cfg.windowBlocks;
     } else if (cfg.timeWindowDays) {
       dataStoreConfig.timeWindowDays = cfg.timeWindowDays;
     }
-    if (lidoWindowSecs) {
-      dataStoreConfig.lidoWindowSecs = lidoWindowSecs;
-    }
     const dataStore = new DataStore(dataStoreConfig);
-    dataStore.initialize(historicalSwaps, historicalLido);
+    dataStore.initialize(historicalSwaps, { rates: historicalRates });
 
     // Create aggregation strategy based on strategyType
     let aggregationStrategy;
@@ -814,7 +883,8 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       aggregationStrategy = new BlockLastPriceStrategy({
         windowBlocks: cfg.windowBlocks,
         chainId: chainIds[cfg.chain],
-        requireLido: cfg.requireLido,
+        detrendSymbols,
+        feeRate: adapterOpts.feeRate ?? 0,
         structuredLogger,
       });
       console.log(`[Main] Using BlockLastPriceStrategy with ${cfg.windowBlocks} block window`);
@@ -822,7 +892,8 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       aggregationStrategy = new MinuteBinStrategy({
         binSize: cfg.binSize,
         binOffsetSec: cfg.binOffsetSec,
-        requireLido: cfg.requireLido,
+        detrendSymbols,
+        feeRate: adapterOpts.feeRate ?? 0,
       });
       console.log(`[Main] Using MinuteBinStrategy with ${cfg.binSize}s bins`);
     }
@@ -832,11 +903,11 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       strategy: aggregationStrategy,
       dataStore,
       cleanFilePath: cfg.cleanFilePath,
-      requireLido: cfg.requireLido,
+      detrendSymbols,
     });
 
-    // Use shared LidoFetcher (if required)
-    const lidoFetcher = cfg.requireLido ? sharedLidoFetcher : null;
+    // Use shared RateFetcher (if detrending)
+    const rateFetcher = requireDetrend ? sharedRateFetcher : null;
 
     // Create SignalExecutor for this pair (each pair has isolated state)
     const meanStrategy = new ArithmeticMeanStrategy({
@@ -865,8 +936,8 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
       signalExecutor,
       binSize: cfg.binSize,
       binOffsetSec: cfg.binOffsetSec,
-      requireLido: cfg.requireLido,
-      lidoFetcher,
+      rateFetcher,
+      detrendSymbols,
       queueName: cfg.queueName,
       loggerContext,
       // Pass through all other config for signal execution
@@ -886,6 +957,8 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
         tradeStream,
         structuredLogger,
         label,
+        chain: config.chain[i],
+        walletIndex: config.walletIndex[i],
       });
     }
 
@@ -896,7 +969,14 @@ export async function initializePair(config, i, runRootDir, sharedLidoFetcher = 
     }
 
     // Use shared swap subscription from config (one WSS per chain+pool)
-    const sharedSwapSub = config.swapSubscriptions[i];
+    // For non-Uniswap DEXes, create the subscription now (deferred from configParser because
+    // decimals are needed for the adapter and weren't available until TokenService was created)
+    // Reuse the adapter created earlier for historical fetch
+    let sharedSwapSub = config.swapSubscriptions[i];
+    if (!sharedSwapSub && wsSub) {
+      sharedSwapSub = wsSub.addSwapPool(cfg.poolAddress, adapter);
+      config.swapSubscriptions[i] = sharedSwapSub;
+    }
     const swapConsumer = sharedSwapSub.addConsumer(
       async (swap) => { executor.emit("newSwap", swap); },
       { structuredLogger }

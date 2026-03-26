@@ -13,12 +13,10 @@
  */
 
 import { wsUrl } from "../config/urls.js";
-import { uniswapPoolAbi as poolAbi } from "../config/abis/index.js";
 import { WebSocketProvider, Contract } from "ethers";
 import { retry } from './retry.js';
 import { BlockTimestampCache } from './BlockTimestampCache.js';
 import { logStructured } from './logger.js';
-
 const MAX_RECONNECT_DELAY = 30000;
 const JITTER_MAX = 2000;
 
@@ -91,33 +89,41 @@ export function createChainWss(chain, options = {}) {
 
   // ── Swap helpers (shared between real events and dummy injection) ───
 
-  function buildSwapObject(sender, recipient, amount0, amount1, sqrtPriceX96, liquidity, tick, blockNumber, transactionHash, timestamp, isDummy) {
+  function buildSwapObject(parsed, blockNumber, transactionHash, timestamp, isDummy) {
     return {
-      sender,
-      recipient,
-      amount0:      amount0.toString(),
-      amount1:      amount1.toString(),
-      sqrtPriceX96: sqrtPriceX96.toString(),
-      liquidity:    liquidity.toString(),
-      tick:         tick.toString(),
+      sender:       parsed.sender,
+      recipient:    parsed.recipient,
+      amount0:      parsed.amount0.toString(),
+      amount1:      parsed.amount1.toString(),
+      sqrtPriceX96: parsed.sqrtPriceX96.toString(),
+      liquidity:    parsed.liquidity.toString(),
+      tick:         parsed.tick.toString(),
       transactionHash,
       blockNumber,
       timestamp,
+      ...(parsed.midPrice != null && { midPrice: parsed.midPrice }),
       ...(isDummy && { dummy: true }),
     };
   }
 
-  function deliverSwap(consumer, swap, poolAddress, sqrtPriceX96, tick, blockNumber, logIndex, transactionHash, isDummy) {
+  function deliverSwap(consumer, swap, poolAddress, blockNumber, logIndex, transactionHash, isDummy) {
     const swapArrivalMs = Date.now();
-    const sqrtPriceNum = Number(sqrtPriceX96) / (2 ** 96);
-    const midPrice = sqrtPriceNum * sqrtPriceNum;
+
+    // Use pre-computed midPrice if available (non-Uniswap adapters), else derive from sqrtPriceX96
+    let midPrice;
+    if (swap.midPrice != null) {
+      midPrice = swap.midPrice;
+    } else {
+      const sqrtPriceNum = Number(swap.sqrtPriceX96) / (2 ** 96);
+      midPrice = sqrtPriceNum * sqrtPriceNum;
+    }
 
     logEventForConsumer(consumer, 'SWAP_ARRIVAL', {
       poolAddress,
       blockNumber,
       logIndex,
       txHash: transactionHash,
-      tick: Number(tick),
+      tick: Number(swap.tick),
       midPrice,
       swapArrivalMs,
       ...(isDummy && { dummy: true }),
@@ -129,10 +135,14 @@ export function createChainWss(chain, options = {}) {
   // ── Swap event listener (attached per pool on each connect) ─────────
 
   function attachSwapListener(sp) {
-    const { pool, poolAddress } = sp;
+    const { pool, poolAddress, adapter } = sp;
 
-    pool.on("Swap", async (sender, recipient, amount0, amount1, sqrtPriceX96, liquidity, tick, event) => {
+    pool.on(adapter.eventName, async (...args) => {
       reconnectDelay = 1000; // Reset backoff on successful event
+
+      // Last arg is the ethers Event/Log object
+      const event = args[args.length - 1];
+      const parsed = adapter.parseSwapEvent(...args);
 
       const log = event.log ?? event;
       let blockNumber = log.blockNumber;
@@ -155,11 +165,11 @@ export function createChainWss(chain, options = {}) {
         if (blockNumber == null) blockNumber = block.number;
       }
 
-      const swap = buildSwapObject(sender, recipient, amount0, amount1, sqrtPriceX96, liquidity, tick, blockNumber, transactionHash, timestamp, false);
+      const swap = buildSwapObject(parsed, blockNumber, transactionHash, timestamp, false);
 
       for (const consumer of sp.consumers) {
         if (!consumer.paused) {
-          deliverSwap(consumer, swap, poolAddress, sqrtPriceX96, tick, blockNumber, log.index ?? null, transactionHash, false);
+          deliverSwap(consumer, swap, poolAddress, blockNumber, log.index ?? null, transactionHash, false);
         }
       }
     });
@@ -255,7 +265,7 @@ export function createChainWss(chain, options = {}) {
 
     // Swap subscriptions — create Contract on new provider for each registered pool
     for (const sp of swapPools.values()) {
-      sp.pool = new Contract(sp.poolAddress, poolAbi, provider);
+      sp.pool = new Contract(sp.poolAddress, sp.adapter.eventAbi, provider);
       attachSwapListener(sp);
     }
   }
@@ -268,9 +278,11 @@ export function createChainWss(chain, options = {}) {
    * Returns a handle compatible with the createSwapSubscription API.
    *
    * @param {string} poolAddress
+   * @param {IPoolAdapter} [adapter] - Pool adapter (defaults to UniswapV3PoolAdapter)
    * @returns {{ pool: Contract|null, provider: WebSocketProvider|null, addConsumer: Function, stop: Function }}
    */
-  function addSwapPool(poolAddress) {
+  function addSwapPool(poolAddress, adapter) {
+    if (!adapter) throw new Error(`addSwapPool: adapter is required for pool ${poolAddress}`);
     const key = poolAddress.toLowerCase();
     if (swapPools.has(key)) {
       return swapPools.get(key).handle;
@@ -279,6 +291,7 @@ export function createChainWss(chain, options = {}) {
     const sp = {
       poolAddress,
       pool: null,
+      adapter: adapter,
       consumers: [],
       handle: null,
     };
@@ -304,7 +317,7 @@ export function createChainWss(chain, options = {}) {
            * Inject a dummy swap ONLY to this consumer's onSwap callback.
            * Bypasses pool.emit entirely so other consumers are not affected.
            */
-          async emitDummySwap({ sender, recipient, amount0, amount1, sqrtPriceX96, liquidity, tick, blockNumber }) {
+          async emitDummySwap({ sender, recipient, amount0, amount1, sqrtPriceX96, liquidity, tick, blockNumber, midPrice }) {
             let timestamp;
             if (blockNumber != null) {
               timestamp = await blockTimestampCache.get(blockNumber);
@@ -313,8 +326,17 @@ export function createChainWss(chain, options = {}) {
               timestamp = Math.floor(Date.now() / 1000);
             }
 
-            const swap = buildSwapObject(sender, recipient, amount0, amount1, sqrtPriceX96, liquidity, tick, blockNumber, null, timestamp, true);
-            deliverSwap(consumer, swap, poolAddress, sqrtPriceX96, tick, blockNumber, null, null, true);
+            const parsed = {
+              sender, recipient,
+              amount0: amount0.toString(),
+              amount1: amount1.toString(),
+              sqrtPriceX96: sqrtPriceX96.toString(),
+              liquidity: liquidity.toString(),
+              tick: tick.toString(),
+              midPrice: midPrice ?? null,
+            };
+            const swap = buildSwapObject(parsed, blockNumber, null, timestamp, true);
+            deliverSwap(consumer, swap, poolAddress, blockNumber, null, null, true);
           },
         };
 
@@ -323,7 +345,7 @@ export function createChainWss(chain, options = {}) {
       },
 
       stop() {
-        if (sp.pool) sp.pool.removeAllListeners("Swap");
+        if (sp.pool) sp.pool.removeAllListeners(adapter.eventName);
         swapPools.delete(key);
       },
     };
@@ -333,7 +355,7 @@ export function createChainWss(chain, options = {}) {
 
     // If already connected, create Contract and attach listener immediately
     if (provider) {
-      sp.pool = new Contract(poolAddress, poolAbi, provider);
+      sp.pool = new Contract(poolAddress, adapter.eventAbi, provider);
       attachSwapListener(sp);
     }
 
@@ -351,7 +373,7 @@ export function createChainWss(chain, options = {}) {
     if (provider) {
       provider.removeAllListeners("block");
       for (const sp of swapPools.values()) {
-        if (sp.pool) sp.pool.removeAllListeners("Swap");
+        if (sp.pool) sp.pool.removeAllListeners(sp.adapter.eventName);
       }
       provider.destroy().catch(() => {});
       provider = null;

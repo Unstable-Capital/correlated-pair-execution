@@ -2,7 +2,7 @@
  * CleanDataManager - Transforms raw data into clean aggregated data.
  *
  * Responsibilities:
- * - Builds clean data from raw swaps and Lido using a strategy
+ * - Builds clean data from raw swaps using a strategy
  * - Performs incremental updates when new data arrives
  * - Persists clean data to file
  *
@@ -21,7 +21,7 @@ export class CleanDataManager {
    * @param {Object} config.strategy - Aggregation strategy (e.g., MinuteBinStrategy)
    * @param {Object} config.dataStore - DataStore instance
    * @param {string} config.cleanFilePath - Path to clean data file
-   * @param {boolean} config.requireLido - Whether Lido data is required
+   * @param {Object} [config.detrendSymbols] - { token0: symbolOrNull, token1: symbolOrNull }
    */
   constructor(config) {
     if (!config.strategy) {
@@ -37,7 +37,8 @@ export class CleanDataManager {
     this.strategy = config.strategy;
     this.dataStore = config.dataStore;
     this.cleanFilePath = config.cleanFilePath;
-    this.requireLido = config.requireLido ?? false;
+    this.detrendSymbols = config.detrendSymbols ?? { token0: null, token1: null };
+    this.requireDetrend = !!(this.detrendSymbols.token0 || this.detrendSymbols.token1);
 
     this.cleanData = [];
     // Map from unitKey to array index for O(1) lookups
@@ -52,9 +53,9 @@ export class CleanDataManager {
    */
   buildClean() {
     const swaps = this.dataStore.getSwaps();
-    const lido = this.requireLido ? this.dataStore.getLido() : [];
+    const rates = this.requireDetrend ? this.dataStore.getRates() : {};
 
-    this.cleanData = this.strategy.buildCleanData(swaps, lido);
+    this.cleanData = this.strategy.buildCleanData(swaps, rates);
 
     // Build the blockIndex Map for O(1) lookups
     this.blockIndex.clear();
@@ -65,7 +66,7 @@ export class CleanDataManager {
 
     console.log(
       `[CleanDataManager] Built clean data: ${this.cleanData.length} records from ` +
-      `${swaps.length} swaps & ${this.requireLido ? lido.length : 0} Lido records`
+      `${swaps.length} swaps`
     );
 
     // Skip persisting initial build — raw data is cached in raw_data/ and clean data
@@ -83,7 +84,6 @@ export class CleanDataManager {
    */
   updateClean() {
     const swaps = this.dataStore.getSwaps();
-    const lido = this.requireLido ? this.dataStore.getLido() : [];
 
     // Preconditions
     if (!this.cleanData.length) {
@@ -91,9 +91,6 @@ export class CleanDataManager {
     }
     if (!swaps.length) {
       throw new Error('[CleanDataManager] updateClean requires non-empty swaps');
-    }
-    if (this.requireLido && !lido.length) {
-      throw new Error('[CleanDataManager] updateClean requires non-empty lido when requireLido is true');
     }
 
     const strategy = this.strategy;
@@ -105,10 +102,6 @@ export class CleanDataManager {
     const lastSwap = swaps[swaps.length - 1];
     const lastSwapKey = strategy.getUnitKey(lastSwap);
     // Start from one unit before lastCleanKey (may still be unsettled).
-    // NOTE: Lido keys are NOT included in range candidates because Lido records
-    // may use a different chain's block numbers (e.g. Ethereum mainnet vs Base),
-    // which would create a massive range and OOM. Lido is matched by timestamp
-    // via pointer (see below), not by block-number bucketing.
     const prevLastCleanKey = strategy.getPreviousUnitKey(lastCleanKey);
     const candidates = [prevLastCleanKey, lastSwapKey];
 
@@ -133,9 +126,11 @@ export class CleanDataManager {
       console.log(`[CleanDataManager] No previous clean record before ${startKey}, using first record from ${strategy.getRecordKey(prevClean)}`);
     }
     let lastSwapRec = prevClean;
-    let lastLidoRec = prevClean;
+    // Carry-forward rate values from previous clean record
+    let lastRate0 = prevClean?.rate0 ?? null;
+    let lastRate1 = prevClean?.rate1 ?? null;
 
-    // Bucket swaps and lido into units
+    // Bucket swaps into units
     const swapBuckets = new Map();
     for (const s of swaps) {
       const key = strategy.getUnitKey(s);
@@ -145,57 +140,65 @@ export class CleanDataManager {
       swapBuckets.set(key, arr);
     }
 
-    // Lido records are matched by timestamp via pointer (not by block number bucketing),
-    // because Lido block numbers are from Ethereum mainnet, not the swap chain.
-    // DataStore guarantees Lido is sorted by timestamp, so no sort needed here.
-    const sortedLido = (this.requireLido && lido.length) ? lido : [];
-    let lidoIdx = 0;
+    // Rate pointer initialization for generic detrending
+    const sym0 = this.detrendSymbols.token0;
+    const sym1 = this.detrendSymbols.token1;
+    const rates = this.requireDetrend ? this.dataStore.getRates() : {};
+    const sortedRates0 = (sym0 && rates[sym0]?.length) ? [...rates[sym0]].sort((a, b) => a.blockNumber - b.blockNumber) : [];
+    const sortedRates1 = (sym1 && rates[sym1]?.length) ? [...rates[sym1]].sort((a, b) => a.blockNumber - b.blockNumber) : [];
+    let rateIdx0 = 0;
+    let rateIdx1 = 0;
 
-    // Binary search for first Lido record past prevTimestamp (O(log n) vs O(n) linear scan).
-    // Sorted order guaranteed by DataStore.
-    const prevTimestamp = lastSwapRec?.timestamp;
-    if (prevTimestamp && sortedLido.length) {
-      let lo = 0, hi = sortedLido.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (sortedLido[mid].timestamp <= prevTimestamp) {
-          lo = mid + 1;
-        } else {
-          hi = mid;
+    // Binary search to skip past the starting point for rates
+    // Use blockNumber for comparison (rate records are block-keyed)
+    if (startKey) {
+      if (sortedRates0.length) {
+        let lo = 0, hi = sortedRates0.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (sortedRates0[mid].blockNumber <= startKey) lo = mid + 1;
+          else hi = mid;
         }
+        rateIdx0 = lo;
+        if (lo > 0) lastRate0 = sortedRates0[lo - 1].rate;
       }
-      lidoIdx = lo;
+      if (sortedRates1.length) {
+        let lo = 0, hi = sortedRates1.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (sortedRates1[mid].blockNumber <= startKey) lo = mid + 1;
+          else hi = mid;
+        }
+        rateIdx1 = lo;
+        if (lo > 0) lastRate1 = sortedRates1[lo - 1].rate;
+      }
     }
 
     // Generate all units in range
     const allKeys = strategy.generateUnitRange(startKey, nowKey);
 
     const linesToAppend = [];
-    let currentUnitTimestamp = prevTimestamp || null;
     for (const unitKey of allKeys) {
       // Aggregate swaps
       const swapsInUnit = swapBuckets.get(unitKey) || [];
       const swapRec = strategy.aggregate(unitKey, swapsInUnit, lastSwapRec);
       if (swapsInUnit.length) {
         lastSwapRec = swapRec;
-        currentUnitTimestamp = swapsInUnit[swapsInUnit.length - 1].timestamp;
       }
 
-      // Match Lido records by timestamp (advance pointer)
-      let lidoRec = {};
-      if (this.requireLido) {
-        const lidosInUnit = [];
-        if (currentUnitTimestamp !== null) {
-          while (lidoIdx < sortedLido.length && sortedLido[lidoIdx].timestamp <= currentUnitTimestamp) {
-            lidosInUnit.push(sortedLido[lidoIdx]);
-            lidoIdx++;
-          }
+      // Walk rate pointers by block number (rate records are block-keyed)
+      if (this.requireDetrend) {
+        while (rateIdx0 < sortedRates0.length && sortedRates0[rateIdx0].blockNumber <= unitKey) {
+          lastRate0 = sortedRates0[rateIdx0].rate;
+          rateIdx0++;
         }
-        lidoRec = strategy.aggregateLido(unitKey, lidosInUnit, lastLidoRec);
-        if (lidosInUnit.length) lastLidoRec = lidoRec;
+        while (rateIdx1 < sortedRates1.length && sortedRates1[rateIdx1].blockNumber <= unitKey) {
+          lastRate1 = sortedRates1[rateIdx1].rate;
+          rateIdx1++;
+        }
       }
 
-      const rec = { ...swapRec, ...lidoRec };
+      const rec = { ...swapRec, rate0: lastRate0, rate1: lastRate1 };
 
       // Update in-memory clean data using O(1) Map lookup
       const existingIdx = this.blockIndex.get(unitKey);

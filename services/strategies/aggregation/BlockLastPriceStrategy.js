@@ -16,6 +16,7 @@
 import EventEmitter from 'events';
 import { AggregationStrategy } from './AggregationStrategy.js';
 import { avgBlockTimeMs } from '../../../config/chains.js';
+import { adjustMidPrice } from '../../../simulation/fees/feeAdjuster.js';
 
 // Maximum debounce window in milliseconds
 const MAX_DEBOUNCE_MS = 100;
@@ -25,7 +26,6 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
    * @param {Object} config
    * @param {number} config.windowBlocks - Number of blocks to look back
    * @param {number} config.chainId - Chain ID for block time configuration
-   * @param {boolean} [config.requireLido] - Whether Lido data is required
    * @param {import('../../NdjsonLogger.js').NdjsonLogger} [config.structuredLogger] - Structured logger (injected, since setTimeout loses ALS)
    */
   constructor(config) {
@@ -276,9 +276,14 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
     }, 0);
 
     // Validate midPrice
-    const lastMidPrice = lastSwap.midPrice;
+    let lastMidPrice = lastSwap.midPrice;
     if (lastMidPrice === undefined || lastMidPrice === null || !Number.isFinite(lastMidPrice)) {
       throw new Error(`[BlockLastPrice] Invalid midPrice in last swap: ${JSON.stringify(lastSwap)}`);
+    }
+
+    // Fee adjustment: remove pool fee bias from execution price (matches simulation prepareData pattern)
+    if (this.feeRate > 0) {
+      lastMidPrice = adjustMidPrice(lastMidPrice, Number(lastSwap.amount0), this.feeRate);
     }
 
     return {
@@ -309,33 +314,6 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
     }
 
     return record;
-  }
-
-  /**
-   * Aggregate Lido records for a block.
-   * @param {number} blockNum - Block number
-   * @param {Array<Object>} records - Lido records
-   * @param {Object|null} prevRecord - Previous record for carry-forward
-   * @returns {Object} - Aggregated Lido record
-   */
-  aggregateLido(blockNum, records, prevRecord) {
-    if (!records || records.length === 0) {
-      return {
-        blockNumber: blockNum,
-        totalPooledEther: prevRecord?.totalPooledEther || 0,
-        totalShares: prevRecord?.totalShares || 0,
-        lidoPrice: prevRecord?.lidoPrice || 0,
-      };
-    }
-
-    // Use the latest record in the block
-    const lastRecord = records[records.length - 1];
-    return {
-      blockNumber: blockNum,
-      totalPooledEther: Number(lastRecord.totalPooledEther) || 0,
-      totalShares: Number(lastRecord.totalShares) || 0,
-      lidoPrice: lastRecord.lidoPrice || (lastRecord.totalPooledEther ? Number(lastRecord.totalShares) / Number(lastRecord.totalPooledEther) : 0),
-    };
   }
 
   /**
@@ -389,13 +367,13 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
   }
 
   /**
-   * Build clean data from historical swaps and Lido records.
+   * Build clean data from historical swaps.
    * Groups data by block with carry-forward for blocks without swaps.
    * @param {Array<Object>} swaps - Raw swap history (must have blockNumber and logIndex)
-   * @param {Array<Object>} lido - Lido price history (can be empty if not required)
+   * @param {Object} [rates] - Rate records keyed by symbol, e.g. { wstETH: [{blockNumber, rate}...] }
    * @returns {Array<Object>} - Aggregated clean data records
    */
-  buildCleanData(swaps, lido) {
+  buildCleanData(swaps, rates = {}) {
     // Group swaps by block
     const swapBuckets = {};
     swaps.forEach(s => {
@@ -412,68 +390,45 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
       bucket.sort((a, b) => (a.logIndex || 0) - (b.logIndex || 0));
     });
 
-    // Determine block range from SWAPS ONLY.
-    // Lido records come from Ethereum mainnet and have a completely different block
-    // number space than the swap chain (e.g. Base). Mixing both ranges would create
-    // ~20M iterations and OOM. Instead, we match Lido to swap blocks by timestamp.
+    // Determine block range from swaps
     const swapBlockKeys = Object.keys(swapBuckets).map(Number);
     if (!swapBlockKeys.length) return [];
 
     const startBlock = Math.min(...swapBlockKeys);
     const endBlock = Math.max(...swapBlockKeys);
 
-    // Lido records matched by timestamp via pointer (not block number — different chain).
-    // DataStore guarantees Lido is sorted by timestamp, so no sort needed here.
-    const sortedLido = (this.requireLido && lido && lido.length) ? lido : [];
-    let lidoIdx = 0;
-
-    // Verify Lido data covers the start of the swap window
-    if (this.requireLido) {
-      const firstSwapTimestamp = swapBuckets[startBlock]?.[0]?.timestamp;
-      if (!sortedLido.length) {
-        throw new Error('[BlockLastPrice] requireLido=true but no Lido records provided');
-      }
-      if (firstSwapTimestamp && sortedLido[0].timestamp > firstSwapTimestamp) {
-        throw new Error(
-          `[BlockLastPrice] Lido data does not cover swap window start. ` +
-          `First swap timestamp: ${firstSwapTimestamp}, earliest Lido: ${sortedLido[0].timestamp}. ` +
-          `Increase Lido fetch window.`
-        );
-      }
-    }
+    // Build per-symbol sorted rate arrays and pointer indexes.
+    // rates is { wstETH: [{blockNumber, rate}...], rETH: [...] }
+    const sym0 = this.detrendSymbols.token0;
+    const sym1 = this.detrendSymbols.token1;
+    // Sort by blockNumber — NDJSON may have out-of-order records from gap-filling appends
+    const sortedRates0 = (sym0 && rates[sym0]?.length) ? [...rates[sym0]].sort((a, b) => a.blockNumber - b.blockNumber) : [];
+    const sortedRates1 = (sym1 && rates[sym1]?.length) ? [...rates[sym1]].sort((a, b) => a.blockNumber - b.blockNumber) : [];
+    let rateIdx0 = 0;
+    let rateIdx1 = 0;
+    let lastRate0 = null;
+    let lastRate1 = null;
 
     // Build clean records
     const clean = [];
     let lastSwapRec = null;
-    let lastLidoRec = null;
-    let currentBlockTimestamp = null;
 
     for (let blockNum = startBlock; blockNum <= endBlock; blockNum++) {
       // Aggregate swaps for this block
       const blockSwaps = swapBuckets[blockNum] || [];
       const swapRec = this.aggregate(blockNum, blockSwaps, lastSwapRec);
 
-      // Track effective block timestamp from swaps
-      if (blockSwaps.length > 0) {
-        currentBlockTimestamp = blockSwaps[blockSwaps.length - 1].timestamp;
+      // Walk rate pointers by block number (rate records are block-keyed, not timestamp-keyed)
+      while (rateIdx0 < sortedRates0.length && sortedRates0[rateIdx0].blockNumber <= blockNum) {
+        lastRate0 = sortedRates0[rateIdx0].rate;
+        rateIdx0++;
+      }
+      while (rateIdx1 < sortedRates1.length && sortedRates1[rateIdx1].blockNumber <= blockNum) {
+        lastRate1 = sortedRates1[rateIdx1].rate;
+        rateIdx1++;
       }
 
-      // Match Lido records by timestamp — advance pointer to consume all records
-      // with timestamp <= this block's effective timestamp
-      let lidoRec = {};
-      if (this.requireLido) {
-        const blockLido = [];
-        if (currentBlockTimestamp !== null) {
-          while (lidoIdx < sortedLido.length && sortedLido[lidoIdx].timestamp <= currentBlockTimestamp) {
-            blockLido.push(sortedLido[lidoIdx]);
-            lidoIdx++;
-          }
-        }
-        lidoRec = this.aggregateLido(blockNum, blockLido, lastLidoRec);
-        if (blockLido.length) lastLidoRec = lidoRec;
-      }
-
-      const rec = { ...swapRec, ...lidoRec };
+      const rec = { ...swapRec, rate0: lastRate0, rate1: lastRate1 };
       clean.push(rec);
       lastSwapRec = rec;
     }

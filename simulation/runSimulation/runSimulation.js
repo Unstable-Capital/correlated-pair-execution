@@ -29,7 +29,8 @@ import {
 } from './summarize.js';
 import { readCachedHistory } from '../collectRaw/swapCache.js';
 import { RateLookup } from '../collectRaw/rateLookup.js';
-import { rateFilePath, isYieldToken } from '../collectRaw/exchangeRateCache.js';
+import { rateFilePath } from '../collectRaw/exchangeRateCache.js';
+import { isYieldToken } from '../../config/rateTokens.js';
 import { initWasm, getWasm } from '../../services/strategies/mean/wasmCompute.js';
 import { JsonRpcProvider } from 'ethers';
 import { rpcUrl } from '../../config/urls.js';
@@ -136,8 +137,8 @@ async function discoverPairs(poolFilter, provider) {
 
     // Check yield tokens — error if rate file is missing
     for (const symbol of [token0, token1]) {
-      if (isYieldToken(symbol) && !fs.existsSync(rateFilePath(symbol))) {
-        missingRates.push(symbol);
+      if (isYieldToken(symbol) && !fs.existsSync(rateFilePath(symbol, meta.chain))) {
+        missingRates.push({ symbol, chain: meta.chain });
       }
     }
 
@@ -154,10 +155,19 @@ async function discoverPairs(poolFilter, provider) {
   }
 
   // Error on missing rate files
-  const uniqueMissing = [...new Set(missingRates)];
-  if (uniqueMissing.length > 0) {
-    console.error(`\nMissing exchange rate files for yield-bearing tokens: ${uniqueMissing.join(', ')}`);
-    console.error(`Run: node simulation/collectRaw/fetchExchangeRates.js --tokens ${uniqueMissing.join(',')} --start-block <N> --end-block <N>`);
+  if (missingRates.length > 0) {
+    // Group by chain for clear error messages
+    const byChain = new Map();
+    for (const { symbol, chain } of missingRates) {
+      if (!byChain.has(chain)) byChain.set(chain, new Set());
+      byChain.get(chain).add(symbol);
+    }
+    console.error(`\nMissing exchange rate files for yield-bearing tokens:`);
+    for (const [chain, symbols] of byChain) {
+      const symList = [...symbols].join(',');
+      console.error(`  ${chain}: ${symList}`);
+      console.error(`  Run: node simulation/collectRaw/fetchExchangeRates.js --chain ${chain} --tokens ${symList} --start-block <N> --end-block <N>`);
+    }
     process.exit(1);
   }
 
@@ -405,16 +415,17 @@ async function main() {
     opts,
   }, null, 2));
 
-  // Pre-load yield token exchange rate lookups (deduplicated across pairs)
-  const rateLookupMap = new Map(); // symbol -> RateLookup
-  const seenSymbols = new Set();
+  // Pre-load yield token exchange rate lookups (deduplicated across chain+symbol)
+  const rateLookupMap = new Map(); // "chain:symbol" -> RateLookup
+  const seenKeys = new Set();
   for (const pair of config.pairs) {
     for (const symbol of [pair.token0, pair.token1]) {
-      if (seenSymbols.has(symbol) || !isYieldToken(symbol)) continue;
-      seenSymbols.add(symbol);
+      const key = `${pair.chain}:${symbol}`;
+      if (seenKeys.has(key) || !isYieldToken(symbol)) continue;
+      seenKeys.add(key);
       // Rate file existence already validated by discoverPairs()
-      console.log(`Loading exchange rate: ${symbol}`);
-      rateLookupMap.set(symbol, RateLookup.fromNdjson(rateFilePath(symbol)));
+      console.log(`Loading exchange rate: ${symbol} (${pair.chain})`);
+      rateLookupMap.set(key, RateLookup.fromNdjson(rateFilePath(symbol, pair.chain)));
     }
   }
 
@@ -474,8 +485,8 @@ async function main() {
     const tPrep = Date.now();
     const feeRate = feeMap.get(pair.poolAddress.toLowerCase()) ?? 0;
     const pairRateLookups = {
-      token0: rateLookupMap.get(pair.token0) ?? null,
-      token1: rateLookupMap.get(pair.token1) ?? null,
+      token0: rateLookupMap.get(`${pair.chain}:${pair.token0}`) ?? null,
+      token1: rateLookupMap.get(`${pair.chain}:${pair.token1}`) ?? null,
     };
     const data = prepareData(rawSwaps, pair, pairRateLookups, feeRate, tokenDecimals);
     console.log(`  Prepared ${data.ratios.length.toLocaleString()} blocks (${((Date.now() - tPrep) / 1000).toFixed(1)}s)`);

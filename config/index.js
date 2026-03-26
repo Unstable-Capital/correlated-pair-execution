@@ -7,10 +7,10 @@ export * from './abis/index.js';
 export { chainId } from './chains.js';
 
 // Addresses
-export { address, chainlinkEthUsdFeed, lidoAddress } from './addresses.js';
+export { address, chainlinkEthUsdFeed } from './addresses.js';
 
 // URLs
-export { rpcUrl, wsUrl, uniswapSubgraphUrl, lidoSubgraphUrl, BLUE_API_URL } from './urls.js';
+export { rpcUrl, wsUrl, uniswapSubgraphUrl, BLUE_API_URL } from './urls.js';
 
 // Historical data config
 export { blockFields } from './historical.js';

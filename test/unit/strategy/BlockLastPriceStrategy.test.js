@@ -19,7 +19,6 @@ describe('BlockLastPriceStrategy', () => {
     strategy = new BlockLastPriceStrategy({
       windowBlocks: 100,
       chainId: chainId.base,
-      requireLido: false,
     });
   });
 
@@ -30,36 +29,36 @@ describe('BlockLastPriceStrategy', () => {
   describe('constructor', () => {
     it('throws if windowBlocks is missing', () => {
       assert.throws(() => {
-        new BlockLastPriceStrategy({ chainId: chainId.base, requireLido: false });
+        new BlockLastPriceStrategy({ chainId: chainId.base });
       }, /windowBlocks/);
     });
 
     it('throws if windowBlocks is zero', () => {
       assert.throws(() => {
-        new BlockLastPriceStrategy({ windowBlocks: 0, chainId: chainId.base, requireLido: false });
+        new BlockLastPriceStrategy({ windowBlocks: 0, chainId: chainId.base });
       }, /windowBlocks/);
     });
 
     it('throws if windowBlocks is negative', () => {
       assert.throws(() => {
-        new BlockLastPriceStrategy({ windowBlocks: -1, chainId: chainId.base, requireLido: false });
+        new BlockLastPriceStrategy({ windowBlocks: -1, chainId: chainId.base });
       }, /windowBlocks/);
     });
 
     it('throws if chainId is missing', () => {
       assert.throws(() => {
-        new BlockLastPriceStrategy({ windowBlocks: 100, requireLido: false });
+        new BlockLastPriceStrategy({ windowBlocks: 100 });
       }, /chainId/);
     });
 
     it('throws if chainId has no configured block time', () => {
       assert.throws(() => {
-        new BlockLastPriceStrategy({ windowBlocks: 100, chainId: 999999, requireLido: false });
+        new BlockLastPriceStrategy({ windowBlocks: 100, chainId: 999999 });
       }, /chainId/);
     });
 
     it('creates strategy with valid windowBlocks', () => {
-      const s = new BlockLastPriceStrategy({ windowBlocks: 50, chainId: chainId.base, requireLido: false });
+      const s = new BlockLastPriceStrategy({ windowBlocks: 50, chainId: chainId.base });
       assert.strictEqual(s.windowBlocks, 50);
       s.stop();
     });
@@ -354,7 +353,7 @@ describe('BlockLastPriceStrategy', () => {
         { blockNumber: 102, logIndex: 0, midPrice: 1.2, timestamp: 1020, amount0: '10', amount1: '12', amountUSD: '22' },
       ];
 
-      const clean = strategy.buildCleanData(swaps, []);
+      const clean = strategy.buildCleanData(swaps);
 
       assert.strictEqual(clean.length, 3); // Blocks 100, 101, 102
       assert.strictEqual(clean[0].blockNumber, 100);
@@ -366,7 +365,7 @@ describe('BlockLastPriceStrategy', () => {
     });
 
     it('returns empty array for no swaps', () => {
-      const clean = strategy.buildCleanData([], []);
+      const clean = strategy.buildCleanData([]);
       assert.strictEqual(clean.length, 0);
     });
 
@@ -376,7 +375,7 @@ describe('BlockLastPriceStrategy', () => {
         { logIndex: 0, midPrice: 1.5, timestamp: 1001, amount0: '10', amount1: '15', amountUSD: '25' }, // Missing blockNumber
       ];
 
-      const clean = strategy.buildCleanData(swaps, []);
+      const clean = strategy.buildCleanData(swaps);
 
       assert.strictEqual(clean.length, 1);
       assert.strictEqual(clean[0].blockNumber, 100);
@@ -440,43 +439,3 @@ describe('BlockLastPriceStrategy', () => {
   });
 });
 
-describe('BlockLastPriceStrategy with Lido', () => {
-  let strategy;
-
-  beforeEach(() => {
-    strategy = new BlockLastPriceStrategy({
-      windowBlocks: 100,
-      chainId: chainId.base,
-      requireLido: true,
-    });
-  });
-
-  afterEach(() => {
-    strategy.stop();
-  });
-
-  describe('aggregateLido', () => {
-    it('returns carry-forward for empty records', () => {
-      const prevRecord = { totalPooledEther: 1000, totalShares: 1000, lidoPrice: 1.0 };
-      const result = strategy.aggregateLido(100, [], prevRecord);
-
-      assert.strictEqual(result.blockNumber, 100);
-      assert.strictEqual(result.totalPooledEther, 1000);
-      assert.strictEqual(result.totalShares, 1000);
-      assert.strictEqual(result.lidoPrice, 1.0);
-    });
-
-    it('uses last record in block', () => {
-      const records = [
-        { totalPooledEther: 1000, totalShares: 1000, lidoPrice: 1.0 },
-        { totalPooledEther: 1100, totalShares: 1050, lidoPrice: 1.048 },
-      ];
-
-      const result = strategy.aggregateLido(100, records, null);
-
-      assert.strictEqual(result.blockNumber, 100);
-      assert.strictEqual(result.totalPooledEther, 1100);
-      assert.strictEqual(result.totalShares, 1050);
-    });
-  });
-});

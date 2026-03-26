@@ -38,17 +38,16 @@ export class MeanStrategy {
 
   /**
    * Extract values from clean data records.
-   * Handles both Lido ratio mode and raw price mode.
+   * Handles generic detrending and raw price mode.
    * @param {Array<Object>} cleanData - Aggregated clean data records
-   * @param {boolean} requireLido - Whether to use Lido ratio or raw price
-   * @param {boolean} [lidoInvert=false] - If true, multiply by lidoPrice (wstETH is token0)
+   * @param {Object|null} [detrend=null] - Generic detrend mode; when truthy, apply rate0/rate1 adjustment
    * @returns {Array<number>} - Extracted values
    */
-  extractValues(cleanData, requireLido, lidoInvert = false) {
-    if (requireLido) {
+  extractValues(cleanData, detrend = null) {
+    if (detrend?.token0 || detrend?.token1) {
       return cleanData
-        .filter(r => r.lidoPrice > 0 && r.lastMidPrice > 0)
-        .map(r => lidoInvert ? r.lastMidPrice * r.lidoPrice : r.lastMidPrice / r.lidoPrice)
+        .filter(r => r.lastMidPrice > 0 && (r.rate0 ?? 1) > 0)
+        .map(r => r.lastMidPrice * (r.rate1 ?? 1) / (r.rate0 ?? 1))
         .filter(v => v > 0);
     }
     return cleanData
@@ -64,13 +63,12 @@ export class MeanStrategy {
    * @param {Object} params - Computation parameters
    * @param {number} params.highPct - Upper percentile (for thresholdMethod='percentile')
    * @param {number} params.lowPct - Lower percentile (for thresholdMethod='percentile')
-   * @param {boolean} params.requireLido - Whether to use Lido ratio mode
    * @param {string} [params.thresholdMethod='percentile'] - 'percentile' or 'bps'
    * @param {number} [params.signalBps] - BPS value for thresholdMethod='bps'
    * @returns {{mu: number|null, thresholdHigh: number|null, thresholdLow: number|null, currentValue: number|null, currentValuePercentile: number|null, lastMidPrice: number|null}}
    */
   computeThresholds(cleanData, params) {
-    const values = this.extractValues(cleanData, params.requireLido, params.lidoInvert);
+    const values = this.extractValues(cleanData, params.detrend);
 
     if (values.length < 2) {
       console.log(`[MeanStrategy] Insufficient history. Found ${values.length} valid records.`);

@@ -29,8 +29,6 @@ export const uniswapSubgraphUrl = {
   arbitrum: process.env.UNISWAP_SUBGRAPH_URL_ARBITRUM,
 };
 
-export const lidoSubgraphUrl = process.env.LIDO_SUBGRAPH_URL;
-
 // Uniswap V4 subgraph URLs (per-pool TVL — The Graph decentralized network)
 export const uniswapV4SubgraphUrl = {
   mainnet: process.env.UNISWAP_V4_SUBGRAPH_URL_MAINNET,
@@ -42,6 +40,8 @@ export const uniswapV4SubgraphUrl = {
 // Curve subgraph URLs (The Graph decentralized network)
 export const curveSubgraphUrl = {
   mainnet: process.env.CURVE_SUBGRAPH_URL_MAINNET,
+  base: process.env.CURVE_SUBGRAPH_URL_BASE,
+  arbitrum: process.env.CURVE_SUBGRAPH_URL_ARBITRUM,
 };
 
 // Balancer subgraph URLs (The Graph decentralized network)

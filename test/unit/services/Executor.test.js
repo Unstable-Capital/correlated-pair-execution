@@ -16,9 +16,7 @@ import { Executor } from '../../../services/executor.js';
 function createMockDataStore(overrides = {}) {
   return {
     getSwaps: overrides.getSwaps ?? (() => []),
-    getLido: overrides.getLido ?? (() => []),
     appendSwap: overrides.appendSwap ?? (async () => {}),
-    appendLido: overrides.appendLido ?? (async () => {}),
     ...overrides,
   };
 }
@@ -46,17 +44,6 @@ function createMockCleanDataManager(strategy, overrides = {}) {
     buildClean: overrides.buildClean ?? (() => []),
     updateClean: overrides.updateClean ?? (() => []),
     getCleanData: overrides.getCleanData ?? (() => [{ timestamp: 1000, lastMidPrice: 1.0 }]),
-    ...overrides,
-  };
-}
-
-function createMockLidoFetcher(overrides = {}) {
-  return {
-    isInitialized: overrides.isInitialized ?? (() => true),
-    initialize: overrides.initialize ?? (async () => {}),
-    fetchCurrent: overrides.fetchCurrent ?? (async () => ({ timestamp: 1000, lidoPrice: 1.0 })),
-    startPolling: overrides.startPolling ?? (() => {}),
-    stopPolling: overrides.stopPolling ?? (() => {}),
     ...overrides,
   };
 }
@@ -127,17 +114,6 @@ describe('Executor', () => {
       }, /signalExecutor is required/);
     });
 
-    it('throws if requireLido=true but lidoFetcher missing', () => {
-      assert.throws(() => {
-        new Executor({
-          dataStore: mockDataStore,
-          cleanDataManager: mockCleanDataManager,
-          signalExecutor: mockSignalExecutor,
-          requireLido: true,
-        });
-      }, /lidoFetcher is required/);
-    });
-
     it('creates executor with valid config', () => {
       executor = new Executor({
         dataStore: mockDataStore,
@@ -146,22 +122,6 @@ describe('Executor', () => {
       });
 
       assert.ok(executor instanceof Executor);
-      assert.strictEqual(executor.requireLido, false);
-    });
-
-    it('creates executor with requireLido and lidoFetcher', () => {
-      const mockLidoFetcher = createMockLidoFetcher();
-
-      executor = new Executor({
-        dataStore: mockDataStore,
-        cleanDataManager: mockCleanDataManager,
-        signalExecutor: mockSignalExecutor,
-        requireLido: true,
-        lidoFetcher: mockLidoFetcher,
-      });
-
-      assert.strictEqual(executor.requireLido, true);
-      assert.strictEqual(executor.lidoFetcher, mockLidoFetcher);
     });
   });
 
@@ -349,8 +309,8 @@ describe('Executor', () => {
 
       let executeArgs = null;
       const testSignalExecutor = createMockSignalExecutor({
-        execute: async (cleanData, config, requireLido) => {
-          executeArgs = { cleanData, config, requireLido };
+        execute: async (cleanData, config) => {
+          executeArgs = { cleanData, config };
           return { position: 'NEUTRAL', action: 'NO_ACTION', signal: 'TOKEN0_BUY' };
         },
       });
@@ -366,7 +326,6 @@ describe('Executor', () => {
       await new Promise(r => setTimeout(r, 50));
 
       assert.deepStrictEqual(executeArgs.cleanData, testCleanData);
-      assert.strictEqual(executeArgs.requireLido, false);
     });
   });
 
@@ -467,116 +426,6 @@ describe('Executor', () => {
       assert.strictEqual(stopCalled, true);
     });
 
-    it('stops Lido polling if enabled', () => {
-      let stopPollingCalled = false;
-      const mockLidoFetcher = createMockLidoFetcher({
-        stopPolling: () => { stopPollingCalled = true; },
-      });
-
-      executor = new Executor({
-        dataStore: mockDataStore,
-        cleanDataManager: mockCleanDataManager,
-        signalExecutor: mockSignalExecutor,
-        requireLido: true,
-        lidoFetcher: mockLidoFetcher,
-      });
-
-      executor.stop();
-
-      assert.strictEqual(stopPollingCalled, true);
-    });
-  });
-
-  describe('Lido integration', () => {
-    it('initializes LidoFetcher if not initialized', async () => {
-      let initializeCalled = false;
-      const mockLidoFetcher = createMockLidoFetcher({
-        isInitialized: () => false,
-        initialize: async () => { initializeCalled = true; },
-      });
-
-      executor = new Executor({
-        dataStore: mockDataStore,
-        cleanDataManager: mockCleanDataManager,
-        signalExecutor: mockSignalExecutor,
-        requireLido: true,
-        lidoFetcher: mockLidoFetcher,
-      });
-
-      // initLidoFetching is called in constructor
-      await new Promise(r => setTimeout(r, 10));
-
-      assert.strictEqual(initializeCalled, true);
-    });
-
-    it('fetches initial Lido data and appends to dataStore', async () => {
-      let appendedLido = null;
-      mockDataStore.appendLido = async (record) => { appendedLido = record; };
-
-      const testLidoRecord = { timestamp: 1000, lidoPrice: 1.05 };
-      const mockLidoFetcher = createMockLidoFetcher({
-        fetchCurrent: async () => testLidoRecord,
-      });
-
-      executor = new Executor({
-        dataStore: mockDataStore,
-        cleanDataManager: mockCleanDataManager,
-        signalExecutor: mockSignalExecutor,
-        requireLido: true,
-        lidoFetcher: mockLidoFetcher,
-      });
-
-      await new Promise(r => setTimeout(r, 10));
-
-      assert.deepStrictEqual(appendedLido, testLidoRecord);
-    });
-
-    it('starts Lido polling with callback', async () => {
-      let pollingCallback = null;
-      const mockLidoFetcher = createMockLidoFetcher({
-        startPolling: (cb) => { pollingCallback = cb; },
-      });
-
-      executor = new Executor({
-        dataStore: mockDataStore,
-        cleanDataManager: mockCleanDataManager,
-        signalExecutor: mockSignalExecutor,
-        requireLido: true,
-        lidoFetcher: mockLidoFetcher,
-      });
-
-      await new Promise(r => setTimeout(r, 10));
-
-      assert.ok(typeof pollingCallback === 'function');
-    });
-
-    it('polling callback appends Lido records to dataStore', async () => {
-      let appendedRecords = [];
-      mockDataStore.appendLido = async (record) => { appendedRecords.push(record); };
-
-      let pollingCallback = null;
-      const mockLidoFetcher = createMockLidoFetcher({
-        startPolling: (cb) => { pollingCallback = cb; },
-      });
-
-      executor = new Executor({
-        dataStore: mockDataStore,
-        cleanDataManager: mockCleanDataManager,
-        signalExecutor: mockSignalExecutor,
-        requireLido: true,
-        lidoFetcher: mockLidoFetcher,
-      });
-
-      await new Promise(r => setTimeout(r, 10));
-
-      // Simulate polling callback
-      const newRecord = { timestamp: 2000, lidoPrice: 1.06 };
-      await pollingCallback(newRecord);
-
-      // First is from fetchCurrent, second from callback
-      assert.strictEqual(appendedRecords.length, 2);
-      assert.deepStrictEqual(appendedRecords[1], newRecord);
-    });
   });
 
   describe('queueName configuration', () => {

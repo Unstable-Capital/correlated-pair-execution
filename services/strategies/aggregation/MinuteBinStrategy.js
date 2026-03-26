@@ -14,12 +14,12 @@
 
 import EventEmitter from 'events';
 import { AggregationStrategy } from './AggregationStrategy.js';
+import { adjustMidPrice } from '../../../simulation/fees/feeAdjuster.js';
 
 export class MinuteBinStrategy extends AggregationStrategy {
   /**
    * @param {Object} config
    * @param {number} config.binSize - Bin size in seconds (e.g., 120 for 2 minutes)
-   * @param {boolean} [config.requireLido] - Whether Lido data is required
    * @param {number} [config.binOffsetSec] - Bin offset in seconds for staggered execution
    */
   constructor(config) {
@@ -161,9 +161,14 @@ export class MinuteBinStrategy extends AggregationStrategy {
 
     // Use last swap's midPrice (arrival order - matches current behavior)
     const lastSwap = swaps[swaps.length - 1];
-    const lastMidPrice = lastSwap.midPrice;
+    let lastMidPrice = lastSwap.midPrice;
     if (lastMidPrice === undefined || lastMidPrice === null || !Number.isFinite(lastMidPrice)) {
       throw new Error(`[MinuteBinStrategy] Invalid midPrice in last swap: ${JSON.stringify(lastSwap)}`);
+    }
+
+    // Fee adjustment: remove pool fee bias from execution price (matches simulation prepareData pattern)
+    if (this.feeRate > 0) {
+      lastMidPrice = adjustMidPrice(lastMidPrice, Number(lastSwap.amount0), this.feeRate);
     }
 
     return {
@@ -173,42 +178,6 @@ export class MinuteBinStrategy extends AggregationStrategy {
       amountUSD: sumUSD,
       price,
       lastMidPrice,
-    };
-  }
-
-  /**
-   * Aggregate Lido records within a bin.
-   * Uses average of pooled ether and shares, then derives price.
-   * @param {number} binTs - Bin timestamp
-   * @param {Array<Object>} records - Lido records in this bin
-   * @param {Object|null} prevRecord - Previous record for carry-forward
-   * @returns {Object} - Aggregated Lido record
-   */
-  aggregateLido(binTs, records, prevRecord) {
-    if (!records || records.length === 0) {
-      // Carry forward from previous record
-      return {
-        timestamp: binTs,
-        totalPooledEther: prevRecord?.totalPooledEther || 0,
-        totalShares: prevRecord?.totalShares || 0,
-        lidoPrice: prevRecord?.lidoPrice || 0,
-      };
-    }
-
-    // Average the values
-    const sumPooled = records.reduce((acc, r) => acc + (Number(r.totalPooledEther) || 0), 0);
-    const sumShares = records.reduce((acc, r) => acc + (Number(r.totalShares) || 0), 0);
-    const count = records.length;
-
-    const avgPooled = count ? sumPooled / count : 0;
-    const avgShares = count ? sumShares / count : 0;
-    const lidoPrice = avgPooled ? avgShares / avgPooled : 0;
-
-    return {
-      timestamp: binTs,
-      totalPooledEther: avgPooled,
-      totalShares: avgShares,
-      lidoPrice,
     };
   }
 
@@ -257,13 +226,13 @@ export class MinuteBinStrategy extends AggregationStrategy {
   }
 
   /**
-   * Build clean data from historical swaps and Lido records.
+   * Build clean data from historical swaps.
    * Groups data into time bins with carry-forward for empty bins.
    * @param {Array<Object>} swaps - Raw swap history
-   * @param {Array<Object>} lido - Lido price history (can be empty if not required)
+   * @param {Object} [rates] - Rate records keyed by symbol, e.g. { wstETH: [{timestamp, rate}...] }
    * @returns {Array<Object>} - Aggregated clean data records
    */
-  buildCleanData(swaps, lido) {
+  buildCleanData(swaps, rates = {}) {
     // Group swaps by bin
     const swapBuckets = {};
     swaps.forEach(s => {
@@ -271,41 +240,53 @@ export class MinuteBinStrategy extends AggregationStrategy {
       (swapBuckets[key] = swapBuckets[key] || []).push(s);
     });
 
-    // Group Lido records by bin (if required)
-    const lidoBuckets = {};
-    if (this.requireLido && lido) {
-      lido.forEach(r => {
+    // Group rate records by bin (keyed by symbol)
+    const sym0 = this.detrendSymbols.token0;
+    const sym1 = this.detrendSymbols.token1;
+    const rateBuckets0 = {};
+    const rateBuckets1 = {};
+    if (sym0 && rates[sym0]) {
+      rates[sym0].filter(r => r.timestamp).forEach(r => {
         const key = this.getUnitKey({ timestamp: r.timestamp });
-        (lidoBuckets[key] = lidoBuckets[key] || []).push(r);
+        (rateBuckets0[key] = rateBuckets0[key] || []).push(r);
+      });
+    }
+    if (sym1 && rates[sym1]) {
+      rates[sym1].filter(r => r.timestamp).forEach(r => {
+        const key = this.getUnitKey({ timestamp: r.timestamp });
+        (rateBuckets1[key] = rateBuckets1[key] || []).push(r);
       });
     }
 
     // Determine range
     const swapKeys = Object.keys(swapBuckets).map(Number);
-    const lidoKeys = this.requireLido ? Object.keys(lidoBuckets).map(Number) : [];
-    if (!swapKeys.length && !lidoKeys.length) return [];
+    if (!swapKeys.length) return [];
 
-    const startKey = Math.min(...swapKeys, ...lidoKeys);
+    const startKey = Math.min(...swapKeys);
     const endKey = this.getCurrentUnitKey();
     const allKeys = this.generateUnitRange(startKey, endKey);
 
     // Build clean records
     const clean = [];
     let lastSwapRec = null;
-    let lastLidoRec = null;
+    let lastRate0 = null;
+    let lastRate1 = null;
 
     allKeys.forEach(key => {
       // Aggregate swaps for this bin
       const swapRec = this.aggregate(key, swapBuckets[key] || [], lastSwapRec);
 
-      // Aggregate Lido for this bin (if required)
-      let lidoRec = {};
-      if (this.requireLido) {
-        lidoRec = this.aggregateLido(key, lidoBuckets[key] || [], lastLidoRec);
-        lastLidoRec = lidoRec;
+      // Use last rate record in each bin (carry-forward across empty bins)
+      const binRates0 = rateBuckets0[key];
+      if (binRates0 && binRates0.length) {
+        lastRate0 = binRates0[binRates0.length - 1].rate;
+      }
+      const binRates1 = rateBuckets1[key];
+      if (binRates1 && binRates1.length) {
+        lastRate1 = binRates1[binRates1.length - 1].rate;
       }
 
-      const rec = { ...swapRec, ...lidoRec };
+      const rec = { ...swapRec, rate0: lastRate0, rate1: lastRate1 };
       clean.push(rec);
       lastSwapRec = rec;
     });

@@ -8,25 +8,28 @@
  * Each strategy must implement:
  * - getUnitKey(swap): Get the aggregation unit key for a swap
  * - aggregate(unitKey, swaps, prevRecord): Aggregate swaps into a single record
- * - aggregateLido(unitKey, lidoRecords, prevRecord): Aggregate Lido records
  * - generateUnitRange(startKey, endKey): Generate all unit keys in a range
  * - isFinalized(unitKey, currentKey): Check if a unit can no longer change
  * - getCurrentUnitKey(): Get the current unit key
- * - buildCleanData(swaps, lido): Build clean data from raw data
+ * - buildCleanData(swaps, rates): Build clean data from raw data
  *
  * This is a minimal interface - each strategy implements its own logic.
  */
 export class AggregationStrategy {
   /**
    * @param {Object} config - Strategy configuration
-   * @param {boolean} config.requireLido - Whether Lido price data is required
+   * @param {Object} [config.detrendSymbols] - Symbols for generic detrending
+   * @param {string|null} [config.detrendSymbols.token0] - Symbol for token0 rate (e.g. 'wstETH')
+   * @param {string|null} [config.detrendSymbols.token1] - Symbol for token1 rate (e.g. 'rETH')
+   * @param {number} [config.feeRate=0] - Pool fee rate for mid-price adjustment (decimal, e.g. 0.00015)
    */
   constructor(config) {
     if (new.target === AggregationStrategy) {
       throw new Error('AggregationStrategy is abstract and cannot be instantiated directly');
     }
     this.config = config;
-    this.requireLido = config.requireLido ?? false;
+    this.detrendSymbols = config.detrendSymbols ?? { token0: null, token1: null };
+    this.feeRate = config.feeRate ?? 0;
   }
 
   /**
@@ -60,17 +63,6 @@ export class AggregationStrategy {
   }
 
   /**
-   * Aggregate Lido records within a unit.
-   * @param {number|string} unitKey - The unit identifier
-   * @param {Array<Object>} lidoRecords - Lido records in this unit
-   * @param {Object|null} prevRecord - Previous record for carry-forward
-   * @returns {Object} - Aggregated Lido record with lidoPrice, totalPooledEther, totalShares
-   */
-  aggregateLido(unitKey, lidoRecords, prevRecord) {
-    throw new Error('aggregateLido must be implemented by subclass');
-  }
-
-  /**
    * Generate all unit keys between start and end (inclusive).
    * Used for filling gaps when no swaps occurred in a unit.
    * @param {number|string} startKey - First unit key
@@ -100,13 +92,13 @@ export class AggregationStrategy {
   }
 
   /**
-   * Build clean data from historical swaps and Lido records.
+   * Build clean data from historical swaps.
    * Each strategy implements its own aggregation logic.
    * @param {Array<Object>} swaps - Raw swap history
-   * @param {Array<Object>} lido - Lido price history (can be empty if not required)
+   * @param {Object} [rates] - Rate records keyed by symbol, e.g. { wstETH: [{blockNumber, rate}...] }
    * @returns {Array<Object>} - Aggregated clean data records
    */
-  buildCleanData(swaps, lido) {
+  buildCleanData(swaps, rates) {
     throw new Error('buildCleanData must be implemented by subclass');
   }
 }

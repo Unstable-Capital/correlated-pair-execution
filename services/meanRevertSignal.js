@@ -75,25 +75,24 @@ export function determineAction(newPosition, newSignal, lendingProviderManager =
  * @param {Number} windowDays - Lookback window in days (cleanData is expected to be pre-filtered to this window).
  * @param {Number} highPct - Upper percentile (e.g. 95) - used when thresholdMethod is 'percentile'.
  * @param {Number} lowPct - Lower percentile (e.g. 5) - used when thresholdMethod is 'percentile'.
- * @param {Boolean} requireLido - Whether to evaluate ratio (true) or raw mid price (false).
+ * @param {Boolean} requireLido - DEPRECATED (ignored). Kept for backward compat.
  * @param {string|null} ratioFilePath - Optional file path to dump the filtered distribution for debugging.
- * @param {Object|null} cfg - Optional config object containing thresholdMethod and signalBps for BPS-based thresholds.
+ * @param {Object|null} cfg - Optional config object containing thresholdMethod, signalBps, and detrend for detrended thresholds.
  * @returns {{mu: number|null, thresholdHigh: number|null, thresholdLow: number|null, currentValue?: number, currentValuePercentile?: number, lastMidPrice?: number}}
  */
 export function computeThresholds(cleanData, windowDays, highPct, lowPct, requireLido = false, ratioFilePath = null, cfg = null) {
-  // Delegate to strategy
+  // Delegate to strategy (requireLido removed — use detrend instead)
   const result = sharedMeanStrategy.computeThresholds(cleanData, {
     highPct,
     lowPct,
-    requireLido,
-    lidoInvert: cfg?.lidoInvert,
+    detrend: cfg?.detrendSymbols,
     thresholdMethod: cfg?.thresholdMethod,
     signalBps: cfg?.signalBps,
   });
 
   // Write filtered values to file for debugging (if path provided)
   if (ratioFilePath && result.mu !== null) {
-    const values = sharedMeanStrategy.extractValues(cleanData, requireLido);
+    const values = sharedMeanStrategy.extractValues(cleanData, cfg?.detrendSymbols);
     const { filtered } = sharedMeanStrategy.getFilteredValues(values);
     const sortedValues = filtered.slice().sort((a, b) => a - b);
     const stream = fs.createWriteStream(ratioFilePath, { flags: 'w', encoding: 'utf8' });

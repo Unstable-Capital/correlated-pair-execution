@@ -84,20 +84,6 @@ if (test('creates with valid config', () => {
   assert.deepStrictEqual(cdm.getCleanData(), []);
 })) passed++; else failed++;
 
-if (test('requireLido defaults to false', () => {
-  const ds = createDataStoreWithData();
-  const strategy = new MinuteBinStrategy({ binSize: 60 });
-  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath });
-  assert.strictEqual(cdm.requireLido, false);
-})) passed++; else failed++;
-
-if (test('requireLido can be set to true', () => {
-  const ds = createDataStoreWithData();
-  const strategy = new MinuteBinStrategy({ binSize: 60 });
-  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath, requireLido: true });
-  assert.strictEqual(cdm.requireLido, true);
-})) passed++; else failed++;
-
 // ========== BuildClean Tests ==========
 console.log('\n--- BuildClean Tests ---');
 
@@ -114,7 +100,7 @@ if (test('buildClean produces clean data from swaps', () => {
   const strategy = new MinuteBinStrategy({ binSize });
   // Reset clean file
   fs.writeFileSync(cleanFilePath, '', 'utf8');
-  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath, requireLido: false });
+  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath });
 
   const clean = cdm.buildClean();
   assert.ok(clean.length >= 2, `Expected at least 2 bins, got ${clean.length}`);
@@ -133,7 +119,7 @@ if (test('buildClean sets lastMidPrice on records', () => {
 
   const strategy = new MinuteBinStrategy({ binSize });
   fs.writeFileSync(cleanFilePath, '', 'utf8');
-  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath, requireLido: false });
+  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath });
 
   const clean = cdm.buildClean();
   // Check that at least one record has a valid lastMidPrice (may be carried forward from swaps)
@@ -152,7 +138,7 @@ if (test('buildClean truncates file (no initial dump)', () => {
 
   const strategy = new MinuteBinStrategy({ binSize });
   fs.writeFileSync(cleanFilePath, 'old data\n', 'utf8');
-  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath, requireLido: false });
+  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath });
 
   cdm.buildClean();
   const content = fs.readFileSync(cleanFilePath, 'utf8');
@@ -165,7 +151,7 @@ console.log('\n--- Getter Tests ---');
 if (test('getCleanData returns empty array initially', () => {
   const ds = createDataStoreWithData();
   const strategy = new MinuteBinStrategy({ binSize: 60 });
-  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath, requireLido: false });
+  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath });
   assert.deepStrictEqual(cdm.getCleanData(), []);
 })) passed++; else failed++;
 
@@ -180,7 +166,7 @@ if (test('getCleanData returns clean data after buildClean', () => {
 
   const strategy = new MinuteBinStrategy({ binSize });
   fs.writeFileSync(cleanFilePath, '', 'utf8');
-  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath, requireLido: false });
+  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath });
 
   cdm.buildClean();
   const clean = cdm.getCleanData();
@@ -191,7 +177,7 @@ if (test('getCleanData returns clean data after buildClean', () => {
 if (test('getLatestClean returns null when empty', () => {
   const ds = createDataStoreWithData();
   const strategy = new MinuteBinStrategy({ binSize: 60 });
-  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath, requireLido: false });
+  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath });
   assert.strictEqual(cdm.getLatestClean(), null);
 })) passed++; else failed++;
 
@@ -206,7 +192,7 @@ if (test('getLatestClean returns last clean record', () => {
 
   const strategy = new MinuteBinStrategy({ binSize });
   fs.writeFileSync(cleanFilePath, '', 'utf8');
-  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath, requireLido: false });
+  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath });
 
   cdm.buildClean();
   const latest = cdm.getLatestClean();
@@ -221,7 +207,7 @@ if (test('trimOld removes old clean records', () => {
   const ds = new DataStore({ swapFilePath, lidoFilePath, timeWindowDays: 1 });
   const strategy = new MinuteBinStrategy({ binSize: 60 });
   fs.writeFileSync(cleanFilePath, '', 'utf8');
-  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath, requireLido: false });
+  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath });
 
   const now = Math.floor(Date.now() / 1000);
   cdm.cleanData = [
@@ -244,7 +230,7 @@ if (test('updateClean throws if cleanData is empty', () => {
   ]);
   const strategy = new MinuteBinStrategy({ binSize: 60 });
   fs.writeFileSync(cleanFilePath, '', 'utf8');
-  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath, requireLido: false });
+  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath });
 
   assert.throws(
     () => cdm.updateClean(),
@@ -256,7 +242,7 @@ if (test('updateClean throws if swaps is empty', () => {
   const ds = createDataStoreWithData([], []);
   const strategy = new MinuteBinStrategy({ binSize: 60 });
   fs.writeFileSync(cleanFilePath, '', 'utf8');
-  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath, requireLido: false });
+  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath });
 
   // Manually set cleanData to bypass buildClean
   cdm.cleanData = [{ timestamp: Math.floor(Date.now() / 1000) - 60 }];
@@ -277,7 +263,7 @@ if (test('persistCleanData overwrites file when append=false', () => {
   // Write some initial content
   fs.writeFileSync(cleanFilePath, 'initial content\n', 'utf8');
 
-  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath, requireLido: false });
+  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath });
   cdm.cleanData = [{ timestamp: 123, value: 'test' }];
 
   cdm.persistCleanData(false);
@@ -292,7 +278,7 @@ if (test('persistCleanData appends when append=true', () => {
 
   const ds = createDataStoreWithData();
   const strategy = new MinuteBinStrategy({ binSize: 60 });
-  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath, requireLido: false });
+  const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath });
   cdm.cleanData = [{ timestamp: 456, value: 'new' }];
 
   cdm.persistCleanData(true);

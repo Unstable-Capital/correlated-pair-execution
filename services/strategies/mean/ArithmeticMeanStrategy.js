@@ -341,7 +341,7 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
     }
 
     // Fast extraction into reusable Float64Array buffer
-    const { count, values: buf } = this._extractValuesFast(cleanData, params.requireLido, params.lidoInvert);
+    const { count, values: buf } = this._extractValuesFast(cleanData, params.detrend);
     if (count < 2) {
       console.log(`[MeanStrategy] Insufficient history. Found ${count} valid records.`);
       return {
@@ -413,7 +413,7 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
    * Reduces WASM calls from N (one per bps) to 1 per window slice.
    *
    * @param {Array<Object>} cleanData - Aggregated clean data records
-   * @param {Object} params - { requireLido, lidoInvert, thresholdMethod }
+   * @param {Object} params - { thresholdMethod, detrend }
    * @param {number[]} bpsArray - Array of signalBps values to compute thresholds for
    * @returns {Array<Object>} Array of threshold result objects (same shape as computeThresholds)
    */
@@ -423,7 +423,7 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
       return bpsArray.map(bps => this.computeThresholds(cleanData, { ...params, signalBps: bps }));
     }
 
-    const { count, values: buf } = this._extractValuesFast(cleanData, params.requireLido, params.lidoInvert);
+    const { count, values: buf } = this._extractValuesFast(cleanData, params.detrend);
     if (count < 2) {
       console.log(`[MeanStrategy] Insufficient history. Found ${count} valid records.`);
       const nullResult = {
@@ -488,21 +488,21 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
    * Fast value extraction into a reusable Float64Array buffer.
    * Avoids .filter().map() intermediate array allocations.
    * @param {Array<Object>} cleanData - Aggregated clean data records
-   * @param {boolean} requireLido - Whether to use Lido ratio mode
-   * @param {boolean} [lidoInvert=false] - If true, multiply by lidoPrice (wstETH is token0)
+   * @param {Object|null} [detrend=null] - Generic detrend mode; when truthy, apply rate0/rate1 adjustment
    * @returns {{values: Float64Array, count: number}}
    */
-  _extractValuesFast(cleanData, requireLido, lidoInvert = false) {
+  _extractValuesFast(cleanData, detrend = null) {
     const n = cleanData.length;
     if (!this._valuesBuffer || this._valuesBuffer.length < n) {
       this._valuesBuffer = new Float64Array(Math.ceil(n * 1.2));
     }
     let count = 0;
-    if (requireLido) {
+    if (detrend?.token0 || detrend?.token1) {
       for (let i = 0; i < n; i++) {
         const r = cleanData[i];
-        if (r.lastMidPrice > 0 && r.lidoPrice > 0) {
-          this._valuesBuffer[count++] = lidoInvert ? r.lastMidPrice * r.lidoPrice : r.lastMidPrice / r.lidoPrice;
+        const denom = r.rate0 ?? 1;
+        if (r.lastMidPrice > 0 && denom > 0) {
+          this._valuesBuffer[count++] = r.lastMidPrice * (r.rate1 ?? 1) / denom;
         }
       }
     } else {

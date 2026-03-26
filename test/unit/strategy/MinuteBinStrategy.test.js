@@ -17,7 +17,6 @@ describe('MinuteBinStrategy', () => {
   beforeEach(() => {
     strategy = new MinuteBinStrategy({
       binSize: 120, // 2 minutes
-      requireLido: false,
     });
   });
 
@@ -34,36 +33,36 @@ describe('MinuteBinStrategy', () => {
 
     it('throws if binSize is zero', () => {
       assert.throws(() => {
-        new MinuteBinStrategy({ binSize: 0, requireLido: false });
+        new MinuteBinStrategy({ binSize: 0 });
       }, /binSize/);
     });
 
     it('throws if binSize is negative', () => {
       assert.throws(() => {
-        new MinuteBinStrategy({ binSize: -1, requireLido: false });
+        new MinuteBinStrategy({ binSize: -1 });
       }, /binSize/);
     });
 
     it('creates strategy with valid binSize', () => {
-      const s = new MinuteBinStrategy({ binSize: 60, requireLido: false });
+      const s = new MinuteBinStrategy({ binSize: 60 });
       assert.strictEqual(s.binSize, 60);
       s.stopBinTick();
     });
 
     it('applies binOffsetSec mod binSize', () => {
-      const s = new MinuteBinStrategy({ binSize: 60, binOffsetSec: 70, requireLido: false });
+      const s = new MinuteBinStrategy({ binSize: 60, binOffsetSec: 70 });
       assert.strictEqual(s.binOffsetSec, 10); // 70 % 60 = 10
       s.stopBinTick();
     });
 
     it('sets recommendedDebounceSecs to binSize', () => {
-      const s = new MinuteBinStrategy({ binSize: 60, requireLido: false });
+      const s = new MinuteBinStrategy({ binSize: 60 });
       assert.strictEqual(s.recommendedDebounceSecs, 60);
       s.stopBinTick();
     });
 
     it('sets recommendedDebounceSecs for larger bin sizes', () => {
-      const s = new MinuteBinStrategy({ binSize: 300, requireLido: false });
+      const s = new MinuteBinStrategy({ binSize: 300 });
       assert.strictEqual(s.recommendedDebounceSecs, 300);
       s.stopBinTick();
     });
@@ -168,42 +167,6 @@ describe('MinuteBinStrategy', () => {
     });
   });
 
-  describe('aggregateLido', () => {
-    it('returns carry-forward for empty records', () => {
-      const prevRecord = { totalPooledEther: 1000, totalShares: 1000, lidoPrice: 1.0 };
-      const result = strategy.aggregateLido(960, [], prevRecord);
-
-      assert.strictEqual(result.timestamp, 960);
-      assert.strictEqual(result.totalPooledEther, 1000);
-      assert.strictEqual(result.totalShares, 1000);
-      assert.strictEqual(result.lidoPrice, 1.0);
-    });
-
-    it('averages pooled ether and shares', () => {
-      const records = [
-        { totalPooledEther: 1000, totalShares: 1000 },
-        { totalPooledEther: 2000, totalShares: 1900 },
-      ];
-
-      const result = strategy.aggregateLido(960, records, null);
-
-      assert.strictEqual(result.totalPooledEther, 1500);
-      assert.strictEqual(result.totalShares, 1450);
-    });
-
-    it('derives lidoPrice from averages', () => {
-      const records = [
-        { totalPooledEther: 1000, totalShares: 1000 },
-        { totalPooledEther: 1000, totalShares: 1000 },
-      ];
-
-      const result = strategy.aggregateLido(960, records, null);
-
-      // lidoPrice = avgShares / avgPooled = 1000 / 1000 = 1.0
-      assert.strictEqual(result.lidoPrice, 1.0);
-    });
-  });
-
   describe('generateUnitRange', () => {
     it('generates bin timestamps from start to end', () => {
       strategy.binSize = 120;
@@ -272,7 +235,7 @@ describe('MinuteBinStrategy', () => {
         { timestamp: baseBin + 100, midPrice: 1.2, amount0: '10', amount1: '12', amountUSD: '22' },
       ];
 
-      const clean = strategy.buildCleanData(swaps, []);
+      const clean = strategy.buildCleanData(swaps);
 
       assert.ok(clean.length > 0);
       assert.strictEqual(clean[0].timestamp, baseBin);
@@ -280,7 +243,7 @@ describe('MinuteBinStrategy', () => {
     });
 
     it('returns empty array for no swaps', () => {
-      const clean = strategy.buildCleanData([], []);
+      const clean = strategy.buildCleanData([]);
       assert.strictEqual(clean.length, 0);
     });
 
@@ -293,7 +256,7 @@ describe('MinuteBinStrategy', () => {
         { timestamp: baseBin - 360 + 360, midPrice: 1.5, amount0: '10', amount1: '15', amountUSD: '25' },
       ];
 
-      const clean = strategy.buildCleanData(swaps, []);
+      const clean = strategy.buildCleanData(swaps);
 
       assert.strictEqual(clean[0].lastMidPrice, 1.0);
       assert.strictEqual(clean[1].lastMidPrice, 1.0); // carry forward
@@ -314,41 +277,3 @@ describe('MinuteBinStrategy', () => {
   });
 });
 
-describe('MinuteBinStrategy with Lido', () => {
-  let strategy;
-
-  beforeEach(() => {
-    strategy = new MinuteBinStrategy({
-      binSize: 120,
-      requireLido: true,
-    });
-  });
-
-  afterEach(() => {
-    strategy.stopBinTick();
-  });
-
-  describe('buildCleanData with Lido', () => {
-    const baseTs = Math.floor(Date.now() / 1000);
-    const baseBin = Math.floor(baseTs / 120) * 120;
-
-    it('includes Lido data in clean records', () => {
-      strategy.binSize = 120;
-
-      const swaps = [
-        { timestamp: baseBin + 10, midPrice: 1.0, amount0: '10', amount1: '10', amountUSD: '20' },
-      ];
-
-      const lido = [
-        { timestamp: baseBin + 10, totalPooledEther: 1000, totalShares: 1000 },
-      ];
-
-      const clean = strategy.buildCleanData(swaps, lido);
-
-      assert.ok(clean.length > 0);
-      assert.ok('totalPooledEther' in clean[0]);
-      assert.ok('totalShares' in clean[0]);
-      assert.ok('lidoPrice' in clean[0]);
-    });
-  });
-});
