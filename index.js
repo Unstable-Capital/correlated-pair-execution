@@ -30,7 +30,6 @@ import { initializePair, formatStartTimestamp } from "./services/pairInitializer
 import { initializeDCPair } from "./services/dataCollection/initializeDCPair.js";
 import { installConsoleIntercept, createFileStream, setGlobalStream, setGlobalStructuredLogger } from "./services/logger.js";
 import { initRateLimiter } from "./services/rateLimiter.js";
-import { LidoFetcher } from "./services/lidoFetcher.js";
 import { ReplTerminal } from "./services/repl.js";
 import { initIpPool, setPairBinding } from "./aggregator/ipPool.js";
 
@@ -249,21 +248,25 @@ async function main() {
   // Install pair-aware console logger
   installConsoleIntercept();
 
-  // Create shared LidoFetcher if any pair requires Lido
-  let sharedLidoFetcher = null;
-  const anyRequiresLido = config.requireLido.some(v => v === true);
-  if (anyRequiresLido) {
-    sharedLidoFetcher = new LidoFetcher({
-      rpcQueueName: 'default',
-      pollIntervalMs: 10 * 60 * 1000, // 10 minutes
-    });
-    try {
-      await sharedLidoFetcher.initialize();
-      console.log('[Main] Created shared LidoFetcher for all pairs');
-    } catch (err) {
-      console.error('[Main] Failed to initialize LidoFetcher:', err);
-      process.exit(1);
+  // Create per-chain RateFetchers if any pair requires generic detrending
+  const rateFetchersByChain = new Map(); // chain -> RateFetcher
+  const chainDetrendSymbols = new Map(); // chain -> Set<symbol>
+  for (let i = 0; i < pairCount; i++) {
+    if (config.detrend[i]) {
+      const chain = config.chain[i];
+      if (!chainDetrendSymbols.has(chain)) chainDetrendSymbols.set(chain, new Set());
+      config.detrend[i].split(',').map(s => s.trim()).filter(Boolean)
+        .forEach(s => chainDetrendSymbols.get(chain).add(s));
     }
+  }
+  if (chainDetrendSymbols.size > 0) {
+    const { RateFetcher } = await import('./services/rateFetcher.js');
+    for (const [chain, symbols] of chainDetrendSymbols) {
+      const chainSymbols = [...symbols];
+      rateFetchersByChain.set(chain, new RateFetcher({ tokens: chainSymbols, chain }));
+      console.log(`[Main] Created RateFetcher for chain=${chain}, tokens=[${chainSymbols.join(', ')}]`);
+    }
+    // RateFetcher.initialize() requires a provider, which is done in pairInitializer/executor
   }
 
   // Create REPL terminal (pairs will be registered as they initialize)
@@ -286,12 +289,14 @@ async function main() {
       // registerFn stores result for post-settle registration
       let captured = null;
       const registerDCFn = (obj) => { captured = obj; };
-      promise = initializeDCPair(config, i, runRootDir, sharedLidoFetcher, registerDCFn)
+      const chainRateFetcher = rateFetchersByChain.get(config.chain[i]) ?? null;
+      promise = initializeDCPair(config, i, runRootDir, registerDCFn, chainRateFetcher)
         .then((v) => ({ mode, captured, value: v }));
     } else {
       let captured = null;
       const registerFn = (obj) => { captured = obj; };
-      promise = initializePair(config, i, runRootDir, sharedLidoFetcher, registerFn)
+      const chainRateFetcher = rateFetchersByChain.get(config.chain[i]) ?? null;
+      promise = initializePair(config, i, runRootDir, registerFn, chainRateFetcher)
         .then((v) => ({ mode, captured, value: v }));
     }
     pendingPairs.push({ index: i, mode, promise });
@@ -300,7 +305,10 @@ async function main() {
   const initResults = await Promise.allSettled(pendingPairs.map(p => p.promise));
 
   // Register in CSV order (deterministic regardless of which RPC resolved first)
+  // Build csvToReplIndex map so command files can reference pairs by CSV row index
   const failures = [];
+  const csvToReplIndex = new Map(); // CSV row index → REPL pair index
+  let replIdx = 0;
   for (let i = 0; i < initResults.length; i++) {
     const result = initResults[i];
     if (result.status === 'rejected') {
@@ -310,7 +318,7 @@ async function main() {
     const { mode, captured } = result.value;
     if (!captured) continue;
     if (mode === 'dataCollection') {
-      repl.registerPair({ executor: captured.executor, label: captured.label, mode: 'dataCollection' });
+      repl.registerPair({ executor: captured.executor, label: captured.label, mode: 'dataCollection', chain: captured.chain, walletIndex: captured.walletIndex });
     } else {
       repl.registerPair({
         executor: captured.executor,
@@ -318,8 +326,12 @@ async function main() {
         tradeStream: captured.tradeStream,
         label: captured.label,
         structuredLogger: captured.structuredLogger,
+        chain: captured.chain,
+        walletIndex: captured.walletIndex,
       });
     }
+    csvToReplIndex.set(i, replIdx);
+    replIdx++;
   }
 
   // Set global structured logger from first successful pair (fallback for WS callbacks outside ALS)
@@ -354,7 +366,11 @@ async function main() {
     repl.start();
     // If command file specified, execute it instead of interactive REPL
     if (config.commandFile) {
-      repl.executeCommandFile(config.commandFile, runRootDir);
+      const cmdFilters = {};
+      if (config.testChain) cmdFilters.chain = config.testChain;
+      if (config.testWalletIndex != null) cmdFilters.walletIndex = config.testWalletIndex;
+      if (config.testPairIndices) cmdFilters.pairIndices = config.testPairIndices;
+      repl.executeCommandFile(config.commandFile, runRootDir, cmdFilters, csvToReplIndex);
     }
   } else {
     console.log('[Main] No pairs registered, REPL disabled.');
