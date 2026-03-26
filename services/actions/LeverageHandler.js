@@ -128,15 +128,13 @@ export class LeverageHandler extends ActionHandler {
    */
   async _executeLeverage(targetSlot, context, { combined = false } = {}) {
     const { tokenService, signer, lendingProviderManager, chain, cfg } = context;
-    const { approveToken, signalPrice, signal, requireLido } = context;
+    const { approveToken, signalPrice, signal } = context;
 
     const tokenSymbol = tokenService.getSymbol(targetSlot);
     const actionName = combined ? `WITHDRAW_AND_LONG_${targetSlot.toUpperCase()}` : `${targetSlot.toUpperCase()}_LEVERAGE`;
     const actionDesc = combined
       ? `Withdraw supply + LONG ${tokenSymbol}`
-      : requireLido
-        ? `LONG ${targetSlot === 'token0' ? 'wstETH' : 'ETH'} (leverage ${targetSlot})`
-        : `LONG ${tokenSymbol} (leverage ${targetSlot})`;
+      : `LONG ${tokenSymbol} (leverage ${targetSlot})`;
 
     this._logStart(actionName, actionDesc);
 
@@ -193,15 +191,13 @@ export class LeverageHandler extends ActionHandler {
    */
   async _executeDeleverage(collateralSlot, context, { combined = false } = {}) {
     const { tokenService, signer, lendingProviderManager, chain, cfg } = context;
-    const { approveToken, signalPrice, signal, requireLido } = context;
+    const { approveToken, signalPrice, signal } = context;
 
     const tokenSymbol = tokenService.getSymbol(collateralSlot);
     const actionName = combined ? `CLOSE_LONG_${collateralSlot.toUpperCase()}_AND_SUPPLY` : `${collateralSlot.toUpperCase()}_DELEVERAGE`;
     const actionDesc = combined
       ? `Deleverage ${tokenSymbol} + supply`
-      : requireLido
-        ? `Deleverage ${collateralSlot} (close/reduce ${collateralSlot === 'token0' ? 'wstETH' : 'ETH'} position)`
-        : `Deleverage ${collateralSlot} (close/reduce ${tokenSymbol} position)`;
+      : `Deleverage ${collateralSlot} (close/reduce ${tokenSymbol} position)`;
 
     this._logStart(actionName, actionDesc);
 

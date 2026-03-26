@@ -69,6 +69,9 @@ export async function leverage({
 
   // Get provider-specific position data
   const providerData = lendingProviderManager.readLendingPosition(borrowSlot);
+  if (!providerData) {
+    throw new Error(`[Leverage] No lending market available for borrowing ${borrowSlot} — check borrowDirection config`);
+  }
   const providerPosition = providerData.position;
   const providerTradingLtv = providerData.tradingLtv;
 
@@ -372,6 +375,9 @@ export async function deleverage({
 
   // Get provider-specific position data
   const providerData = lendingProviderManager.readLendingPosition(debtSlot);
+  if (!providerData) {
+    throw new Error(`[Deleverage] No lending market available for debt ${debtSlot} — check borrowDirection config`);
+  }
   const providerPosition = providerData.position;
   const providerTradingLtv = providerData.tradingLtv;
 

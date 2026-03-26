@@ -57,7 +57,7 @@ export class SupplyWithdrawHandler extends ActionHandler {
   }
 
   async _executeSupply(tokenSlot, context) {
-    const { tokenService, signer, lendingProviderManager, requireLido, approveToken, chain, cfg, gasFetchPromise, nativeTokenPriceUsdPromise } = context;
+    const { tokenService, signer, lendingProviderManager, approveToken, chain, cfg, gasFetchPromise, nativeTokenPriceUsdPromise } = context;
     const { signalPrice, signal } = context;
 
     const token = tokenService.get(tokenSlot);
@@ -68,9 +68,7 @@ export class SupplyWithdrawHandler extends ActionHandler {
     const oppositeToken = tokenService.get(oppositeSlot);
     const oppositeTokenContract = tokenService.getContract(oppositeSlot);
 
-    const actionDesc = requireLido
-      ? `Supply ${tokenSlot} (${tokenSlot === 'token0' ? 'wstETH' : 'ETH'} to earning market)`
-      : `Supply ${token.symbol} to earning market`;
+    const actionDesc = `Supply ${token.symbol} to earning market`;
 
     this._logStart(`${tokenSlot.toUpperCase()}_SUPPLY`, actionDesc);
 
@@ -187,14 +185,12 @@ export class SupplyWithdrawHandler extends ActionHandler {
   }
 
   async _executeWithdraw(tokenSlot, context) {
-    const { tokenService, signer, lendingProviderManager, requireLido, gasFetchPromise, cfg } = context;
+    const { tokenService, signer, lendingProviderManager, gasFetchPromise, cfg } = context;
 
     const token = tokenService.get(tokenSlot);
     const tokenContract = tokenService.getContract(tokenSlot);
 
-    const actionDesc = requireLido
-      ? `Withdraw ${tokenSlot} (${tokenSlot === 'token0' ? 'wstETH' : 'ETH'} from earning market)`
-      : `Withdraw ${token.symbol} from earning market`;
+    const actionDesc = `Withdraw ${token.symbol} from earning market`;
 
     this._logStart(`${tokenSlot.toUpperCase()}_WITHDRAW`, actionDesc);
 

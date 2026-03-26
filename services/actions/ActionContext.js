@@ -24,7 +24,6 @@ export class ActionContext {
    * @param {Object} params.lendingProviderManager - ILendingProviderManager instance
    * @param {string} params.chain - Chain identifier
    * @param {boolean} [params.approveToken=false] - Auto-approve tokens
-   * @param {boolean} [params.requireLido=false] - Whether Lido mode is enabled
    * @param {number|null} [params.signalPrice=null] - Current market signal price
    * @param {Object} [params.cfg={}] - Full config object
    * @param {Function} params.fetchPosition - Async function to refresh position
@@ -62,7 +61,6 @@ export class ActionContext {
 
     // Optional properties with defaults
     this.approveToken = params.approveToken ?? false;
-    this.requireLido = params.requireLido ?? false;
     this.signalPrice = params.signalPrice ?? null;
     this.cfg = params.cfg ?? {};
     this.swapExecutor = params.swapExecutor ?? null;
@@ -121,7 +119,6 @@ export class ActionContext {
       fetchPosition: this.fetchPosition,
       determinePosition: this.determinePosition,
       approveToken: this.approveToken,
-      requireLido: this.requireLido,
       signalPrice: this.signalPrice,
       cfg: this.cfg,
       swapExecutor: this.swapExecutor,
@@ -140,7 +137,6 @@ export class ActionContext {
       lendingProviderManager: this.lendingProviderManager,
       chain: this.chain,
       approveToken: this.approveToken,
-      requireLido: this.requireLido,
       signalPrice: this.signalPrice,
       cfg: this.cfg,
       fetchPosition: this.fetchPosition,
@@ -197,7 +193,6 @@ export function createMockActionContext(overrides = {}) {
     lendingProviderManager: mockLendingProviderManager,
     chain: overrides.chain ?? 'base',
     approveToken: overrides.approveToken ?? false,
-    requireLido: overrides.requireLido ?? false,
     signalPrice: overrides.signalPrice ?? null,
     cfg: overrides.cfg ?? {},
     fetchPosition: overrides.fetchPosition ?? (async () => mockLendingProviderManager.readAggregatedPosition({ userAddress: mockSigner.address })),

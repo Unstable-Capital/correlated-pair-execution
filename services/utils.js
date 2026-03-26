@@ -134,7 +134,7 @@ export function buildAggregatedPosition(providers, context) {
       aggregated.token0.collateralWei += BigInt(position.token0.collateralWei || 0);
       aggregated.token0.debtWei += BigInt(position.token0.debtWei || 0);
       aggregated.token0.assetWei += BigInt(position.token0.assetWei || 0);
-      if (aggregated.token0.usdPrice == null && position.token0.usdPrice) {
+      if (aggregated.token0.usdPrice == null && Number(position.token0.usdPrice) > 0) {
         aggregated.token0.usdPrice = Number(position.token0.usdPrice);
       }
     }
@@ -148,7 +148,7 @@ export function buildAggregatedPosition(providers, context) {
       aggregated.token1.collateralWei += BigInt(position.token1.collateralWei || 0);
       aggregated.token1.debtWei += BigInt(position.token1.debtWei || 0);
       aggregated.token1.assetWei += BigInt(position.token1.assetWei || 0);
-      if (aggregated.token1.usdPrice == null && position.token1.usdPrice) {
+      if (aggregated.token1.usdPrice == null && Number(position.token1.usdPrice) > 0) {
         aggregated.token1.usdPrice = Number(position.token1.usdPrice);
       }
     }

@@ -103,11 +103,6 @@ if (test('approveToken defaults to false', () => {
   assert.strictEqual(ctx.approveToken, false);
 })) passed++; else failed++;
 
-if (test('requireLido defaults to false', () => {
-  const ctx = new ActionContext(createValidParams());
-  assert.strictEqual(ctx.requireLido, false);
-})) passed++; else failed++;
-
 if (test('signalPrice defaults to null', () => {
   const ctx = new ActionContext(createValidParams());
   assert.strictEqual(ctx.signalPrice, null);
@@ -129,11 +124,6 @@ console.log('\n--- Explicit Values Tests ---');
 if (test('accepts explicit approveToken=true', () => {
   const ctx = new ActionContext(createValidParams({ approveToken: true }));
   assert.strictEqual(ctx.approveToken, true);
-})) passed++; else failed++;
-
-if (test('accepts explicit requireLido=true', () => {
-  const ctx = new ActionContext(createValidParams({ requireLido: true }));
-  assert.strictEqual(ctx.requireLido, true);
 })) passed++; else failed++;
 
 if (test('accepts explicit signalPrice', () => {
