@@ -218,17 +218,6 @@ export class MorphoEarningProvider extends BaseProvider {
   }
 
   /**
-   * Read cached maxWithdraw value.
-   * @returns {bigint|null} Maximum withdrawable amount in wei, or null if not cached
-   */
-  readMaxWithdraw() {
-    const keys = this._cacheKeys();
-    const entry = this.cache.get(keys.maxWithdraw);
-    if (!entry.valid) return null;
-    return BigInt(entry.value);
-  }
-
-  /**
    * Build position object from cached data.
    * Uses oracle feeds for USD pricing if configured.
    * No parameters required - uses stored assetDecimals.
@@ -309,7 +298,8 @@ export class MorphoEarningProvider extends BaseProvider {
     const keys = this._cacheKeys();
     const baseValid = this.cache.isValid(keys.shares) &&
            this.cache.isValid(keys.totalAssets) &&
-           this.cache.isValid(keys.totalSupply);
+           this.cache.isValid(keys.totalSupply) &&
+           this.cache.isValid(keys.maxWithdraw);
 
     if (!baseValid) return false;
 
@@ -349,17 +339,28 @@ export class MorphoEarningProvider extends BaseProvider {
     const decimalsOffset = 18n - BigInt(decimals);
     const virtualOffset = 10n ** decimalsOffset;
 
-    // Compute assets using MetaMorpho's exact formula (floor rounding)
-    let assetsWei = 0n;
-    if (totalSupplyBI > 0n && sharesBI > 0n) {
-      assetsWei = (sharesBI * (totalAssetsBI + 1n)) / (totalSupplyBI + virtualOffset);
+    // Use on-chain maxWithdraw for assetWei (contract call, no JS rounding error).
+    // maxWithdraw accounts for fee accrual and liquidity constraints — it's the actual
+    // amount the vault will deliver on redeem, and always ≤ the true asset value.
+    // Falls back to JS formula only if maxWithdraw is not cached.
+    const maxWithdrawEntry = this.cache.get(this._cacheKeys().maxWithdraw);
+    let assetsWei;
+    if (maxWithdrawEntry.valid) {
+      assetsWei = BigInt(maxWithdrawEntry.value);
+    } else {
+      // Fallback: JS formula (may overestimate vs Solidity's mulDivDown)
+      assetsWei = 0n;
+      if (totalSupplyBI > 0n && sharesBI > 0n) {
+        assetsWei = (sharesBI * (totalAssetsBI + 1n)) / (totalSupplyBI + virtualOffset);
+      }
+      console.warn(`[MorphoEarning ${this.id}] maxWithdraw not cached, using JS formula fallback`);
     }
 
     const asset = ethers.formatUnits(assetsWei, decimals);
 
     // Use provided USD price from Chainlink, or default to "0"
     const slotPriceKey = this.assetSlot === 'token0' ? 'token0Usd' : 'token1Usd';
-    const usdPrice = prices?.[slotPriceKey] || "0";
+    const usdPrice = prices?.[slotPriceKey] ?? "0";
     const assetNum = Number(asset);
     const usdNet = (assetNum * Number(usdPrice)).toString();
 
