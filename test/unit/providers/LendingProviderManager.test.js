@@ -235,13 +235,16 @@ if (test('getBestMarketIds groups same provider with multiple positions', () => 
   assert.strictEqual(ids['aave:base'].length, 4);
 })) passed++; else failed++;
 
-if (test('getBestMarketIds throws on incomplete markets (1 out of 4)', () => {
+if (test('getBestMarketIds allows incomplete markets (single-direction borrow)', () => {
   const manager = new LendingProviderManager({
     providerMap: {},
     bestBorrow: { token1: { id: 'lend0' } },
     tokenService: null,
   });
-  assert.throws(() => manager.getBestMarketIds(), /Incomplete best markets/);
+  const ids = manager.getBestMarketIds();
+  // Should return 1 entry (token1 borrow only) without throwing
+  assert.strictEqual(Object.keys(ids).length, 1);
+  assert.ok(ids['lend0']);
 })) passed++; else failed++;
 
 // ========== getActiveMarketTradingLtv Tests ==========
@@ -521,12 +524,13 @@ if (test('withdraw delegates to correct earning provider', async () => {
 // ========== readLendingPosition Tests ==========
 console.log('\n--- readLendingPosition Tests ---');
 
-if (test('readLendingPosition throws when no market set', () => {
+if (test('readLendingPosition returns null when no market set', () => {
   const manager = new LendingProviderManager({
     providerMap: {},
     tokenService: null,
   });
-  assert.throws(() => manager.readLendingPosition('token0'), /No active lending market/);
+  const result = manager.readLendingPosition('token0');
+  assert.strictEqual(result, null);
 })) passed++; else failed++;
 
 if (test('readLendingPosition throws when provider not found', () => {

@@ -102,6 +102,7 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token0
         address: token0Address,
         borrowLtv: Number(token0Res.ltv),
         liquidationLtv: Number(token0Res.liquidationThreshold),
+        borrowingEnabled: Boolean(token0Res.borrowingEnabled),
         // optimalUsageRatio is returned as a ray (1e27)
         optimalUsageRatio: Number(token0OptimalUsage) / 1e27,
         decimals: Number(token0Res.decimals),
@@ -114,6 +115,7 @@ export async function initializeAaveContracts(poolProxyAddress, provider, token0
         address: token1Address,
         borrowLtv: Number(token1Res.ltv),
         liquidationLtv: Number(token1Res.liquidationThreshold),
+        borrowingEnabled: Boolean(token1Res.borrowingEnabled),
         // optimalUsageRatio is returned as a ray (1e27)
         optimalUsageRatio: Number(token1OptimalUsage) / 1e27,
         decimals: Number(token1Res.decimals),

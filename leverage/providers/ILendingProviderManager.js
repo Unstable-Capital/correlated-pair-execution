@@ -255,5 +255,7 @@ export function createMockLendingProviderManager(overrides = {}) {
     repay: overrides.repay ?? (async () => '0xmockhash'),
     supply: overrides.supply ?? (async () => '0xmockhash'),
     withdraw: overrides.withdraw ?? (async () => '0xmockhash'),
+    invalidateAllCaches: overrides.invalidateAllCaches ?? (() => {}),
+    getBestMarkets: overrides.getBestMarkets ?? (() => []),
   };
 }

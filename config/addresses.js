@@ -89,6 +89,14 @@ export const chainlinkAssetFeeds = {
     '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913': {
       feed1: '0x7e860098F58bBFC8648a4311b374B1D669a2bc6B', // USDC/USD
     },
+    // cbBTC: BTC/USD direct
+    '0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf': {
+      feed1: '0x07DA0E54543a844a80ABE69c8A12F22B3aA59f9D', // BTC/USD
+    },
+    // LBTC: BTC/USD direct (same feed — LBTC is pegged to BTC)
+    '0xecac9c5f704e954931349da37f60e39f515c11c1': {
+      feed1: '0x07DA0E54543a844a80ABE69c8A12F22B3aA59f9D', // BTC/USD
+    },
   },
   mainnet: {
     // WETH: ETH/USD direct
@@ -103,6 +111,14 @@ export const chainlinkAssetFeeds = {
     // USDC: USDC/USD direct
     '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48': {
       feed1: '0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6', // USDC/USD
+    },
+    // WBTC: BTC/USD direct
+    '0x2260fac5e5542a773aa44fbcfedf7c193bc2c599': {
+      feed1: '0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c', // BTC/USD
+    },
+    // LBTC: BTC/USD direct
+    '0x8236a87084f8b84306f72007f36f2618a5634494': {
+      feed1: '0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c', // BTC/USD
     },
   },
   arbitrum: {
@@ -130,5 +146,3 @@ export const wstethAddresses = {
   arbitrum: address.arbitrum.wsteth.toLowerCase(),
 };
 
-// Lido contract address (mainnet)
-export const lidoAddress = process.env.LIDO_ADDRESS;

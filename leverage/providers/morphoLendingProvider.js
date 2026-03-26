@@ -1,7 +1,7 @@
 import { ethers } from "ethers";
 import { MarketParams } from "@morpho-org/blue-sdk";
 import { chainId as chainIds } from "../../config/chains.js";
-import { chainlinkEthUsdFeed } from "../../config/addresses.js";
+import { chainlinkEthUsdFeed, chainlinkAssetFeeds } from "../../config/addresses.js";
 import { Position, MarketRole } from "../../services/constants.js";
 import {
   loadMorphoPools,
@@ -55,7 +55,7 @@ export class MorphoLendingProvider extends BaseProvider {
     targetLtv,
     marketRole,
     oracleFeeds,  // { baseFeed1, baseFeed2, quoteFeed1, quoteFeed2, decimals }
-    ethUsdFeed,   // { address, decimals } - Chainlink ETH/USD feed for USD conversion
+    denominationFeed,   // { address, decimals } - Chainlink USD feed for the loan token's denomination
     decimals,     // { token0: number, token1: number }
   }) {
     super({
@@ -94,9 +94,10 @@ export class MorphoLendingProvider extends BaseProvider {
     // If address is zero, the feed returns 1 (no effect on multiplication)
     this.oracleFeeds = oracleFeeds || null;
 
-    // ETH/USD Chainlink feed for converting relative prices to actual USD
-    // Required because Morpho oracle feeds typically return relative prices (e.g., wstETH/ETH)
-    this.ethUsdFeed = ethUsdFeed || null;
+    // Denomination feed: Chainlink USD feed for the loan token's base asset
+    // Required because Morpho oracle feeds return relative prices (e.g., wstETH/ETH, LBTC/BTC)
+    // ETH markets use ETH/USD, BTC markets use BTC/USD, USD markets use null (already in USD)
+    this.denominationFeed = denominationFeed || null;
 
     this.marketMetrics = {
       totalSupplyAssets: BigInt(market.totalSupplyAssets),
@@ -143,8 +144,8 @@ export class MorphoLendingProvider extends BaseProvider {
       baseFeed2Price: `${this.id}:baseFeed2Price`,
       quoteFeed1Price: `${this.id}:quoteFeed1Price`,
       quoteFeed2Price: `${this.id}:quoteFeed2Price`,
-      // ETH/USD price for converting relative prices to actual USD
-      ethUsdPrice: `${this.id}:ethUsdPrice`,
+      // Denomination USD price (ETH/USD, BTC/USD, etc.) for converting relative prices to actual USD
+      denominationPrice: `${this.id}:denominationPrice`,
     };
   }
 
@@ -213,11 +214,11 @@ export class MorphoLendingProvider extends BaseProvider {
       }
     }
 
-    // Add ETH/USD feed spec for converting relative prices to actual USD
-    if (this.ethUsdFeed?.address && !this.cache.isValid(keys.ethUsdPrice)) {
+    // Add denomination feed spec for converting relative prices to actual USD
+    if (this.denominationFeed?.address && !this.cache.isValid(keys.denominationPrice)) {
       specs.push({
-        name: keys.ethUsdPrice,
-        target: this.ethUsdFeed.address,
+        name: keys.denominationPrice,
+        target: this.denominationFeed.address,
         abi: CHAINLINK_ABI,
         method: 'latestRoundData',
         args: [],
@@ -255,9 +256,9 @@ export class MorphoLendingProvider extends BaseProvider {
       }
     }
 
-    // Cache ETH/USD price
-    if (values[keys.ethUsdPrice] !== undefined) {
-      this.cache.set(keys.ethUsdPrice, values[keys.ethUsdPrice]);
+    // Cache denomination USD price
+    if (values[keys.denominationPrice] !== undefined) {
+      this.cache.set(keys.denominationPrice, values[keys.denominationPrice]);
     }
   }
 
@@ -306,23 +307,23 @@ export class MorphoLendingProvider extends BaseProvider {
       return null;
     }
 
-    // Get ETH/USD price for conversion to actual USD
-    let ethUsdPrice = 1; // Default to 1 if no ETH/USD feed (fallback to relative prices)
-    if (this.ethUsdFeed?.address) {
-      const ethUsdEntry = this.cache.get(keys.ethUsdPrice);
-      if (!ethUsdEntry.valid) {
-        return null; // ETH/USD price required but not cached
+    // Get denomination USD price (ETH/USD for ETH markets, BTC/USD for BTC markets, etc.)
+    let denomUsdPrice = 1; // Default to 1 if no denomination feed (stablecoin markets, or fallback)
+    if (this.denominationFeed?.address) {
+      const denomEntry = this.cache.get(keys.denominationPrice);
+      if (!denomEntry.valid) {
+        return null; // Denomination price required but not cached
       }
-      const ethUsdAnswer = BigInt(ethUsdEntry.value.answer ?? ethUsdEntry.value[1] ?? 0);
-      const ethUsdDecimals = this.ethUsdFeed.decimals ?? 8; // Chainlink USD feeds are 8 decimals
-      ethUsdPrice = Number(ethUsdAnswer) / Math.pow(10, ethUsdDecimals);
+      const denomAnswer = BigInt(denomEntry.value.answer ?? denomEntry.value[1] ?? 0);
+      const denomDecimals = this.denominationFeed.decimals ?? 8; // Chainlink USD feeds are 8 decimals
+      denomUsdPrice = Number(denomAnswer) / Math.pow(10, denomDecimals);
     }
 
-    // Compute actual USD prices by chaining with ETH/USD
-    // collateralPriceUsd = (wstETH/ETH) × 1 × ETH/USD = wstETH/USD
-    // loanPriceUsd = 1 × 1 × ETH/USD = ETH/USD (for WETH markets)
-    const collateralPriceUsd = baseFeed1Price * baseFeed2Price * ethUsdPrice;
-    const loanPriceUsd = quoteFeed1Price * quoteFeed2Price * ethUsdPrice;
+    // Compute actual USD prices by chaining with denomination feed
+    // ETH market: collateralPriceUsd = (wstETH/ETH) × 1 × ETH/USD = wstETH/USD
+    // BTC market: collateralPriceUsd = (LBTC/BTC) × 1 × BTC/USD = LBTC/USD
+    const collateralPriceUsd = baseFeed1Price * baseFeed2Price * denomUsdPrice;
+    const loanPriceUsd = quoteFeed1Price * quoteFeed2Price * denomUsdPrice;
 
     return { collateralPriceUsd, loanPriceUsd };
   }
@@ -711,10 +712,24 @@ export async function createMorphoLendingProvider({
   const provider = morphoContract.runner || morphoContract.provider;
   const oracleFeeds = await readOracleFeedAddresses(oracleAddress, provider);
 
-  // Get ETH/USD feed for this chain (required for converting relative prices to USD)
-  // Chainlink USD price feeds always use 8 decimals (protocol standard)
-  const ethUsdFeedAddress = chainlinkEthUsdFeed[chain];
-  const ethUsdFeed = ethUsdFeedAddress ? { address: ethUsdFeedAddress, decimals: 8 } : null;
+  // Determine denomination feed from the loan token address.
+  // Morpho oracle feeds give relative prices (e.g., wstETH/ETH, LBTC/BTC).
+  // We need the loan token's USD price to convert to actual USD.
+  // Look up the loan token in chainlinkAssetFeeds — use feed1 (the direct USD feed).
+  const loanAddress = selectedMarket.loanAddress?.toLowerCase?.()
+    ?? selectedMarket.marketParams?.loanToken?.toLowerCase?.();
+  const assetFeed = chainlinkAssetFeeds[chain]?.[loanAddress];
+  let denominationFeed = null;
+  if (assetFeed?.feed1) {
+    denominationFeed = { address: assetFeed.feed1, decimals: 8 };
+  } else {
+    // Fallback to ETH/USD (existing behavior for unknown tokens)
+    const ethUsdFeedAddress = chainlinkEthUsdFeed[chain];
+    if (ethUsdFeedAddress) {
+      denominationFeed = { address: ethUsdFeedAddress, decimals: 8 };
+      console.warn(`[MorphoLending] No asset feed for loan token ${loanAddress} on ${chain}, falling back to ETH/USD`);
+    }
+  }
 
   return new MorphoLendingProvider({
     id,
@@ -727,7 +742,7 @@ export async function createMorphoLendingProvider({
     targetLtv,
     marketRole,
     oracleFeeds,
-    ethUsdFeed,
+    denominationFeed,
     decimals,
   });
 }
