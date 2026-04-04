@@ -352,7 +352,7 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
 
     const currentValue = buf[count - 1];
     const values = buf.subarray(0, count);
-    const lastMidPrice = cleanData[cleanData.length - 1]?.lastMidPrice || null;
+    const lastMidPrice = (cleanData.midPrices ? cleanData.midPrices[cleanData.length - 1] : cleanData[cleanData.length - 1]?.lastMidPrice) ?? null;
 
     // WASM dispatch
     let result;
@@ -435,7 +435,7 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
 
     const currentValue = buf[count - 1];
     const values = buf.subarray(0, count);
-    const lastMidPrice = cleanData[cleanData.length - 1]?.lastMidPrice || null;
+    const lastMidPrice = (cleanData.midPrices ? cleanData.midPrices[cleanData.length - 1] : cleanData[cleanData.length - 1]?.lastMidPrice) ?? null;
 
     // Single WASM call to get mu/sigma (bps value doesn't affect mu/sigma computation)
     let mu, sigma, filteredCount;
@@ -485,6 +485,96 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
   }
 
   /**
+   * Multi-window batch: compute mu/sigma for ALL windows in a single WASM pass.
+   *
+   * Instead of calling computeThresholdsBatch once per window (each scanning its own slice),
+   * this extracts values once for the full cleanData, computes per-window element counts
+   * via binary search, and passes everything to compute_stats_multi_window which walks
+   * the array once in reverse maintaining running accumulators.
+   *
+   * @param {Array<Object>} cleanData - Full clean data (not sliced)
+   * @param {Object} params - { detrend, thresholdMethod }
+   * @param {number[]} windowBlocks - Array of window sizes in blocks (e.g., [150, 300, ...864000])
+   * @param {number[]} bpsArray - Array of BPS threshold values
+   * @param {number} latestBlock - Latest block number for cutoff computation
+   * @returns {Array<Array<Object>>|null} - results[windowIdx][bpsIdx] = { mu, sigma, thresholdHigh, thresholdLow, ... }
+   */
+  computeThresholdsBatchMultiWindow(cleanData, params, windowBlocks, bpsArray, latestBlock) {
+    if (!this._wasm?.compute_stats_multi_window || !this.skipOutlierRemoval || params.thresholdMethod !== 'bps') {
+      // Fallback: per-window batch (original path)
+      return null;
+    }
+
+    const { count, values: buf } = this._extractValuesFast(cleanData, params.detrend);
+    if (count < 2) return null;
+
+    const values = buf.subarray(0, count);
+    const currentValue = values[count - 1];
+    const lastMidPrice = (cleanData.midPrices ? cleanData.midPrices[cleanData.length - 1] : cleanData[cleanData.length - 1]?.lastMidPrice) ?? null;
+
+    // Compute per-window element counts via binary search on cleanData.
+    // Note: counts are from cleanData (not extracted values), so they may slightly overcount
+    // if _extractValuesFast skips invalid entries. WASM handles this via array bounds check.
+    const isTyped = cleanData.blockNumbers != null;
+    const windowCounts = new Uint32Array(windowBlocks.length);
+
+    for (let w = 0; w < windowBlocks.length; w++) {
+      const cutoffBlock = latestBlock - windowBlocks[w];
+      // Binary search for first block >= cutoffBlock
+      let lo = 0, hi = cleanData.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const bn = isTyped ? cleanData.blockNumbers[mid] : cleanData[mid].blockNumber;
+        if (bn < cutoffBlock) lo = mid + 1; else hi = mid;
+      }
+      windowCounts[w] = cleanData.length - lo;
+    }
+
+    // Single WASM call for all windows
+    const raw = this._wasm.compute_stats_multi_window(values, windowCounts);
+
+    console.log(
+      `[ArithmeticMeanStrategy] MultiWindow (${windowBlocks.length} windows × ${bpsArray.length} bps): ` +
+      `counts=[${Array.from(windowCounts).join(',')}] [WASM-multi]`
+    );
+
+    // Build results[windowIdx][bpsIdx]
+    const results = [];
+    for (let w = 0; w < windowBlocks.length; w++) {
+      const mu = raw[w * 3];
+      const sigma = raw[w * 3 + 1];
+      const filteredCount = raw[w * 3 + 2];
+
+      if (filteredCount < 2) {
+        results.push(bpsArray.map(() => ({
+          mu: null, sigma: null, thresholdHigh: null, thresholdLow: null,
+          currentValue: null, currentValuePercentile: null, lastMidPrice: null,
+        })));
+        continue;
+      }
+
+      let currentValuePercentile = 50;
+      if (sigma > 0) {
+        const z = (currentValue - mu) / sigma;
+        const pct = this._normalCdf(z) * 100;
+        currentValuePercentile = Math.min(Math.max(pct, 0), 100);
+      }
+
+      results.push(bpsArray.map(bps => {
+        const bpsFactor = bps / 10000;
+        return {
+          mu, sigma,
+          thresholdHigh: mu * (1 + bpsFactor),
+          thresholdLow: mu * (1 - bpsFactor),
+          currentValue, currentValuePercentile, lastMidPrice,
+        };
+      }));
+    }
+
+    return results;
+  }
+
+  /**
    * Fast value extraction into a reusable Float64Array buffer.
    * Avoids .filter().map() intermediate array allocations.
    * @param {Array<Object>} cleanData - Aggregated clean data records
@@ -497,18 +587,36 @@ export class ArithmeticMeanStrategy extends MeanStrategy {
       this._valuesBuffer = new Float64Array(Math.ceil(n * 1.2));
     }
     let count = 0;
+    // Support both CleanDataArray (typed arrays) and plain Array<Object> (tests/legacy)
+    const isTyped = cleanData.midPrices != null;
     if (detrend?.token0 || detrend?.token1) {
-      for (let i = 0; i < n; i++) {
-        const r = cleanData[i];
-        const denom = r.rate0 ?? 1;
-        if (r.lastMidPrice > 0 && denom > 0) {
-          this._valuesBuffer[count++] = r.lastMidPrice * (r.rate1 ?? 1) / denom;
+      if (isTyped) {
+        const midPrices = cleanData.midPrices;
+        const r0 = cleanData.rate0;
+        const r1 = cleanData.rate1;
+        for (let i = 0; i < n; i++) {
+          if (midPrices[i] > 0 && r0[i] > 0) {
+            this._valuesBuffer[count++] = midPrices[i] * r1[i] / r0[i];
+          }
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          const r = cleanData[i];
+          const denom = r.rate0 ?? 1;
+          if (r.lastMidPrice > 0 && denom > 0) {
+            this._valuesBuffer[count++] = r.lastMidPrice * (r.rate1 ?? 1) / denom;
+          }
         }
       }
     } else {
-      for (let i = 0; i < n; i++) {
-        if (cleanData[i].lastMidPrice > 0) {
-          this._valuesBuffer[count++] = cleanData[i].lastMidPrice;
+      if (isTyped) {
+        const midPrices = cleanData.midPrices;
+        for (let i = 0; i < n; i++) {
+          if (midPrices[i] > 0) this._valuesBuffer[count++] = midPrices[i];
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          if (cleanData[i].lastMidPrice > 0) this._valuesBuffer[count++] = cleanData[i].lastMidPrice;
         }
       }
     }

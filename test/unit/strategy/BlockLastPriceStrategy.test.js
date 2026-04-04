@@ -356,12 +356,12 @@ describe('BlockLastPriceStrategy', () => {
       const clean = strategy.buildCleanData(swaps);
 
       assert.strictEqual(clean.length, 3); // Blocks 100, 101, 102
-      assert.strictEqual(clean[0].blockNumber, 100);
-      assert.strictEqual(clean[0].lastMidPrice, 1.1); // Last swap in block 100
-      assert.strictEqual(clean[1].blockNumber, 101);
-      assert.strictEqual(clean[1].lastMidPrice, 1.1); // Carry forward
-      assert.strictEqual(clean[2].blockNumber, 102);
-      assert.strictEqual(clean[2].lastMidPrice, 1.2);
+      assert.strictEqual(clean.blockNumbers[0], 100);
+      assert.strictEqual(clean.midPrices[0], 1.1); // Last swap in block 100
+      assert.strictEqual(clean.blockNumbers[1], 101);
+      assert.strictEqual(clean.midPrices[1], 1.1); // Carry forward
+      assert.strictEqual(clean.blockNumbers[2], 102);
+      assert.strictEqual(clean.midPrices[2], 1.2);
     });
 
     it('returns empty array for no swaps', () => {
@@ -378,7 +378,7 @@ describe('BlockLastPriceStrategy', () => {
       const clean = strategy.buildCleanData(swaps);
 
       assert.strictEqual(clean.length, 1);
-      assert.strictEqual(clean[0].blockNumber, 100);
+      assert.strictEqual(clean.blockNumbers[0], 100);
     });
   });
 

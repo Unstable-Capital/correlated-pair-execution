@@ -307,7 +307,7 @@ export class SignalExecutor {
     }
 
     // Attach last block number from cleanData for structured logging
-    const lastRecord = cleanData[cleanData.length - 1];
+    const lastRecord = (cleanData.get ? cleanData.get(cleanData.length - 1) : cleanData[cleanData.length - 1]);
     result.lastBlockNumber = lastRecord?.blockNumber ?? null;
 
     const requireDetrend = !!(detrend?.token0 || detrend?.token1);
@@ -342,7 +342,7 @@ export class SignalExecutor {
     if (requireDetrend) {
       // Generic detrend mode: mu is detrendedValue = midPrice * rate1 / rate0
       // Reverse: meanPrice = mu * rate0 / rate1
-      const lastRec = cleanData[cleanData.length - 1];
+      const lastRec = (cleanData.get ? cleanData.get(cleanData.length - 1) : cleanData[cleanData.length - 1]);
       const rate0 = lastRec?.rate0 ?? 1;
       const rate1 = lastRec?.rate1 ?? 1;
 
@@ -593,7 +593,7 @@ export class SignalExecutor {
       // Compute meanMidPrice once (independent of bps)
       let meanMidPrice = batchResults[0]?.mu ?? null;
       if (requireDetrend && meanMidPrice != null) {
-        const lastRec = cleanData[cleanData.length - 1];
+        const lastRec = (cleanData.get ? cleanData.get(cleanData.length - 1) : cleanData[cleanData.length - 1]);
         const rate0 = lastRec?.rate0 ?? 1;
         const rate1 = lastRec?.rate1 ?? 1;
         if (rate0 > 0 && rate1 > 0) {
@@ -686,7 +686,7 @@ export class SignalExecutor {
       // Compute mean mid price (handles ratio → actual price conversion)
       let meanMidPrice = thresholds.mu;
       if (requireDetrend) {
-        const lastRec = cleanData[cleanData.length - 1];
+        const lastRec = (cleanData.get ? cleanData.get(cleanData.length - 1) : cleanData[cleanData.length - 1]);
         const rate0 = lastRec?.rate0 ?? 1;
         const rate1 = lastRec?.rate1 ?? 1;
         if (rate0 > 0 && rate1 > 0) {

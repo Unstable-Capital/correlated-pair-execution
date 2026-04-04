@@ -10,6 +10,7 @@ import os from 'os';
 import path from 'path';
 import { DataStore } from '../../../services/dataStore.js';
 import { CleanDataManager } from '../../../services/cleanDataManager.js';
+import { CleanDataArray } from '../../../services/CleanDataArray.js';
 import { MinuteBinStrategy } from '../../../services/strategies/aggregation/MinuteBinStrategy.js';
 
 // Test helpers
@@ -81,7 +82,7 @@ if (test('creates with valid config', () => {
   const strategy = new MinuteBinStrategy({ binSize: 60 });
   const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath });
   assert.ok(cdm);
-  assert.deepStrictEqual(cdm.getCleanData(), []);
+  assert.strictEqual(cdm.getCleanData().length, 0);
 })) passed++; else failed++;
 
 // ========== BuildClean Tests ==========
@@ -123,8 +124,8 @@ if (test('buildClean sets lastMidPrice on records', () => {
 
   const clean = cdm.buildClean();
   // Check that at least one record has a valid lastMidPrice (may be carried forward from swaps)
-  const hasValidPrice = clean.some(r => typeof r.lastMidPrice === 'number' && r.lastMidPrice > 0);
-  assert.ok(hasValidPrice, `Should have at least one record with lastMidPrice > 0, got: ${JSON.stringify(clean.map(r => r.lastMidPrice))}`);
+  const hasValidPrice = [...clean].some(r => typeof r.lastMidPrice === 'number' && r.lastMidPrice > 0);
+  assert.ok(hasValidPrice, `Should have at least one record with lastMidPrice > 0`);
 })) passed++; else failed++;
 
 if (test('buildClean truncates file (no initial dump)', () => {
@@ -152,7 +153,7 @@ if (test('getCleanData returns empty array initially', () => {
   const ds = createDataStoreWithData();
   const strategy = new MinuteBinStrategy({ binSize: 60 });
   const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath });
-  assert.deepStrictEqual(cdm.getCleanData(), []);
+  assert.strictEqual(cdm.getCleanData().length, 0);
 })) passed++; else failed++;
 
 if (test('getCleanData returns clean data after buildClean', () => {
@@ -170,7 +171,7 @@ if (test('getCleanData returns clean data after buildClean', () => {
 
   cdm.buildClean();
   const clean = cdm.getCleanData();
-  assert.ok(Array.isArray(clean));
+  assert.ok(clean.length >= 0); // CleanDataArray or Array
   assert.ok(clean.length > 0);
 })) passed++; else failed++;
 
@@ -210,14 +211,14 @@ if (test('trimOld removes old clean records', () => {
   const cdm = new CleanDataManager({ strategy, dataStore: ds, cleanFilePath });
 
   const now = Math.floor(Date.now() / 1000);
-  cdm.cleanData = [
-    { timestamp: now - 3 * 24 * 3600 }, // 3 days old - should be trimmed
-    { timestamp: now - 100 }, // recent - should remain
-  ];
+  cdm.cleanData = CleanDataArray.from([
+    { blockNumber: 1, timestamp: now - 3 * 24 * 3600, lastMidPrice: 1.0 }, // 3 days old - should be trimmed
+    { blockNumber: 2, timestamp: now - 100, lastMidPrice: 1.0 }, // recent - should remain
+  ]);
 
   cdm.trimOld();
   assert.strictEqual(cdm.cleanData.length, 1);
-  assert.strictEqual(cdm.cleanData[0].timestamp, now - 100);
+  assert.strictEqual(cdm.cleanData.timestamps[0], now - 100);
 })) passed++; else failed++;
 
 // ========== UpdateClean Tests ==========

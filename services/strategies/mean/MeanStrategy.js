@@ -44,16 +44,27 @@ export class MeanStrategy {
    * @returns {Array<number>} - Extracted values
    */
   extractValues(cleanData, detrend = null) {
+    const n = cleanData.length;
+    // Support both CleanDataArray (typed arrays) and plain Array<Object> (tests/legacy)
+    const isTyped = cleanData.midPrices != null;
+    const values = [];
     if (detrend?.token0 || detrend?.token1) {
-      return cleanData
-        .filter(r => r.lastMidPrice > 0 && (r.rate0 ?? 1) > 0)
-        .map(r => r.lastMidPrice * (r.rate1 ?? 1) / (r.rate0 ?? 1))
-        .filter(v => v > 0);
+      for (let i = 0; i < n; i++) {
+        const mp = isTyped ? cleanData.midPrices[i] : cleanData[i].lastMidPrice;
+        const denom = isTyped ? cleanData.rate0[i] : (cleanData[i].rate0 ?? 1);
+        const numer = isTyped ? cleanData.rate1[i] : (cleanData[i].rate1 ?? 1);
+        if (mp > 0 && denom > 0) {
+          const v = mp * numer / denom;
+          if (v > 0) values.push(v);
+        }
+      }
+    } else {
+      for (let i = 0; i < n; i++) {
+        const mp = isTyped ? cleanData.midPrices[i] : cleanData[i].lastMidPrice;
+        if (mp > 0) values.push(mp);
+      }
     }
-    return cleanData
-      .filter(r => r.lastMidPrice > 0)
-      .map(r => r.lastMidPrice)
-      .filter(v => v > 0);
+    return values;
   }
 
   /**
@@ -80,7 +91,9 @@ export class MeanStrategy {
 
     // Current value before filtering (might be an outlier)
     const currentValue = values[values.length - 1];
-    const lastMidPrice = cleanData[cleanData.length - 1]?.lastMidPrice || null;
+    const lastMidPrice = cleanData.midPrices
+      ? (cleanData.midPrices[cleanData.length - 1] ?? null)
+      : (cleanData[cleanData.length - 1]?.lastMidPrice ?? null);
 
     // Compute mean and thresholds using strategy-specific implementation
     const result = this.compute(values, params);

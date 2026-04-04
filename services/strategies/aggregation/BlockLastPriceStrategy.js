@@ -16,6 +16,7 @@
 import EventEmitter from 'events';
 import { AggregationStrategy } from './AggregationStrategy.js';
 import { avgBlockTimeMs } from '../../../config/chains.js';
+import { CleanDataArray } from '../../CleanDataArray.js';
 import { adjustMidPrice } from '../../../simulation/fees/feeAdjuster.js';
 
 // Maximum debounce window in milliseconds
@@ -146,6 +147,18 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
     const prevBlock = blockNum - 1;
     if (this.blockBuffer.has(prevBlock)) {
       this.hardFinalize(prevBlock);
+    }
+
+    // Prune finalized maps every 1000 blocks to prevent unbounded growth
+    // Full scan (no break) because softFinalized insertion order may not be ascending
+    if (blockNum % 1000 === 0) {
+      const cutoff = blockNum - this.windowBlocks;
+      for (const key of this.softFinalized.keys()) {
+        if (key < cutoff) this.softFinalized.delete(key);
+      }
+      for (const key of this.hardFinalized.keys()) {
+        if (key < cutoff) this.hardFinalized.delete(key);
+      }
     }
   }
 
@@ -392,7 +405,7 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
 
     // Determine block range from swaps
     const swapBlockKeys = Object.keys(swapBuckets).map(Number);
-    if (!swapBlockKeys.length) return [];
+    if (!swapBlockKeys.length) return new CleanDataArray(64);
 
     const startBlock = Math.min(...swapBlockKeys);
     const endBlock = Math.max(...swapBlockKeys);
@@ -406,17 +419,30 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
     const sortedRates1 = (sym1 && rates[sym1]?.length) ? [...rates[sym1]].sort((a, b) => a.blockNumber - b.blockNumber) : [];
     let rateIdx0 = 0;
     let rateIdx1 = 0;
-    let lastRate0 = null;
-    let lastRate1 = null;
+    let lastRate0 = 1.0;
+    let lastRate1 = 1.0;
 
-    // Build clean records
-    const clean = [];
-    let lastSwapRec = null;
+    // Build clean records into TypedArray-backed CleanDataArray
+    const totalBlocks = endBlock - startBlock + 1;
+    const clean = new CleanDataArray(Math.ceil(totalBlocks * 1.1));
+    let lastMidPrice = 0;
+    let lastTimestamp = 0;
 
     for (let blockNum = startBlock; blockNum <= endBlock; blockNum++) {
       // Aggregate swaps for this block
       const blockSwaps = swapBuckets[blockNum] || [];
-      const swapRec = this.aggregate(blockNum, blockSwaps, lastSwapRec);
+      const swapRec = this.aggregateBlock(blockNum, blockSwaps);
+
+      // Apply carry-forward if no swaps
+      let midPrice = swapRec.lastMidPrice;
+      let ts = swapRec.timestamp;
+      if (midPrice === null) {
+        midPrice = lastMidPrice;
+        ts = lastTimestamp;
+      } else {
+        lastMidPrice = midPrice;
+        lastTimestamp = ts;
+      }
 
       // Walk rate pointers by block number (rate records are block-keyed, not timestamp-keyed)
       while (rateIdx0 < sortedRates0.length && sortedRates0[rateIdx0].blockNumber <= blockNum) {
@@ -428,9 +454,7 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
         rateIdx1++;
       }
 
-      const rec = { ...swapRec, rate0: lastRate0, rate1: lastRate1 };
-      clean.push(rec);
-      lastSwapRec = rec;
+      clean.push(blockNum, ts ?? 0, midPrice ?? 0, lastRate0, lastRate1);
     }
 
     return clean;
@@ -444,5 +468,7 @@ export class BlockLastPriceStrategy extends AggregationStrategy {
       if (buffer.timer) clearTimeout(buffer.timer);
     }
     this.blockBuffer.clear();
+    this.softFinalized.clear();
+    this.hardFinalized.clear();
   }
 }

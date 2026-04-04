@@ -26,23 +26,29 @@ import { NdjsonLogger } from './NdjsonLogger.js';
 
 const DEFAULT_DEBOUNCE_SECS = 1;
 
-/**
- * Binary search for the first index where cleanData[i].blockNumber >= cutoffBlock.
- * cleanData must be sorted ascending by blockNumber.
- * @param {Array<Object>} cleanData
- * @param {number} cutoffBlock
- * @returns {number}
- */
-function binarySearchBlockCutoff(cleanData, cutoffBlock) {
-  let lo = 0;
-  let hi = cleanData.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (cleanData[mid].blockNumber < cutoffBlock) lo = mid + 1;
-    else hi = mid;
+/** Helper: get last blockNumber from CleanDataArray or plain array */
+function lastBlockNumber(cleanData) {
+  if (cleanData.blockNumbers) return cleanData.blockNumbers[cleanData.length - 1];
+  return cleanData[cleanData.length - 1]?.blockNumber;
+}
+/** Helper: get last midPrice from CleanDataArray or plain array */
+function lastMidPrice(cleanData) {
+  if (cleanData.midPrices) return cleanData.midPrices[cleanData.length - 1];
+  return cleanData[cleanData.length - 1]?.lastMidPrice;
+}
+/** Helper: binary search on CleanDataArray or plain array */
+function searchBlock(cleanData, cutoffBlock) {
+  if (cleanData.blockNumbers) {
+    const blocks = cleanData.blockNumbers;
+    let lo = 0, hi = cleanData.length;
+    while (lo < hi) { const mid = (lo + hi) >>> 1; if (blocks[mid] < cutoffBlock) lo = mid + 1; else hi = mid; }
+    return lo;
   }
+  let lo = 0, hi = cleanData.length;
+  while (lo < hi) { const mid = (lo + hi) >>> 1; if (cleanData[mid].blockNumber < cutoffBlock) lo = mid + 1; else hi = mid; }
   return lo;
 }
+
 
 export class DataCollectionExecutor extends EventEmitter {
   /**
@@ -431,7 +437,7 @@ export class DataCollectionExecutor extends EventEmitter {
         return;
       }
 
-      const latestBlock = cleanData[cleanData.length - 1].blockNumber;
+      const latestBlock = lastBlockNumber(cleanData);
       console.log(`[DCExecutor] Cycle ${this.cycleCount} | block=${latestBlock} | ${cleanData.length} clean records`);
 
       const result = await this._sweepCombos({ logger: this.ndjsonLogger });
@@ -493,7 +499,7 @@ export class DataCollectionExecutor extends EventEmitter {
       return { allCombos: [], triggeredCombos: [], ndjsonRecords: [], totalCombos: 0, cycleMs: 0 };
     }
 
-    const latestBlock = cleanData[cleanData.length - 1].blockNumber;
+    const latestBlock = lastBlockNumber(cleanData);
     const cycleStart = Date.now();
     const allCombos = [];
     const triggeredCombos = [];
@@ -502,40 +508,65 @@ export class DataCollectionExecutor extends EventEmitter {
     // ── Signal computation ──
     logMilestone('SIGNAL_SWEEP_START');
 
-    for (const windowBlocks of this.dcWindowBlocks) {
-      const cutoffBlock = latestBlock - windowBlocks;
-      const startIdx = binarySearchBlockCutoff(cleanData, cutoffBlock);
-      const slicedCleanData = cleanData.slice(startIdx);
+    // Try multi-window path: single WASM call for all windows (one pass over data)
+    const comboConfig = { ...this.pairConfig, thresholdMethod: 'bps' };
+    const multiWindowResults = this.signalExecutor.meanStrategy?.computeThresholdsBatchMultiWindow?.(
+      cleanData, comboConfig, this.dcWindowBlocks, this.dcBpsValues, latestBlock
+    );
 
-      if (slicedCleanData.length < 2) {
-        logMilestone('COMBO', { name: `w=${windowBlocks} | skipped (${slicedCleanData.length} records < 2)` });
-        continue;
-      }
-
-      // Batch path: compute mu/sigma once per window via single WASM call,
-      // then derive thresholds for all bps values (15x fewer WASM calls)
+    if (multiWindowResults) {
+      // Fast path: all windows computed in one WASM pass
       const batchStart = Date.now();
-      const comboConfig = { ...this.pairConfig, thresholdMethod: 'bps' };
-      const batchResults = this.signalExecutor.getThresholdInfoBatch(
-        slicedCleanData, comboConfig, this.dcBpsValues
-      );
-
-      if (!batchResults) {
-        logMilestone('COMBO', { name: `w=${windowBlocks} | batch threshold computation failed` });
-        continue;
-      }
-
-      for (let i = 0; i < this.dcBpsValues.length; i++) {
-        try {
-          const result = this._processComboResult(
-            windowBlocks, this.dcBpsValues[i], batchResults[i], latestBlock, batchStart
-          );
-          if (result) {
-            allCombos.push(result.record);
-            if (result.triggered) triggeredCombos.push(result.record);
+      for (let w = 0; w < this.dcWindowBlocks.length; w++) {
+        const windowResults = multiWindowResults[w];
+        for (let i = 0; i < this.dcBpsValues.length; i++) {
+          try {
+            const result = this._processComboResult(
+              this.dcWindowBlocks[w], this.dcBpsValues[i], windowResults[i], latestBlock, batchStart
+            );
+            if (result) {
+              allCombos.push(result.record);
+              if (result.triggered) triggeredCombos.push(result.record);
+            }
+          } catch (err) {
+            console.error(`[DCExecutor] Combo windowBlocks=${this.dcWindowBlocks[w]} bps=${this.dcBpsValues[i]} failed:`, err.message);
           }
-        } catch (err) {
-          console.error(`[DCExecutor] Combo windowBlocks=${windowBlocks} bps=${this.dcBpsValues[i]} failed:`, err.message);
+        }
+      }
+    } else {
+      // Fallback: per-window batch (original path)
+      for (const windowBlocks of this.dcWindowBlocks) {
+        const cutoffBlock = latestBlock - windowBlocks;
+        const startIdx = searchBlock(cleanData, cutoffBlock);
+        const slicedCleanData = cleanData.slice(startIdx);
+
+        if (slicedCleanData.length < 2) {
+          logMilestone('COMBO', { name: `w=${windowBlocks} | skipped (${slicedCleanData.length} records < 2)` });
+          continue;
+        }
+
+        const batchStart = Date.now();
+        const batchResults = this.signalExecutor.getThresholdInfoBatch(
+          slicedCleanData, comboConfig, this.dcBpsValues
+        );
+
+        if (!batchResults) {
+          logMilestone('COMBO', { name: `w=${windowBlocks} | batch threshold computation failed` });
+          continue;
+        }
+
+        for (let i = 0; i < this.dcBpsValues.length; i++) {
+          try {
+            const result = this._processComboResult(
+              windowBlocks, this.dcBpsValues[i], batchResults[i], latestBlock, batchStart
+            );
+            if (result) {
+              allCombos.push(result.record);
+              if (result.triggered) triggeredCombos.push(result.record);
+            }
+          } catch (err) {
+            console.error(`[DCExecutor] Combo windowBlocks=${windowBlocks} bps=${this.dcBpsValues[i]} failed:`, err.message);
+          }
         }
       }
     }
@@ -594,10 +625,10 @@ export class DataCollectionExecutor extends EventEmitter {
     const cleanData = this.cleanDataManager.getCleanData();
     if (!cleanData || cleanData.length < 2) return null;
 
-    const latestBlockForRef = cleanData[cleanData.length - 1].blockNumber;
+    const latestBlockForRef = lastBlockNumber(cleanData);
     const refWindow = this.dcWindowBlocks[0];
     const refCutoff = latestBlockForRef - refWindow;
-    const refStartIdx = binarySearchBlockCutoff(cleanData, refCutoff);
+    const refStartIdx = searchBlock(cleanData,refCutoff);
     const refCleanData = cleanData.slice(refStartIdx);
 
     const comboConfig = { ...this.pairConfig, thresholdMethod: 'bps', signalBps: this.dcBpsValues[0] };
@@ -664,10 +695,10 @@ export class DataCollectionExecutor extends EventEmitter {
 
     // BPS offset is relative to dcWindowBlocks[0]'s mean. A single injected price
     // can't be exactly +X BPS from multiple windows' means simultaneously.
-    const latestBlockForRef = cleanData[cleanData.length - 1].blockNumber;
+    const latestBlockForRef = lastBlockNumber(cleanData);
     const refWindow = this.dcWindowBlocks[0];
     const refCutoff = latestBlockForRef - refWindow;
-    const refStartIdx = binarySearchBlockCutoff(cleanData, refCutoff);
+    const refStartIdx = searchBlock(cleanData,refCutoff);
     const refCleanData = cleanData.slice(refStartIdx);
 
     const comboConfig = { ...this.pairConfig, thresholdMethod: 'bps', signalBps: this.dcBpsValues[0] };
@@ -687,7 +718,7 @@ export class DataCollectionExecutor extends EventEmitter {
     const sqrtPriceX96 = BigInt(Math.round(Math.sqrt(targetMidPrice) * (2 ** 96)));
     const tick = Math.floor(Math.log(targetMidPrice) / Math.log(1.0001));
     const lastSwap = this.dataStore.getSwaps().at(-1);
-    const latestBlock = cleanData[cleanData.length - 1].blockNumber;
+    const latestBlock = lastBlockNumber(cleanData);
 
     // Detect non-Uniswap pools that use midPrice directly (Curve, Fluid, Aerodrome)
     const usesMidPrice = lastSwap?.midPrice != null && (!lastSwap?.sqrtPriceX96 || lastSwap.sqrtPriceX96 === '0');
@@ -1021,7 +1052,7 @@ export class DataCollectionExecutor extends EventEmitter {
 
     const cleanData = this.cleanDataManager.getCleanData();
     const currentMidPrice = cleanData?.length > 0
-      ? cleanData[cleanData.length - 1].lastMidPrice
+      ? lastMidPrice(cleanData)
       : null;
 
     return Promise.all(entries.map(async (entry) => {
@@ -1182,9 +1213,9 @@ export class DataCollectionExecutor extends EventEmitter {
     const cleanData = this.cleanDataManager.getCleanData();
     if (!cleanData || cleanData.length < 2) return null;
 
-    const latestBlock = cleanData[cleanData.length - 1].blockNumber;
+    const latestBlock = lastBlockNumber(cleanData);
     const cutoffBlock = latestBlock - windowBlocks;
-    const startIdx = binarySearchBlockCutoff(cleanData, cutoffBlock);
+    const startIdx = searchBlock(cleanData,cutoffBlock);
     const slicedCleanData = cleanData.slice(startIdx);
 
     const comboConfig = {
