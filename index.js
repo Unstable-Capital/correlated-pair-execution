@@ -353,6 +353,12 @@ async function main() {
     console.warn(`[Main] ${failures.length}/${pairCount} pairs failed, continuing with successful pairs`);
   }
 
+  // Periodic memory logging (every 5 minutes)
+  setInterval(() => {
+    const mem = process.memoryUsage();
+    console.warn(`[Memory] rss=${(mem.rss / 1e6).toFixed(0)}MB heap=${(mem.heapUsed / 1e6).toFixed(0)}/${(mem.heapTotal / 1e6).toFixed(0)}MB external=${(mem.external / 1e6).toFixed(0)}MB arrayBuffers=${(mem.arrayBuffers / 1e6).toFixed(0)}MB`);
+  }, 300_000).unref();
+
   // Set up duration timer if configured
   if (durationSeconds) {
     setTimeout(() => {

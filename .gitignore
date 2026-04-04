@@ -33,3 +33,6 @@ __pycache__/
 # WASM build artifacts
 wasm/compute-stats/target/
 wasm/compute-stats/pkg/
+
+# Claude Code worktrees
+.claude/worktrees/
