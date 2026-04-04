@@ -68,6 +68,8 @@ export class BaseProvider {
     const NON_POSITION_KEYS = new Set([
       'usdPrice',
       'morphoOracle',   // Contains oracle feed data (price, priceScale, etc.)
+      'fluidOracle',    // Fluid oracle data (oraclePriceOperate, etc.)
+      'eulerOracle',    // Euler oracle data
       'price',          // Oracle price value
       'priceScale',     // Oracle price scale
       'collateralSlot', // Slot metadata

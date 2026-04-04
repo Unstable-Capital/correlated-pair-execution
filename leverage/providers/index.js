@@ -33,5 +33,14 @@ export {
   createMorphoEarningProviders,
 } from "./morphoEarningProvider.js";
 
+// Euler lending provider
+export { EulerLendingProvider } from "./eulerProvider.js";
+
+// Euler earning provider
+export { EulerEarningProvider } from "./eulerEarningProvider.js";
+
+// Fluid lending provider
+export { FluidLendingProvider } from "./fluidLendingProvider.js";
+
 // Manager (implements ILendingProviderManager)
 export { LendingProviderManager } from "./manager.js";

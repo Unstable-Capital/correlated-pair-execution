@@ -14,6 +14,13 @@ import {
   createMorphoEarningProvider,
   createMorphoEarningProviders,
 } from "./morphoEarningProvider.js";
+import { CompoundV3Provider } from "./compoundV3Provider.js";
+import { createCompoundV3Providers } from "../compoundV3.js";
+import { EulerLendingProvider } from "./eulerProvider.js";
+import { EulerEarningProvider } from "./eulerEarningProvider.js";
+import { createEulerLendingProviders, createEulerEarningProviders } from "../euler.js";
+import { FluidLendingProvider } from "./fluidLendingProvider.js";
+import { createFluidLendingProviders } from "../fluid.js";
 import { ILendingProviderManager } from "./ILendingProviderManager.js";
 import { FLASH_LOAN_ADDRESSES } from "../flashLoan/index.js";
 import { PositionCache } from "../../services/PositionCache.js";
@@ -32,7 +39,15 @@ async function buildProvidersList({
   const morphoContract = createMorphoBlueContract(chain, signingWallet);
 
   // Create all providers in parallel
-  const [aaveProvider, morphoProviders, morphoVaultProviders] = await Promise.all([
+  const [
+    aaveProvider,
+    morphoProviders,
+    morphoVaultProviders,
+    compoundV3Providers,
+    eulerLendingProviders,
+    eulerEarningProviders,
+    fluidLendingProviders,
+  ] = await Promise.all([
     createAaveProvider({
       chain,
       tokenService,
@@ -52,6 +67,31 @@ async function buildProvidersList({
       chain,
       tokenService,
     }),
+    createCompoundV3Providers({
+      chain,
+      tokenService,
+      signingWallet,
+      safetyMarginPercent,
+      targetNumTrades,
+    }).catch(err => { console.warn(`[Compound V3] Provider creation failed: ${err.message}`); return []; }),
+    createEulerLendingProviders({
+      chain,
+      tokenService,
+      signingWallet,
+      safetyMarginPercent,
+      targetNumTrades,
+    }).catch(err => { console.warn(`[Euler] Lending provider creation failed: ${err.message}`); return []; }),
+    createEulerEarningProviders({
+      chain,
+      tokenService,
+    }).catch(err => { console.warn(`[Euler] Earning provider creation failed: ${err.message}`); return []; }),
+    createFluidLendingProviders({
+      chain,
+      tokenService,
+      signingWallet,
+      safetyMarginPercent,
+      targetNumTrades,
+    }).catch(err => { console.warn(`[Fluid] Lending provider creation failed: ${err.message}`); return []; }),
   ]);
 
   // Register all providers
@@ -60,6 +100,18 @@ async function buildProvidersList({
     providerMap[provider.id] = provider;
   }
   for (const provider of morphoVaultProviders) {
+    providerMap[provider.id] = provider;
+  }
+  for (const provider of compoundV3Providers) {
+    providerMap[provider.id] = provider;
+  }
+  for (const provider of eulerLendingProviders) {
+    providerMap[provider.id] = provider;
+  }
+  for (const provider of eulerEarningProviders) {
+    providerMap[provider.id] = provider;
+  }
+  for (const provider of fluidLendingProviders) {
     providerMap[provider.id] = provider;
   }
 
@@ -359,6 +411,29 @@ export class LendingProviderManager extends ILendingProviderManager {
           },
         });
         providerMap[provider.id] = provider;
+      } else if (marketId.startsWith("compoundV3:") || marketId.startsWith("euler:") || marketId.startsWith("fluid:")) {
+        // New protocol providers — re-discover from chain
+        // These providers are discovered dynamically, so we re-run their factory
+        const protocol = marketId.split(":")[0];
+        console.log(`[Lending Provider] Creating ${protocol} provider: ${marketId}`);
+        try {
+          let providers = [];
+          if (protocol === 'compoundV3') {
+            providers = await createCompoundV3Providers({ chain, tokenService, signingWallet, safetyMarginPercent, targetNumTrades });
+          } else if (protocol === 'euler' && marketId.includes(':vault:')) {
+            providers = await createEulerEarningProviders({ chain, tokenService });
+          } else if (protocol === 'euler') {
+            providers = await createEulerLendingProviders({ chain, tokenService, signingWallet, safetyMarginPercent, targetNumTrades });
+          } else if (protocol === 'fluid') {
+            providers = await createFluidLendingProviders({ chain, tokenService, signingWallet, safetyMarginPercent, targetNumTrades });
+          }
+          // Register all discovered providers, the matching one will be found by ID
+          for (const p of providers) {
+            providerMap[p.id] = p;
+          }
+        } catch (err) {
+          console.warn(`[Lending Provider] Failed to create ${protocol} provider: ${err.message}`);
+        }
       } else {
         console.warn(`[Lending Provider] Unknown market ID format: ${marketId}`);
       }
@@ -548,8 +623,8 @@ export class LendingProviderManager extends ILendingProviderManager {
         }
         this.bestMarkets.bestBorrow[borrowSlot] = {
           id: marketId,
-          tradingLtv: provider.tokenTradingLTV || 0.7,
-          targetLtv: provider.tokenTargetLTV || 0.8,
+          tradingLtv: provider.getTradingLtv?.(provider.collateralSlot) ?? provider.tokenTradingLTV ?? 0.7,
+          targetLtv: provider.getTargetLtv?.(provider.collateralSlot) ?? provider.tokenTargetLTV ?? 0.8,
         };
         console.log(`[Lending Provider] Set orphan lending market ${marketId} as bestBorrow.${borrowSlot}`);
       } else if (provider.marketType === 'both') {
@@ -689,6 +764,9 @@ export class LendingProviderManager extends ILendingProviderManager {
       } else if (provider.marketParams?.lltv) {
         // Morpho: LLTV in 1e18
         result[debtSlot] = Number(provider.marketParams.lltv) / 1e18;
+      } else if (provider.tokenData?.lltv != null) {
+        // CompoundV3, Euler, Fluid: raw protocol LTV stored as decimal (0-1) in tokenData.lltv
+        result[debtSlot] = Number(provider.tokenData.lltv);
       } else {
         result[debtSlot] = null;
       }
@@ -723,14 +801,23 @@ export class LendingProviderManager extends ILendingProviderManager {
         throw new Error(`[Borrow Provider] Invalid ${borrowToken} USD price: ${borrowTokenUsdPrice}`);
       }
 
+      // Protocols with deployed+tested FlashLoanExecutor Solidity support.
+      // Remove from this gate after deploying the updated contract and running fork tests.
+      const EXECUTABLE_PROTOCOLS = new Set(['aave', 'morpho']);
+
       for (const provider of Object.values(this.providerMap)) {
-        if (provider instanceof MorphoEarningProvider) {
+        if (provider.marketType === 'earning') {
           console.log(`[Borrow Provider] Skipping earning-only provider ${provider.id} for borrow selection`);
           continue;
         }
-        if (provider.protocol === "morpho" && provider.collateralSlot !== collateralToken) {
-          console.log(`[Borrow Provider] Skipping Morpho provider ${provider.id} - collateral ${provider.collateralSlot} doesn't match required ${collateralToken}`);
-          continue; // Morpho markets are one sided - collateral must match
+        // Skip protocols not yet deployed in FlashLoanExecutor contract
+        if (!EXECUTABLE_PROTOCOLS.has(provider.protocol)) {
+          continue;
+        }
+        // For isolated-market providers (Morpho, Euler, Fluid): collateral slot must match
+        if (provider.collateralSlot && provider.collateralSlot !== collateralToken) {
+          console.log(`[Borrow Provider] Skipping ${provider.id} - collateral ${provider.collateralSlot} doesn't match required ${collateralToken}`);
+          continue;
         }
         // Skip Aave markets where borrowing is disabled for the borrow token
         if (provider.tokenData?.[borrowToken]?.borrowingEnabled === false) {
@@ -815,9 +902,11 @@ export class LendingProviderManager extends ILendingProviderManager {
       for (const provider of Object.values(this.providerMap)) {
         const isAave = provider instanceof AaveProvider;
         const isMorphoVault = provider instanceof MorphoEarningProvider;
-        if (!isAave && !isMorphoVault) continue;
-        if (isMorphoVault) {
-          console.log(`[Earning Debug] Morpho provider entering loop: id=${provider.id}, assetSlot=${provider.assetSlot}, tokenKey=${tokenKey}, matches=${provider.assetSlot === tokenKey}`);
+        const isEulerVault = provider instanceof EulerEarningProvider;
+        const isEarningVault = isMorphoVault || isEulerVault;
+        if (!isAave && !isEarningVault) continue;
+        if (isEarningVault) {
+          console.log(`[Earning Debug] ${provider.protocol} provider entering loop: id=${provider.id}, assetSlot=${provider.assetSlot}, tokenKey=${tokenKey}, matches=${provider.assetSlot === tokenKey}`);
         }
 
         let tvlToken = null; // For Aave: total supply. For Morpho: withdrawable liquidity.
@@ -863,6 +952,19 @@ export class LendingProviderManager extends ILendingProviderManager {
               0
           );
           console.log(`[Earning Debug] Morpho vault state for ${provider.id}: totalAssets=${state.totalAssets}, liquidity=${rawLiquidity}, liquidityUsd=${vault.liquidity?.usd}, weeklyNetApy=${state.weeklyNetApy}, computed tvlToken=${tvlToken}, computed apy=${apy}`);
+        } else if (isEulerVault) {
+          if (provider.assetSlot !== tokenKey) continue;
+          // Euler ERC4626 vaults — use totalAssets as TVL proxy
+          const decimals = Number(provider.assetDecimals ?? 18);
+          if (provider.totalAssets != null) {
+            try {
+              tvlToken = Number(ethers.formatUnits(BigInt(provider.totalAssets), decimals));
+            } catch {
+              tvlToken = null;
+            }
+          }
+          apy = Number(provider.supplyApy ?? 0);
+          console.log(`[Earning Debug] Euler vault ${provider.id}: totalAssets=${provider.totalAssets}, computed tvlToken=${tvlToken}, apy=${apy}`);
         }
 
         if (!Number.isFinite(tvlToken)) {

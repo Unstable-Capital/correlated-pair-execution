@@ -1,0 +1,427 @@
+import { ethers } from "ethers";
+import { Position, MarketRole } from "../../services/constants.js";
+import { calculateTargetLtv } from "../utils.js";
+import {
+  BaseProvider,
+  LendingBehavior,
+  applyMixins,
+  logProviderTokenPosition,
+  createProviderId,
+} from "./base.js";
+
+// Euler V2 eVault ABI (isolated lending vaults)
+const EVAULT_ABI = [
+  'function asset() view returns (address)',
+  'function totalAssets() view returns (uint256)',
+  'function totalBorrows() view returns (uint256)',
+  'function balanceOf(address account) view returns (uint256)',
+  'function debtOf(address account) view returns (uint256)',
+  'function convertToAssets(uint256 shares) view returns (uint256)',
+  'function maxWithdraw(address owner) view returns (uint256)',
+  'function oracle() view returns (address)',
+  'function LTVList() view returns (address[])',
+  'function LTVFull(address collateral) view returns (uint16 borrowLTV, uint16 liquidationLTV, uint16 initialLiquidationLTV, uint48 targetTimestamp, uint32 rampDuration)',
+];
+
+// Euler V2 oracle ABI
+const EULER_ORACLE_ABI = [
+  'function getQuote(uint256 amount, address base, address quote) view returns (uint256)',
+];
+
+// LTV values are uint16 scaled by CONFIG_SCALE = 10000 (basis points)
+const CONFIG_SCALE = 10000;
+
+export class EulerLendingProvider extends BaseProvider {
+  /**
+   * @param {Object} params
+   * @param {string} params.id - Provider ID
+   * @param {string} params.chain - Chain name
+   * @param {string} params.borrowVaultAddress - Borrow eVault address
+   * @param {string} params.collateralVaultAddress - Collateral eVault address
+   * @param {Object} params.borrowVaultContract - Ethers contract for borrow vault (with signer)
+   * @param {string} params.collateralSlot - 'token0' or 'token1' (which token is collateral)
+   * @param {string} params.borrowSymbol - Symbol of borrow asset
+   * @param {string} params.collateralSymbol - Symbol of collateral asset
+   * @param {number} params.borrowDecimals - Decimals of borrow asset
+   * @param {number} params.collateralDecimals - Decimals of collateral asset
+   * @param {number} params.tradingLtv - Trading LTV (0-1)
+   * @param {number} params.targetLtv - Target LTV (0-1)
+   * @param {Object} params.decimals - { token0: number, token1: number }
+   * @param {string} [params.oracleAddress] - Oracle address for price queries
+   * @param {Object} [params.marketMetrics] - { totalAssets, totalBorrows, loanDecimals }
+   */
+  constructor({
+    id,
+    chain,
+    borrowVaultAddress,
+    collateralVaultAddress,
+    borrowVaultContract,
+    collateralSlot,
+    borrowSymbol,
+    collateralSymbol,
+    borrowDecimals,
+    collateralDecimals,
+    tradingLtv,
+    targetLtv,
+    decimals,
+    oracleAddress,
+    tokenData,
+    marketMetrics,
+  }) {
+    super({
+      id,
+      protocol: "euler",
+      chain,
+      marketType: "lending",
+    });
+
+    this.borrowVaultAddress = borrowVaultAddress;
+    this.collateralVaultAddress = collateralVaultAddress;
+    this.borrowVaultContract = borrowVaultContract;
+    this.collateralSlot = collateralSlot;
+    this.loanSlot = collateralSlot === "token0" ? "token1" : "token0";
+    this.borrowSymbol = borrowSymbol;
+    this.collateralSymbol = collateralSymbol;
+    this.borrowDecimals = borrowDecimals;
+    this.collateralDecimals = collateralDecimals;
+    this.tokenTradingLTV = tradingLtv;
+    this.tokenTargetLTV = targetLtv;
+    this.oracleAddress = oracleAddress ?? null;
+    this.tokenData = tokenData ?? {};
+
+    // Store token decimals for position formatting (immutable after construction)
+    this.decimals = Object.freeze({
+      token0: decimals?.token0 ?? 18,
+      token1: decimals?.token1 ?? 18,
+    });
+
+    this.direction = `${collateralSlot}->${this.loanSlot}`;
+
+    // Market metrics for liquidity calculation
+    this.marketMetrics = marketMetrics ?? {
+      totalAssets: 0n,
+      totalBorrows: 0n,
+      loanDecimals: borrowDecimals,
+    };
+  }
+
+  // ========== Multicall Support ==========
+
+  /**
+   * Get cache keys.
+   * No userAddress needed since this is a single-user system (signing wallet only).
+   * @private
+   */
+  _cacheKeys() {
+    return {
+      borrowBalance: `${this.id}:borrowBalance`,
+      debt: `${this.id}:debt`,
+      collBalance: `${this.id}:collBalance`,
+      collShareRatio: `${this.id}:collShareRatio`,
+      oraclePrice: `${this.id}:oraclePrice`,
+    };
+  }
+
+  /**
+   * Get multicall specs for Euler V2 lending position data.
+   * Returns specs only for data that isn't cached.
+   *
+   * Queries:
+   * - borrowVault.balanceOf(user) -> supply shares in borrow vault (if user also supplies)
+   * - borrowVault.debtOf(user) -> debt in underlying units
+   * - collateralVault.balanceOf(user) -> supply shares in collateral vault (this IS the collateral)
+   * - collateralVault.convertToAssets(1e18) -> share-to-asset ratio for collateral vault
+   * - Oracle price query if oracle address is set
+   *
+   * @param {Object} context - { userAddress }
+   */
+  getMulticallSpecs({ userAddress }) {
+    const specs = [];
+    const keys = this._cacheKeys();
+
+    if (!this.cache.isValid(keys.borrowBalance)) {
+      specs.push({
+        name: keys.borrowBalance,
+        target: this.borrowVaultAddress,
+        abi: EVAULT_ABI,
+        method: 'balanceOf',
+        args: [userAddress],
+      });
+    }
+
+    if (!this.cache.isValid(keys.debt)) {
+      specs.push({
+        name: keys.debt,
+        target: this.borrowVaultAddress,
+        abi: EVAULT_ABI,
+        method: 'debtOf',
+        args: [userAddress],
+      });
+    }
+
+    if (!this.cache.isValid(keys.collBalance)) {
+      specs.push({
+        name: keys.collBalance,
+        target: this.collateralVaultAddress,
+        abi: EVAULT_ABI,
+        method: 'balanceOf',
+        args: [userAddress],
+      });
+    }
+
+    if (!this.cache.isValid(keys.collShareRatio)) {
+      // convertToAssets(1e18) gives us the share-to-asset ratio
+      specs.push({
+        name: keys.collShareRatio,
+        target: this.collateralVaultAddress,
+        abi: EVAULT_ABI,
+        method: 'convertToAssets',
+        args: [ethers.parseEther("1")],
+      });
+    }
+
+    // Oracle price query: get quote for 1 unit of collateral asset in borrow asset terms
+    if (this.oracleAddress && !this.cache.isValid(keys.oraclePrice)) {
+      // Get the underlying asset addresses from the vault contracts
+      // We query: how much borrow asset does 1 collateral asset cost?
+      const collateralAssetDecimals = this.decimals[this.collateralSlot];
+      const oneUnit = ethers.parseUnits("1", collateralAssetDecimals);
+      specs.push({
+        name: keys.oraclePrice,
+        target: this.oracleAddress,
+        abi: EULER_ORACLE_ABI,
+        method: 'getQuote',
+        args: [oneUnit, this.collateralVaultAddress, this.borrowVaultAddress],
+      });
+    }
+
+    return specs;
+  }
+
+  /**
+   * Parse multicall results and populate cache.
+   * @param {Object} values - Map of spec name -> decoded value from multicall
+   * @param {Object} [context] - Context (userAddress stored for reference)
+   */
+  parseAndCacheResults(values, context) {
+    const keys = this._cacheKeys();
+    if (context?.userAddress) {
+      this._lastUserAddress = context.userAddress;
+    }
+
+    if (values[keys.borrowBalance] !== undefined) {
+      this.cache.set(keys.borrowBalance, values[keys.borrowBalance]);
+    }
+    if (values[keys.debt] !== undefined) {
+      this.cache.set(keys.debt, values[keys.debt]);
+    }
+    if (values[keys.collBalance] !== undefined) {
+      this.cache.set(keys.collBalance, values[keys.collBalance]);
+    }
+    if (values[keys.collShareRatio] !== undefined) {
+      this.cache.set(keys.collShareRatio, values[keys.collShareRatio]);
+    }
+    if (values[keys.oraclePrice] !== undefined) {
+      this.cache.set(keys.oraclePrice, values[keys.oraclePrice]);
+    }
+  }
+
+  /**
+   * Build position object from cached data.
+   * Euler V2:
+   * - Collateral = collateralVault.balanceOf(user) * shareRatio (collateral is vault shares)
+   * - Debt = borrowVault.debtOf(user) (already in underlying units)
+   */
+  readPosition() {
+    const keys = this._cacheKeys();
+
+    const collBalanceEntry = this.cache.get(keys.collBalance);
+    const collShareRatioEntry = this.cache.get(keys.collShareRatio);
+    const debtEntry = this.cache.get(keys.debt);
+
+    if (!collBalanceEntry.valid || !collShareRatioEntry.valid || !debtEntry.valid) {
+      throw new Error(`[EulerLendingProvider ${this.id}] Cannot build position: cache incomplete`);
+    }
+
+    return this._buildPositionFromRawData(
+      collBalanceEntry.value,
+      collShareRatioEntry.value,
+      debtEntry.value
+    );
+  }
+
+  /**
+   * Build position from raw contract data.
+   * @private
+   * @param {BigInt|string} collShares - Collateral vault shares (balanceOf)
+   * @param {BigInt|string} shareRatio - Share-to-asset ratio (convertToAssets(1e18))
+   * @param {BigInt|string} debtRaw - Debt in underlying units (debtOf)
+   */
+  _buildPositionFromRawData(collShares, shareRatio, debtRaw) {
+    const collSharesBI = BigInt(collShares);
+    const shareRatioBI = BigInt(shareRatio);
+    const debtBI = BigInt(debtRaw);
+
+    // Collateral in underlying = shares * shareRatio / 1e18
+    const WAD = 10n ** 18n;
+    const collateralWei = (collSharesBI * shareRatioBI) / WAD;
+
+    const collateralDecimals = this.decimals[this.collateralSlot];
+    const loanDecimals = this.decimals[this.loanSlot];
+
+    const collateralAmount = ethers.formatUnits(collateralWei, collateralDecimals);
+    const debtAmount = ethers.formatUnits(debtBI, loanDecimals);
+
+    const token0Collateral = this.collateralSlot === "token0" ? collateralAmount : "0";
+    const token0Debt = this.loanSlot === "token0" ? debtAmount : "0";
+    const token1Collateral = this.collateralSlot === "token1" ? collateralAmount : "0";
+    const token1Debt = this.loanSlot === "token1" ? debtAmount : "0";
+
+    const token0Net = Number(token0Collateral) - Number(token0Debt);
+    const token1Net = Number(token1Collateral) - Number(token1Debt);
+
+    // Raw wei for contract calls (no precision loss)
+    const token0CollateralWei = this.collateralSlot === "token0" ? collateralWei.toString() : "0";
+    const token0DebtWei = this.loanSlot === "token0" ? debtBI.toString() : "0";
+    const token1CollateralWei = this.collateralSlot === "token1" ? collateralWei.toString() : "0";
+    const token1DebtWei = this.loanSlot === "token1" ? debtBI.toString() : "0";
+
+    return {
+      token0: {
+        usdPrice: "0",
+        collateral: token0Collateral,
+        debt: token0Debt,
+        asset: "0",
+        net: token0Net.toString(),
+        usdNet: "0",
+        collateralWei: token0CollateralWei,
+        debtWei: token0DebtWei,
+        assetWei: "0",
+      },
+      token1: {
+        usdPrice: "0",
+        collateral: token1Collateral,
+        debt: token1Debt,
+        asset: "0",
+        net: token1Net.toString(),
+        usdNet: "0",
+        collateralWei: token1CollateralWei,
+        debtWei: token1DebtWei,
+        assetWei: "0",
+      },
+    };
+  }
+
+  /**
+   * Check if provider has valid cached data.
+   * @param {Object} [context] - Context (userAddress no longer needed for cache keys)
+   */
+  hasCachedPosition(context) {
+    const keys = this._cacheKeys();
+    return this.cache.isValid(keys.collBalance) &&
+           this.cache.isValid(keys.collShareRatio) &&
+           this.cache.isValid(keys.debt);
+  }
+
+  /**
+   * Calculate total available liquidity in USD for the borrow vault.
+   * @param {string} tokenKey - 'token0' or 'token1' (the borrow token)
+   * @param {number|string} tokenUsdPrice - USD price of the token
+   * @returns {number|null}
+   */
+  calculateTotalLiquidity(tokenKey, tokenUsdPrice) {
+    // Only return liquidity for the loan side of this market
+    if (this.loanSlot !== tokenKey) return null;
+
+    const supply = Number(
+      ethers.formatUnits(this.marketMetrics.totalAssets, this.marketMetrics.loanDecimals)
+    );
+    const borrow = Number(
+      ethers.formatUnits(this.marketMetrics.totalBorrows, this.marketMetrics.loanDecimals)
+    );
+    const available = supply - borrow;
+    const price = Number(tokenUsdPrice);
+    return available * price;
+  }
+
+  getTargetLtv(tokenKey) {
+    if (this.collateralSlot !== tokenKey) {
+      throw new Error("Euler target LTV requested for unsupported collateral direction");
+    }
+    return Number(this.tokenTargetLTV);
+  }
+
+  getTradingLtv(tokenKey) {
+    if (this.collateralSlot !== tokenKey) {
+      throw new Error("Euler trading LTV requested for unsupported collateral direction");
+    }
+    return Number(this.tokenTradingLTV);
+  }
+
+  // ========== Lending Operations ==========
+  // Euler V2 lending operations are handled on-chain by the FlashLoanExecutor
+  // Solidity contract via EVC (Ethereum Vault Connector). These provider-level
+  // stubs are for non-flash-loan operations which are not used in the current flow.
+
+  async supplyCollateral() {
+    throw new Error('Euler V2 direct supplyCollateral not implemented — use FlashLoanExecutor');
+  }
+
+  async withdrawCollateral() {
+    throw new Error('Euler V2 direct withdrawCollateral not implemented — use FlashLoanExecutor');
+  }
+
+  async borrow() {
+    throw new Error('Euler V2 direct borrow not implemented — use FlashLoanExecutor');
+  }
+
+  async repay() {
+    throw new Error('Euler V2 direct repay not implemented — use FlashLoanExecutor');
+  }
+
+  /**
+   * Determine position state for this Euler lending provider.
+   * @param {number} token0TargetLTV - Target LTV for token0 leverage
+   * @param {number} token1TargetLTV - Target LTV for token1 leverage
+   * @returns {string} Position enum value
+   */
+  determinePosition(token0TargetLTV = 0, token1TargetLTV = 0) {
+    let pos;
+    try {
+      pos = this.readPosition();
+    } catch {
+      return Position.NEUTRAL;
+    }
+    if (!pos) return Position.NEUTRAL;
+
+    const isToken0Lending = this.hasRole(MarketRole.TOKEN1_BORROW);
+    const isToken1Lending = this.hasRole(MarketRole.TOKEN0_BORROW);
+
+    const collateralSlotKey = isToken0Lending ? 'token0' : 'token1';
+    const debtSlotKey = isToken0Lending ? 'token1' : 'token0';
+
+    const collateral = Number(pos[collateralSlotKey]?.collateral ?? 0);
+    const debt = Number(pos[debtSlotKey]?.debt ?? 0);
+
+    if (collateral === 0) return Position.NEUTRAL;
+
+    // Calculate current LTV using position values
+    const collateralUsd = collateral * Number(pos[collateralSlotKey]?.usdPrice ?? 0);
+    const debtUsd = debt * Number(pos[debtSlotKey]?.usdPrice ?? 0);
+
+    const targetLTV = isToken0Lending ? token1TargetLTV : token0TargetLTV;
+    const currentLTV = collateralUsd > 0 ? debtUsd / collateralUsd : 0;
+    const isFullyLeveraged = targetLTV > 0 && currentLTV >= targetLTV;
+
+    if (isToken0Lending) {
+      return isFullyLeveraged ? Position.TOKEN0_FULLY_LEVERAGED : Position.TOKEN0;
+    } else if (isToken1Lending) {
+      return isFullyLeveraged ? Position.TOKEN1_FULLY_LEVERAGED : Position.TOKEN1;
+    }
+
+    return Position.NEUTRAL;
+  }
+}
+
+// Apply mixin to EulerLendingProvider
+applyMixins(EulerLendingProvider, [LendingBehavior]);
