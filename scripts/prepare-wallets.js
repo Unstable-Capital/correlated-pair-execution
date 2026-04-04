@@ -38,9 +38,9 @@ const GAS_ETH = {                 // Gas ETH funding amount per wallet, by chain
   base: 0.0005,
   arbitrum: 0.0005,
 };
-const TARGET_BALANCE_USD = 1.00;  // Fund this amount of base token
+// Default target per wallet — overridden by --target-usd CLI arg
 // Thresholds are half the funded amount — top up before fully drained
-// Gas check: < GAS_ETH/2, Token check: < TARGET_BALANCE_USD/2
+// Gas check: < GAS_ETH/2, Token check: < targetUsd/2
 const FUNDING_MIN_USD = 10;       // Funding wallet must have at least this per base token
 
 // Trickle-down funding order by asset class.
@@ -98,7 +98,7 @@ const TOKEN_DECIMALS = {
 
 function parseArgs() {
   const args = process.argv.slice(2);
-  const opts = { configCsv: 'combinedconfig_test.csv', fundingWalletIndex: 0, chain: null, dryRun: false, withdrawSupply: false };
+  const opts = { configCsv: 'combinedconfig_test.csv', fundingWalletIndex: 0, chain: null, dryRun: false, withdrawSupply: false, targetUsd: 1.00 };
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--config-csv' && args[i + 1]) opts.configCsv = args[++i];
@@ -106,6 +106,7 @@ function parseArgs() {
     else if (args[i] === '--chain' && args[i + 1]) opts.chain = args[++i];
     else if (args[i] === '--dry-run') opts.dryRun = true;
     else if (args[i] === '--withdraw-supply') opts.withdrawSupply = true;
+    else if (args[i] === '--target-usd' && args[i + 1]) opts.targetUsd = parseFloat(args[++i]);
   }
 
   return opts;
@@ -178,10 +179,12 @@ function getFundingToken(token0Symbol, token1Symbol, chain) {
 
 async function main() {
   const opts = parseArgs();
+  const targetUsd = opts.targetUsd;
   console.log('='.repeat(60));
   console.log('Wallet Preparation Script');
   console.log(`Config: ${opts.configCsv}`);
   console.log(`Funding wallet index: ${opts.fundingWalletIndex}`);
+  console.log(`Target balance per wallet: $${targetUsd.toFixed(2)}`);
   if (opts.dryRun) console.log('DRY RUN — no transactions will be sent');
   console.log('='.repeat(60));
 
@@ -334,6 +337,30 @@ async function main() {
       } else {
         // ETH class — use ETH price
         requiredFunding[sym] = ethers.parseUnits((FUNDING_MIN_USD / ethPriceUsd).toFixed(18), dec);
+      }
+    }
+
+    // Auto-wrap ETH→WETH if funding wallet has insufficient WETH but enough ETH
+    if (requiredFunding.WETH && fundingTokens.WETH) {
+      const wethContract = new ethers.Contract(fundingTokens.WETH, ['function balanceOf(address) view returns (uint256)', 'function deposit() payable'], fundingSigner);
+      const wethBal = await wethContract.balanceOf(fundingSigner.address);
+      if (wethBal < requiredFunding.WETH) {
+        const deficit = requiredFunding.WETH - wethBal;
+        const ethBal = await provider.getBalance(fundingSigner.address);
+        const ethReserve = requiredFunding.ETH ?? 0n;
+        const available = ethBal - ethReserve;
+        if (available >= deficit) {
+          console.log(`  Auto-wrapping ${ethers.formatEther(deficit)} ETH → WETH...`);
+          if (!opts.dryRun) {
+            const tx = await wethContract.deposit({ value: deficit });
+            await tx.wait();
+            console.log(`    ✓ Wrapped (tx: ${tx.hash.slice(0, 14)})`);
+          } else {
+            console.log(`    [DRY RUN] Would wrap ${ethers.formatEther(deficit)} ETH → WETH`);
+          }
+        } else {
+          console.log(`  ⚠ Need ${ethers.formatEther(deficit)} more WETH but only ${ethers.formatEther(available > 0n ? available : 0n)} ETH available after gas reserve`);
+        }
       }
     }
 
@@ -580,7 +607,7 @@ async function main() {
 
       const tokenBalUsd = walletUsd + aaveUsd + morphoUsd;
 
-      if (tokenBalUsd >= TARGET_BALANCE_USD / 2) {
+      if (tokenBalUsd >= targetUsd / 2) {
         const parts = [];
         if (walletUsd > 0.01) parts.push(`wallet=$${walletUsd.toFixed(2)}`);
         if (aaveUsd > 0.01) parts.push(`aave=$${aaveUsd.toFixed(2)}`);
@@ -590,7 +617,7 @@ async function main() {
         continue;
       }
 
-      const deficit = TARGET_BALANCE_USD;
+      const deficit = targetUsd;
 
       let amount;
       if (assetClass === 'USD') {
@@ -602,7 +629,7 @@ async function main() {
         amount = ethers.parseUnits((deficit / ethPriceUsd).toFixed(Math.min(dec, 18)), dec);
       }
 
-      console.log(`  Wallet ${w.index}: ${fundToken} ~$${tokenBalUsd.toFixed(2)} < $${(TARGET_BALANCE_USD / 2).toFixed(2)}, funding $${deficit.toFixed(2)} as ${fundToken}...`);
+      console.log(`  Wallet ${w.index}: ${fundToken} ~$${tokenBalUsd.toFixed(2)} < $${(targetUsd / 2).toFixed(2)}, funding $${deficit.toFixed(2)} as ${fundToken}...`);
       if (!opts.dryRun) {
         try {
           await fundWallet(fundingSigner, w.address, fundToken, amount, fundingTokens);
