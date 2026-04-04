@@ -394,7 +394,7 @@ async function shutdown(exitCode = 0) {
   }, 5000);
 
   try {
-    // Stop all executors registered with REPL
+    // Stop all executors and flush DC state (writes session_stop to NDJSON)
     if (repl) {
       for (const pair of repl.pairs) {
         if (pair.executor?.stop) {
@@ -403,6 +403,14 @@ async function shutdown(exitCode = 0) {
             if (stopResult instanceof Promise) await stopResult;
           } catch (err) {
             console.error('[Main] Error stopping executor:', err);
+          }
+        }
+        // Flush DC executors to write session_stop record to dc_output NDJSON
+        if (pair.executor?.flush) {
+          try {
+            await pair.executor.flush();
+          } catch (err) {
+            console.error('[Main] Error flushing DC executor:', err);
           }
         }
       }

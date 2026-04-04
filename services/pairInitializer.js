@@ -631,7 +631,7 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
         for (const { slot, address: tokenAddress } of tokensToCheck) {
           const tradingLtv = tradingLtvs[slot];
           if (!tradingLtv) {
-            console.error(`[Main] No trading LTV for ${slot}, cannot check flash loan liquidity`);
+            console.error(`[Main] No trading LTV for ${slot} but flashLoan=${cfg.flashLoan} includes it — flashLoan must match borrowDirection`);
             process.exit(1);
           }
 
