@@ -242,6 +242,84 @@ fn partition(data: &mut [f64]) -> usize {
     i
 }
 
+/// Multi-window statistics computation in a single reverse pass.
+///
+/// Instead of calling compute_stats_fast N times with overlapping slices,
+/// this walks the values array once from end to start, maintaining running
+/// sums for all windows simultaneously.
+///
+/// `values`: full extracted values array (e.g., 864K detrended ratios)
+/// `window_counts`: array of per-window element counts, sorted ascending.
+///   Each count is the number of elements from the END of the values array
+///   that belong to that window. E.g., [151, 301, 451, 901, ...].
+///
+/// Returns a flat f64 array: [mu0, sigma0, count0, mu1, sigma1, count1, ...]
+/// (3 values per window, total length = window_counts.len() * 3)
+#[wasm_bindgen]
+pub fn compute_stats_multi_window(values: &[f64], window_counts: &[u32]) -> Box<[f64]> {
+    let n_values = values.len();
+    let n_windows = window_counts.len();
+
+    if n_values == 0 || n_windows == 0 {
+        return vec![0.0; n_windows * 3].into_boxed_slice();
+    }
+
+    // Sort window counts and track original indices for output ordering
+    let mut indexed_windows: Vec<(u32, usize)> = window_counts.iter().copied().enumerate().map(|(i, c)| (c, i)).collect();
+    indexed_windows.sort_unstable_by_key(|&(c, _)| c);
+
+    let mut result = vec![0.0f64; n_windows * 3];
+
+    // Single reverse pass: accumulate sum and sum_sq from the end
+    let mut sum: f64 = 0.0;
+    let mut sum_sq: f64 = 0.0;
+    let mut count: usize = 0;
+    let mut window_idx: usize = 0; // next window to emit
+
+    for i in (0..n_values).rev() {
+        let v = values[i];
+        sum += v;
+        sum_sq += v * v;
+        count += 1;
+
+        // Emit results for all windows whose count matches current count
+        while window_idx < n_windows && (indexed_windows[window_idx].0 as usize) == count {
+            let orig_idx = indexed_windows[window_idx].1;
+            let nf = count as f64;
+            let mu = sum / nf;
+            let variance = sum_sq / nf - mu * mu;
+            let sigma = if variance > 0.0 { variance.sqrt() } else { 0.0 };
+
+            result[orig_idx * 3] = mu;
+            result[orig_idx * 3 + 1] = sigma;
+            result[orig_idx * 3 + 2] = nf;
+            window_idx += 1;
+        }
+
+        // Early exit once all windows are computed
+        if window_idx >= n_windows {
+            break;
+        }
+    }
+
+    // Handle windows larger than available data
+    while window_idx < n_windows {
+        let orig_idx = indexed_windows[window_idx].1;
+        if count > 0 {
+            let nf = count as f64;
+            let mu = sum / nf;
+            let variance = sum_sq / nf - mu * mu;
+            let sigma = if variance > 0.0 { variance.sqrt() } else { 0.0 };
+            result[orig_idx * 3] = mu;
+            result[orig_idx * 3 + 1] = sigma;
+            result[orig_idx * 3 + 2] = nf;
+        }
+        window_idx += 1;
+    }
+
+    result.into_boxed_slice()
+}
+
 // ---------------------------------------------------------------------------
 // Rolling TWAP with Fenwick-tree percentile trimming
 // ---------------------------------------------------------------------------
@@ -540,5 +618,93 @@ mod tests {
     fn test_quantize_clamp() {
         assert_eq!(quantize(0.5), 0); // below range
         assert_eq!(quantize(1.5), BIT_SIZE - 1); // above range
+    }
+
+    // --- Multi-window tests ---
+
+    #[test]
+    fn test_multi_window_basic() {
+        // values: [1, 2, 3, 4, 5] — last 3 = [3,4,5], last 5 = [1,2,3,4,5]
+        let values = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+        let window_counts = vec![3, 5]; // 2 windows
+        let result = compute_stats_multi_window(&values, &window_counts);
+
+        // Window 0 (last 3 = [3,4,5]): mu = 4.0
+        assert!((result[0] - 4.0).abs() < 1e-10, "mu0={}", result[0]);
+        assert!(result[1] > 0.0, "sigma0 should be > 0");
+        assert!((result[2] - 3.0).abs() < 1e-10, "count0={}", result[2]);
+
+        // Window 1 (last 5 = [1,2,3,4,5]): mu = 3.0
+        assert!((result[3] - 3.0).abs() < 1e-10, "mu1={}", result[3]);
+        assert!(result[4] > 0.0, "sigma1 should be > 0");
+        assert!((result[5] - 5.0).abs() < 1e-10, "count1={}", result[5]);
+    }
+
+    #[test]
+    fn test_multi_window_matches_single() {
+        // Verify multi-window produces same results as individual compute_stats_fast calls
+        let values: Vec<f64> = (1..=100).map(|x| x as f64 * 0.001 + 1.0).collect();
+        let window_counts = vec![10, 50, 100];
+
+        let multi = compute_stats_multi_window(&values, &window_counts);
+
+        for (i, &wc) in window_counts.iter().enumerate() {
+            let start = values.len() - wc as usize;
+            let single = compute_stats_fast(&values[start..], 10.0);
+
+            let mu_multi = multi[i * 3];
+            let mu_single = single[0];
+            assert!(
+                (mu_multi - mu_single).abs() < 1e-10,
+                "window {} mu mismatch: multi={} single={}", wc, mu_multi, mu_single
+            );
+
+            let sigma_multi = multi[i * 3 + 1];
+            let sigma_single = single[1];
+            assert!(
+                (sigma_multi - sigma_single).abs() < 1e-10,
+                "window {} sigma mismatch: multi={} single={}", wc, sigma_multi, sigma_single
+            );
+        }
+    }
+
+    #[test]
+    fn test_multi_window_unsorted_windows() {
+        // Windows not in ascending order — should still work
+        let values = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+        let window_counts = vec![5, 2, 3]; // unsorted
+
+        let result = compute_stats_multi_window(&values, &window_counts);
+
+        // Window 0 (count=5): mu = 3.0
+        assert!((result[0] - 3.0).abs() < 1e-10);
+        // Window 1 (count=2, last 2 = [4,5]): mu = 4.5
+        assert!((result[3] - 4.5).abs() < 1e-10);
+        // Window 2 (count=3, last 3 = [3,4,5]): mu = 4.0
+        assert!((result[6] - 4.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_multi_window_empty() {
+        let values: Vec<f64> = vec![];
+        let window_counts = vec![10, 20];
+        let result = compute_stats_multi_window(&values, &window_counts);
+        assert_eq!(result.len(), 6);
+        assert!((result[0] - 0.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_multi_window_larger_than_data() {
+        // Window larger than data — should use all available data
+        let values = vec![1.0, 2.0, 3.0];
+        let window_counts = vec![2, 100]; // 100 > 3
+
+        let result = compute_stats_multi_window(&values, &window_counts);
+
+        // Window 0 (last 2 = [2,3]): mu = 2.5
+        assert!((result[0] - 2.5).abs() < 1e-10);
+        // Window 1 (all 3): mu = 2.0
+        assert!((result[3] - 2.0).abs() < 1e-10);
+        assert!((result[5] - 3.0).abs() < 1e-10); // count = 3 (not 100)
     }
 }
