@@ -21,7 +21,7 @@ const RPC_CONCURRENCY = 8;
 
 const BLOCKS_QUERY = gql`
   query blocks($numbers: [BigInt!]!) {
-    blocks(where: { number_in: $numbers }) {
+    blocks(first: 1000, where: { number_in: $numbers }) {
       number
       timestamp
     }

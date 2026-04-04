@@ -196,6 +196,26 @@ export class DataStore {
       this.rates[symbol] = [];
     }
     this.rates[symbol].push(record);
+    this.trimRatesForSymbol(symbol);
+  }
+
+  /**
+   * Trim a single symbol's rate array using the same window as swaps.
+   * @param {string} symbol
+   */
+  trimRatesForSymbol(symbol) {
+    const arr = this.rates[symbol];
+    if (!arr || arr.length === 0) return;
+
+    if (this.windowBlocks && this.latestBlockNumber) {
+      const cutoffBlock = this.latestBlockNumber - this.windowBlocks;
+      const firstInRange = arr.findIndex(r => r.blockNumber >= cutoffBlock);
+      if (firstInRange > 0) arr.splice(0, firstInRange);
+    } else if (this.timeWindowDays) {
+      const cutoff = Math.floor(Date.now() / 1000) - this.timeWindowDays * 86400;
+      const firstInRange = arr.findIndex(r => r.timestamp >= cutoff);
+      if (firstInRange > 0) arr.splice(0, firstInRange);
+    }
   }
 
   /**
