@@ -24,6 +24,7 @@ contract DeployFlashLoanExecutor is Script {
     // Canonical across all supported chains
     address constant BALANCER_VAULT = 0xBA12222222228d8Ba445958a75a0704d566BF2C8;
     address constant MORPHO_BLUE    = 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb;
+    address constant EVC            = 0x0C9a3dd6b8F28529d72d7f9cE918D493519EE383;  // Euler EVC
 
     function getAavePool() internal view returns (address) {
         if (block.chainid == 8453)  return 0xA238Dd80C259a72e81d7e4664a9801593F98d1c5; // Base
@@ -45,6 +46,7 @@ contract DeployFlashLoanExecutor is Script {
         console.log("  Balancer Vault:", BALANCER_VAULT);
         console.log("  Aave Pool:", aavePool);
         console.log("  Morpho Blue:", MORPHO_BLUE);
+        console.log("  EVC:", EVC);
         console.log("");
 
         vm.startBroadcast(deployerPrivateKey);
@@ -52,7 +54,8 @@ contract DeployFlashLoanExecutor is Script {
         FlashLoanExecutor executor = new FlashLoanExecutor(
             BALANCER_VAULT,
             aavePool,
-            MORPHO_BLUE
+            MORPHO_BLUE,
+            EVC
         );
 
         vm.stopBroadcast();

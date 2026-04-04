@@ -166,7 +166,10 @@ export const FlashLoanProvider = {
 
 export const LendingProtocol = {
   AAVE: 0,
-  MORPHO: 1
+  MORPHO: 1,
+  COMPOUND_V3: 2,
+  EULER: 3,
+  FLUID: 4,
 };
 
 export const SupplyProtocol = {
@@ -243,6 +246,7 @@ export class FlashLoanExecutor {
     collateralContribution = '0',
     contribution = null, // Legacy - for backwards compatibility
     morphoMarketParams = null,
+    lendingExtraData = null, // Pre-encoded lending extra data (overrides morphoMarketParams encoding)
     swapMeta = {},
     protocols = null,
     slippage = null,
@@ -257,9 +261,9 @@ export class FlashLoanExecutor {
     estimateGas = false,
     gasFetchPromise = null,
   }) {
-    // Validate Morpho requires market params
-    if (lendingProtocol === LendingProtocol.MORPHO && !morphoMarketParams) {
-      throw new Error('morphoMarketParams is required when using Morpho as lending protocol');
+    // Validate Morpho requires market params (when lendingExtraData not pre-encoded)
+    if (lendingProtocol === LendingProtocol.MORPHO && !morphoMarketParams && !lendingExtraData) {
+      throw new Error('morphoMarketParams or lendingExtraData is required when using Morpho as lending protocol');
     }
 
     // Handle legacy contribution parameter for backwards compatibility
@@ -273,13 +277,14 @@ export class FlashLoanExecutor {
       }
     }
 
+    const LENDING_PROTOCOL_NAMES = { 0: 'Aave', 1: 'Morpho', 2: 'CompoundV3', 3: 'Euler', 4: 'Fluid' };
     console.log(`[FlashLoan Executor] Preparing leverage operation...`);
     console.log(`  Flash loan: ${ethers.formatEther(flashLoanAmount)} of ${debtToken}`);
     console.log(`  Collateral: ${collateralToken}`);
     console.log(`  Debt contribution: ${debtContribAmount !== '0' ? ethers.formatEther(debtContribAmount) : 'None'}`);
     console.log(`  Collateral contribution: ${collateralContribAmount !== '0' ? ethers.formatEther(collateralContribAmount) : 'None'}`);
     console.log(`  Flash provider: ${flashLoanProvider === FlashLoanProvider.BALANCER ? 'Balancer' : 'Morpho'}`);
-    console.log(`  Lending protocol: ${lendingProtocol === LendingProtocol.AAVE ? 'Aave' : 'Morpho'}`);
+    console.log(`  Lending protocol: ${LENDING_PROTOCOL_NAMES[lendingProtocol] ?? lendingProtocol}`);
 
     // Calculate total swap amount (flash loan + debt contribution)
     let swapAmount = flashLoanAmount;
@@ -338,10 +343,11 @@ export class FlashLoanExecutor {
     // Note: Token approvals to executor are handled at startup by preApproveFlashLoan()
     // If contributions are used without pre-approval, the tx will fail on-chain
 
-    // Encode lending extra data
-    const lendingExtraData = lendingProtocol === LendingProtocol.MORPHO && morphoMarketParams
-      ? encodeMorphoMarketParams(morphoMarketParams)
-      : '0x';
+    // Use pre-encoded lendingExtraData if provided, otherwise fall back to Morpho encoding
+    const encodedLendingExtraData = lendingExtraData
+      ?? (lendingProtocol === LendingProtocol.MORPHO && morphoMarketParams
+        ? encodeMorphoMarketParams(morphoMarketParams)
+        : '0x');
 
     // Execute transaction with new dual contribution parameters
     let tx;
@@ -356,7 +362,7 @@ export class FlashLoanExecutor {
       swapParams.approvalTarget,
       swapParams.swapCalldata,
       lendingProtocol,
-      lendingExtraData,
+      encodedLendingExtraData,
     ];
 
     // Determine gas limit: use fixed limit or estimate
@@ -454,6 +460,7 @@ export class FlashLoanExecutor {
     contribution = null,
     morphoMarketParams = null,
     morphoBorrowShares = null,
+    lendingExtraData = null, // Pre-encoded lending extra data (overrides morphoMarketParams encoding)
     swapMeta = {},
     protocols = null,
     slippage = null,
@@ -468,14 +475,14 @@ export class FlashLoanExecutor {
     estimateGas = false,
     gasFetchPromise = null,
   }) {
-    // Validate Morpho requires market params
-    if (lendingProtocol === LendingProtocol.MORPHO && !morphoMarketParams) {
-      throw new Error('morphoMarketParams is required when using Morpho as lending protocol');
+    // Validate Morpho requires market params (when lendingExtraData not pre-encoded)
+    if (lendingProtocol === LendingProtocol.MORPHO && !morphoMarketParams && !lendingExtraData) {
+      throw new Error('morphoMarketParams or lendingExtraData is required when using Morpho as lending protocol');
     }
 
-    // Validate Morpho repayMaxDebt requires borrowShares
-    if (lendingProtocol === LendingProtocol.MORPHO && repayMaxDebt && !morphoBorrowShares) {
-      throw new Error('morphoBorrowShares is required when using repayMaxDebt with Morpho lending protocol');
+    // Validate Morpho repayMaxDebt requires borrowShares (when lendingExtraData not pre-encoded)
+    if (lendingProtocol === LendingProtocol.MORPHO && repayMaxDebt && !morphoBorrowShares && !lendingExtraData) {
+      throw new Error('morphoBorrowShares or lendingExtraData is required when using repayMaxDebt with Morpho lending protocol');
     }
 
     // Parse contribution
@@ -484,13 +491,14 @@ export class FlashLoanExecutor {
     const scenario = contribution?.scenario || FlashLoanExecutor.DeleverageContributionScenario.NONE;
     const addContributionAfterSwap = scenario === FlashLoanExecutor.DeleverageContributionScenario.DEBT_TOKEN;
 
+    const LENDING_PROTOCOL_NAMES = { 0: 'Aave', 1: 'Morpho', 2: 'CompoundV3', 3: 'Euler', 4: 'Fluid' };
     console.log(`[FlashLoan Executor] Preparing deleverage operation...`);
     console.log(`  Flash loan: ${ethers.formatEther(flashLoanAmount)} of ${debtToken}`);
     console.log(`  Collateral to withdraw: ${collateralAmount === ethers.MaxUint256.toString() ? 'MAX' : ethers.formatEther(collateralAmount)} ${collateralToken}`);
     console.log(`  Repay max debt: ${repayMaxDebt}`);
     console.log(`  Contribution: ${contributionAmount !== '0' ? ethers.formatEther(contributionAmount) + ' (' + scenario + ')' : 'None'}`);
     console.log(`  Flash provider: ${flashLoanProvider === FlashLoanProvider.BALANCER ? 'Balancer' : 'Morpho'}`);
-    console.log(`  Lending protocol: ${lendingProtocol === LendingProtocol.AAVE ? 'Aave' : 'Morpho'}`);
+    console.log(`  Lending protocol: ${LENDING_PROTOCOL_NAMES[lendingProtocol] ?? lendingProtocol}`);
 
     // Calculate swap input (collateral + contribution if scenario E)
     // Use expectedCollateralAmount when provided (for MAX withdrawals), else actual amount
@@ -552,14 +560,15 @@ export class FlashLoanExecutor {
     // Note: Token approvals to executor are handled at startup by preApproveFlashLoan()
     // If contributions are used without pre-approval, the tx will fail on-chain
 
-    // Encode lending extra data
-    // For Morpho with repayMaxDebt, include borrowShares
-    let lendingExtraData;
-    if (lendingProtocol === LendingProtocol.MORPHO && morphoMarketParams) {
+    // Use pre-encoded lendingExtraData if provided, otherwise fall back to Morpho encoding
+    let encodedLendingExtraData;
+    if (lendingExtraData) {
+      encodedLendingExtraData = lendingExtraData;
+    } else if (lendingProtocol === LendingProtocol.MORPHO && morphoMarketParams) {
       if (repayMaxDebt && morphoBorrowShares) {
         // Encode (MarketParams, borrowShares) for max repay
         const abiCoder = ethers.AbiCoder.defaultAbiCoder();
-        lendingExtraData = abiCoder.encode(
+        encodedLendingExtraData = abiCoder.encode(
           ['tuple(address,address,address,address,uint256)', 'uint256'],
           [[
             morphoMarketParams.loanToken,
@@ -570,10 +579,10 @@ export class FlashLoanExecutor {
           ], morphoBorrowShares]
         );
       } else {
-        lendingExtraData = encodeMorphoMarketParams(morphoMarketParams);
+        encodedLendingExtraData = encodeMorphoMarketParams(morphoMarketParams);
       }
     } else {
-      lendingExtraData = '0x';
+      encodedLendingExtraData = '0x';
     }
 
     // Execute transaction
@@ -592,7 +601,7 @@ export class FlashLoanExecutor {
       contributionToken,
       contributionAmount,
       addContributionAfterSwap,
-      lendingExtraData,
+      encodedLendingExtraData,
     ];
 
     // Determine gas limit: use fixed limit or estimate
@@ -687,6 +696,7 @@ export class FlashLoanExecutor {
     walletDebtContribution = '0',
     walletCollateralContribution = '0',
     morphoMarketParams = null,
+    lendingExtraData = null, // Pre-encoded lending extra data (overrides morphoMarketParams encoding)
     swapMeta = {},
     protocols = null,
     slippage = null,
@@ -701,11 +711,12 @@ export class FlashLoanExecutor {
     estimateGas = false,
     gasFetchPromise = null,
   }) {
-    // Validate Morpho requires market params
-    if (lendingProtocol === LendingProtocol.MORPHO && !morphoMarketParams) {
-      throw new Error('morphoMarketParams is required when using Morpho as lending protocol');
+    // Validate Morpho requires market params (when lendingExtraData not pre-encoded)
+    if (lendingProtocol === LendingProtocol.MORPHO && !morphoMarketParams && !lendingExtraData) {
+      throw new Error('morphoMarketParams or lendingExtraData is required when using Morpho as lending protocol');
     }
 
+    const LENDING_PROTOCOL_NAMES = { 0: 'Aave', 1: 'Morpho', 2: 'CompoundV3', 3: 'Euler', 4: 'Fluid' };
     console.log(`[FlashLoan Executor] Preparing withdrawAndLeverage operation...`);
     console.log(`  Supply protocol: ${supplyProtocol === SupplyProtocol.MORPHO_VAULT ? 'Morpho Vault' : 'Aave'}`);
     console.log(`  Supply address: ${supplyAddress}`);
@@ -719,7 +730,7 @@ export class FlashLoanExecutor {
       console.log(`  Wallet collateral contribution: ${ethers.formatEther(walletCollateralContribution)}`);
     }
     console.log(`  Flash provider: ${flashLoanProvider === FlashLoanProvider.BALANCER ? 'Balancer' : 'Morpho'}`);
-    console.log(`  Lending protocol: ${lendingProtocol === LendingProtocol.AAVE ? 'Aave' : 'Morpho'}`);
+    console.log(`  Lending protocol: ${LENDING_PROTOCOL_NAMES[lendingProtocol] ?? lendingProtocol}`);
 
     // Get optimized swap quote
     // The actual swap amount includes:
@@ -788,10 +799,11 @@ export class FlashLoanExecutor {
       );
     }
 
-    // Encode lending extra data
-    const lendingExtraData = lendingProtocol === LendingProtocol.MORPHO && morphoMarketParams
-      ? encodeMorphoMarketParams(morphoMarketParams)
-      : '0x';
+    // Use pre-encoded lendingExtraData if provided, otherwise fall back to Morpho encoding
+    const encodedLendingExtraData = lendingExtraData
+      ?? (lendingProtocol === LendingProtocol.MORPHO && morphoMarketParams
+        ? encodeMorphoMarketParams(morphoMarketParams)
+        : '0x');
 
     // Execute transaction
     let tx;
@@ -808,7 +820,7 @@ export class FlashLoanExecutor {
       swapParams.approvalTarget,
       swapParams.swapCalldata,
       lendingProtocol,
-      lendingExtraData,
+      encodedLendingExtraData,
     ];
 
     // Determine gas limit
@@ -897,6 +909,7 @@ export class FlashLoanExecutor {
     repayMaxDebt = true,
     morphoMarketParams = null,
     morphoBorrowShares = null,
+    lendingExtraData = null, // Pre-encoded lending extra data (overrides morphoMarketParams encoding)
     swapMeta = {},
     protocols = null,
     slippage = null,
@@ -911,16 +924,17 @@ export class FlashLoanExecutor {
     estimateGas = false,
     gasFetchPromise = null,
   }) {
-    // Validate Morpho requires market params
-    if (lendingProtocol === LendingProtocol.MORPHO && !morphoMarketParams) {
-      throw new Error('morphoMarketParams is required when using Morpho as lending protocol');
+    // Validate Morpho requires market params (when lendingExtraData not pre-encoded)
+    if (lendingProtocol === LendingProtocol.MORPHO && !morphoMarketParams && !lendingExtraData) {
+      throw new Error('morphoMarketParams or lendingExtraData is required when using Morpho as lending protocol');
     }
 
-    // Validate Morpho repayMaxDebt requires borrowShares
-    if (lendingProtocol === LendingProtocol.MORPHO && repayMaxDebt && !morphoBorrowShares) {
-      throw new Error('morphoBorrowShares is required when using repayMaxDebt with Morpho lending protocol');
+    // Validate Morpho repayMaxDebt requires borrowShares (when lendingExtraData not pre-encoded)
+    if (lendingProtocol === LendingProtocol.MORPHO && repayMaxDebt && !morphoBorrowShares && !lendingExtraData) {
+      throw new Error('morphoBorrowShares or lendingExtraData is required when using repayMaxDebt with Morpho lending protocol');
     }
 
+    const LENDING_PROTOCOL_NAMES = { 0: 'Aave', 1: 'Morpho', 2: 'CompoundV3', 3: 'Euler', 4: 'Fluid' };
     console.log(`[FlashLoan Executor] Preparing deleverageAndSupply operation...`);
     console.log(`  Supply protocol: ${supplyProtocol === SupplyProtocol.MORPHO_VAULT ? 'Morpho Vault' : 'Aave'}`);
     console.log(`  Supply address: ${supplyAddress}`);
@@ -928,7 +942,7 @@ export class FlashLoanExecutor {
     console.log(`  Collateral to withdraw: ${collateralAmount === ethers.MaxUint256.toString() ? 'MAX' : ethers.formatEther(collateralAmount)} ${collateralToken}`);
     console.log(`  Repay max debt: ${repayMaxDebt}`);
     console.log(`  Flash provider: ${flashLoanProvider === FlashLoanProvider.BALANCER ? 'Balancer' : 'Morpho'}`);
-    console.log(`  Lending protocol: ${lendingProtocol === LendingProtocol.AAVE ? 'Aave' : 'Morpho'}`);
+    console.log(`  Lending protocol: ${LENDING_PROTOCOL_NAMES[lendingProtocol] ?? lendingProtocol}`);
 
     // Calculate swap input estimate
     let swapInputEstimate;
@@ -980,12 +994,14 @@ export class FlashLoanExecutor {
       );
     }
 
-    // Encode lending extra data
-    let lendingExtraData;
-    if (lendingProtocol === LendingProtocol.MORPHO && morphoMarketParams) {
+    // Use pre-encoded lendingExtraData if provided, otherwise fall back to Morpho encoding
+    let encodedLendingExtraData;
+    if (lendingExtraData) {
+      encodedLendingExtraData = lendingExtraData;
+    } else if (lendingProtocol === LendingProtocol.MORPHO && morphoMarketParams) {
       if (repayMaxDebt && morphoBorrowShares) {
         const abiCoder = ethers.AbiCoder.defaultAbiCoder();
-        lendingExtraData = abiCoder.encode(
+        encodedLendingExtraData = abiCoder.encode(
           ['tuple(address,address,address,address,uint256)', 'uint256'],
           [[
             morphoMarketParams.loanToken,
@@ -996,10 +1012,10 @@ export class FlashLoanExecutor {
           ], morphoBorrowShares]
         );
       } else {
-        lendingExtraData = encodeMorphoMarketParams(morphoMarketParams);
+        encodedLendingExtraData = encodeMorphoMarketParams(morphoMarketParams);
       }
     } else {
-      lendingExtraData = '0x';
+      encodedLendingExtraData = '0x';
     }
 
     // Execute transaction
@@ -1017,7 +1033,7 @@ export class FlashLoanExecutor {
       swapParams.swapCalldata,
       lendingProtocol,
       repayMaxDebt,
-      lendingExtraData,
+      encodedLendingExtraData,
     ];
 
     // Determine gas limit

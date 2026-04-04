@@ -3,11 +3,13 @@
  *
  * High-level wrapper functions that integrate FlashLoanExecutor with
  * the main trading system. Handles:
- * - Protocol detection (Aave/Morpho)
+ * - Protocol detection (Aave/Morpho/Compound V3/Euler/Fluid)
  * - Flash loan provider selection
  * - Position calculation
+ * - Protocol-specific lendingExtraData encoding
  *
- * Note: Approvals (credit delegation, aToken, Morpho authorization) are handled
+ * Note: Approvals (credit delegation, aToken, Morpho authorization,
+ * Compound V3 allow, Euler EVC operator, Fluid vault auth) are handled
  * at startup by preApproveFlashLoan() in pairInitializer.js
  */
 
@@ -17,6 +19,7 @@ import {
   LendingProtocol,
   SupplyProtocol,
   selectBestFlashLoanProvider,
+  encodeMorphoMarketParams,
 } from './flashLoan/index.js';
 import {
   calculateLeverageUsdBased,
@@ -31,7 +34,7 @@ import {
 
 /**
  * Detect lending protocol from provider manager
- * @returns {{ protocolType: 'aave' | 'morpho', lendingProtocol: LendingProtocol }}
+ * @returns {{ protocolType: 'aave' | 'morpho' | 'compoundV3' | 'euler' | 'fluid', lendingProtocol: LendingProtocol }}
  */
 function detectLendingProtocol(lendingProviderManager, debtSlot, operationName) {
   const bestBorrow = lendingProviderManager.bestMarkets.bestBorrow;
@@ -49,11 +52,27 @@ function detectLendingProtocol(lendingProviderManager, debtSlot, operationName) 
     protocolType = 'aave';
   } else if (lendingMarketInfo.id.startsWith('morpho:')) {
     protocolType = 'morpho';
+  } else if (lendingMarketInfo.id.startsWith('compoundV3:')) {
+    protocolType = 'compoundV3';
+  } else if (lendingMarketInfo.id.startsWith('euler:')) {
+    protocolType = 'euler';
+  } else if (lendingMarketInfo.id.startsWith('fluid:')) {
+    protocolType = 'fluid';
   } else {
     throw new Error(`[${operationName}] Unknown protocol prefix in market ID: ${lendingMarketInfo.id}`);
   }
 
-  const lendingProtocol = protocolType === 'aave' ? LendingProtocol.AAVE : LendingProtocol.MORPHO;
+  const PROTOCOL_MAP = {
+    aave: LendingProtocol.AAVE,
+    morpho: LendingProtocol.MORPHO,
+    compoundV3: LendingProtocol.COMPOUND_V3,
+    euler: LendingProtocol.EULER,
+    fluid: LendingProtocol.FLUID,
+  };
+  const lendingProtocol = PROTOCOL_MAP[protocolType];
+  if (lendingProtocol == null) {
+    throw new Error(`[${operationName}] Unknown lending protocol: ${protocolType}`);
+  }
   console.log(`[${operationName}] Using ${protocolType} lending protocol`);
 
   return { protocolType, lendingProtocol };
@@ -72,10 +91,11 @@ function detectSupplyProtocol(lendingProviderManager, tokenService, supplySlot, 
   const earningProvider = lendingProviderManager.providerMap[earningProviderInfo.id];
   let supplyProtocol, supplyAddress;
 
-  if (earningProvider?.protocol === 'morpho' && earningProvider?.marketType === 'earning') {
+  if ((earningProvider?.protocol === 'morpho' || earningProvider?.protocol === 'euler') && earningProvider?.marketType === 'earning') {
+    // Both Morpho MetaMorpho and Euler eVaults are ERC4626 — same SupplyProtocol path
     supplyProtocol = SupplyProtocol.MORPHO_VAULT;
     supplyAddress = earningProvider.vaultAddress;
-    console.log(`[${operationName}] Supply: Morpho Vault at ${supplyAddress}`);
+    console.log(`[${operationName}] Supply: ${earningProvider.protocol} Vault (ERC4626) at ${supplyAddress}`);
   } else if (earningProvider?.protocol === 'aave') {
     supplyProtocol = SupplyProtocol.AAVE;
     supplyAddress = tokenService.getAddress(supplySlot);
@@ -85,6 +105,110 @@ function detectSupplyProtocol(lendingProviderManager, tokenService, supplySlot, 
   }
 
   return { supplyProtocol, supplyAddress };
+}
+
+/**
+ * Encode lendingExtraData for the FlashLoanExecutor contract based on protocol type.
+ *
+ * Each lending protocol requires different auxiliary data passed to the Solidity contract:
+ * - Aave: no extra data (0x)
+ * - Morpho: encoded MarketParams struct (handled separately via encodeMorphoMarketParams)
+ * - Compound V3: Comet contract address
+ * - Euler: collateral vault address and borrow vault address
+ * - Fluid: vault address + NFT ID (0 = new position)
+ *
+ * @param {string} protocolType - Protocol type key (aave, morpho, compoundV3, euler, fluid)
+ * @param {Object} lendingProviderManager - Provider manager with providerMap and bestMarkets
+ * @param {string} debtSlot - 'token0' or 'token1' (the borrow side slot)
+ * @returns {string} ABI-encoded extra data bytes
+ */
+function encodeLendingExtraData(protocolType, lendingProviderManager, debtSlot) {
+  const abiCoder = ethers.AbiCoder.defaultAbiCoder();
+
+  if (protocolType === 'morpho') {
+    const morphoMarketParams = getMorphoMarketParams(lendingProviderManager, debtSlot);
+    if (!morphoMarketParams) {
+      throw new Error(`[encodeLendingExtraData] Morpho market params not found for ${debtSlot}`);
+    }
+    return encodeMorphoMarketParams(morphoMarketParams);
+  }
+
+  // Get the provider instance for non-Morpho protocols
+  const bestBorrow = lendingProviderManager.bestMarkets.bestBorrow;
+  const marketInfo = bestBorrow?.[debtSlot];
+  const provider = marketInfo?.id ? lendingProviderManager.providerMap[marketInfo.id] : null;
+
+  if (protocolType === 'compoundV3') {
+    if (!provider?.cometAddress) {
+      throw new Error(`[encodeLendingExtraData] Compound V3 provider missing cometAddress for ${debtSlot}`);
+    }
+    return abiCoder.encode(['address'], [provider.cometAddress]);
+  }
+
+  if (protocolType === 'euler') {
+    // Euler needs both collateral vault and borrow vault addresses.
+    // The Solidity contract decodes them in _supplyCollateral and _borrow respectively.
+    // Encode both so Solidity can decode what it needs from the shared extraData.
+    if (!provider?.collateralVaultAddress || !provider?.borrowVaultAddress) {
+      throw new Error(`[encodeLendingExtraData] Euler provider missing vault addresses for ${debtSlot}`);
+    }
+    return abiCoder.encode(
+      ['address', 'address'],
+      [provider.collateralVaultAddress, provider.borrowVaultAddress]
+    );
+  }
+
+  if (protocolType === 'fluid') {
+    if (!provider?.vaultAddress) {
+      throw new Error(`[encodeLendingExtraData] Fluid provider missing vaultAddress for ${debtSlot}`);
+    }
+    // NFT ID: 0 = create new position, nonzero = modify existing position
+    const nftId = provider.nftId ?? 0;
+    return abiCoder.encode(['address', 'uint256'], [provider.vaultAddress, nftId]);
+  }
+
+  // Aave: no extra data needed
+  return '0x';
+}
+
+/**
+ * Encode lendingExtraData for deleverage operations (Morpho needs borrowShares for max repay).
+ *
+ * @param {string} protocolType - Protocol type key
+ * @param {Object} lendingProviderManager - Provider manager
+ * @param {string} debtSlot - Debt slot
+ * @param {boolean} repayMaxDebt - Whether to repay max debt (Morpho needs borrowShares)
+ * @returns {string} ABI-encoded extra data bytes
+ */
+function encodeLendingExtraDataForDeleverage(protocolType, lendingProviderManager, debtSlot, repayMaxDebt) {
+  if (protocolType === 'morpho') {
+    const morphoMarketParams = getMorphoMarketParams(lendingProviderManager, debtSlot);
+    if (!morphoMarketParams) {
+      throw new Error(`[encodeLendingExtraDataForDeleverage] Morpho market params not found for ${debtSlot}`);
+    }
+
+    if (repayMaxDebt) {
+      const morphoBorrowShares = getMorphoBorrowShares(lendingProviderManager, debtSlot);
+      if (!morphoBorrowShares) {
+        throw new Error(`[encodeLendingExtraDataForDeleverage] Morpho borrowShares not found for ${debtSlot}. Cannot execute repayMaxDebt.`);
+      }
+      const abiCoder = ethers.AbiCoder.defaultAbiCoder();
+      return abiCoder.encode(
+        ['tuple(address,address,address,address,uint256)', 'uint256'],
+        [[
+          morphoMarketParams.loanToken,
+          morphoMarketParams.collateralToken,
+          morphoMarketParams.oracle,
+          morphoMarketParams.irm,
+          morphoMarketParams.lltv,
+        ], morphoBorrowShares]
+      );
+    }
+    return encodeMorphoMarketParams(morphoMarketParams);
+  }
+
+  // For all non-Morpho protocols, deleverage uses the same encoding as leverage
+  return encodeLendingExtraData(protocolType, lendingProviderManager, debtSlot);
 }
 
 /**
@@ -474,8 +598,8 @@ export async function flashLoanLeverage({
   // Create executor and execute
   const executor = new FlashLoanExecutor(flashLoanExecutorAddress, signingWallet);
 
-  // Build Morpho params if needed (use debtSlot since bestBorrow is keyed by borrowed token)
-  const morphoMarketParams = protocolType === 'morpho' ? getMorphoMarketParams(lendingProviderManager, debtSlot) : null;
+  // Encode protocol-specific lending extra data
+  const lendingExtraData = encodeLendingExtraData(protocolType, lendingProviderManager, debtSlot);
 
   const result = await executor.leverage({
     chain,
@@ -486,7 +610,7 @@ export async function flashLoanLeverage({
     flashLoanAmount: flashLoanAmountWei.toString(),
     debtContribution,
     collateralContribution,
-    morphoMarketParams,
+    lendingExtraData,
     swapMeta,
     protocols,
     slippageMethod,
@@ -696,20 +820,10 @@ export async function flashLoanDeleverage({
   // Create executor and execute
   const executor = new FlashLoanExecutor(flashLoanExecutorAddress, signingWallet);
 
-  // Build Morpho params if needed
-  let morphoMarketParams = null;
-  let morphoBorrowShares = null;
-
-  if (protocolType === 'morpho') {
-    // Use debtSlot since bestBorrow is keyed by borrowed token
-    morphoMarketParams = getMorphoMarketParams(lendingProviderManager, debtSlot);
-    // Get borrow shares from position for max repay
-    morphoBorrowShares = getMorphoBorrowShares(lendingProviderManager, debtSlot);
-    // Morpho repayMaxDebt requires borrowShares - fail fast if missing
-    if (!morphoBorrowShares) {
-      throw new Error(`[FlashLoan Deleverage] Failed to get Morpho borrowShares for ${debtSlot}. Cannot execute repayMaxDebt without borrowShares.`);
-    }
-  }
+  // Encode protocol-specific lending extra data (Morpho deleverage includes borrowShares for max repay)
+  const lendingExtraData = encodeLendingExtraDataForDeleverage(
+    protocolType, lendingProviderManager, debtSlot, /* repayMaxDebt */ true
+  );
 
   const result = await executor.deleverage({
     chain,
@@ -721,8 +835,7 @@ export async function flashLoanDeleverage({
     collateralAmount: collateralAmountWei.toString(),
     expectedCollateralAmount: expectedCollateralWei.toString(),
     repayMaxDebt: true,
-    morphoMarketParams,
-    morphoBorrowShares,
+    lendingExtraData,
     swapMeta,
     slippageMethod,
     meanPrice,
@@ -954,7 +1067,9 @@ export async function flashLoanWithdrawAndLeverage({
 
   // Create executor and execute
   const executor = new FlashLoanExecutor(flashLoanExecutorAddress, signingWallet);
-  const morphoMarketParams = protocolType === 'morpho' ? getMorphoMarketParams(lendingProviderManager, debtSlot) : null;
+
+  // Encode protocol-specific lending extra data
+  const lendingExtraData = encodeLendingExtraData(protocolType, lendingProviderManager, debtSlot);
 
   // Use raw wei supply balance from position data — avoids float precision loss.
   // CodeStandard Rule 5: use assetWei (BigInt string) for contract calls, not asset (float).
@@ -990,7 +1105,7 @@ export async function flashLoanWithdrawAndLeverage({
     supplyIsDebtContribution,
     walletDebtContribution,
     walletCollateralContribution,
-    morphoMarketParams,
+    lendingExtraData,
     swapMeta,
     protocols,
     slippageMethod,
@@ -1169,15 +1284,10 @@ export async function flashLoanDeleverageAndSupply({
   // Create executor and execute
   const executor = new FlashLoanExecutor(flashLoanExecutorAddress, signingWallet);
 
-  let morphoMarketParams = null;
-  let morphoBorrowShares = null;
-  if (protocolType === 'morpho') {
-    morphoMarketParams = getMorphoMarketParams(lendingProviderManager, debtSlot);
-    morphoBorrowShares = getMorphoBorrowShares(lendingProviderManager, debtSlot);
-    if (!morphoBorrowShares) {
-      throw new Error(`[FlashLoan DeleverageAndSupply] Failed to get Morpho borrowShares for ${debtSlot}`);
-    }
-  }
+  // Encode protocol-specific lending extra data (Morpho deleverage includes borrowShares for max repay)
+  const lendingExtraData = encodeLendingExtraDataForDeleverage(
+    protocolType, lendingProviderManager, debtSlot, /* repayMaxDebt */ true
+  );
 
   const result = await executor.deleverageAndSupply({
     chain,
@@ -1191,8 +1301,7 @@ export async function flashLoanDeleverageAndSupply({
     collateralAmount: collateralAmountWei.toString(),
     expectedCollateralAmount: expectedCollateralWei.toString(),
     repayMaxDebt: true,
-    morphoMarketParams,
-    morphoBorrowShares,
+    lendingExtraData,
     swapMeta,
     slippageMethod,
     meanPrice,

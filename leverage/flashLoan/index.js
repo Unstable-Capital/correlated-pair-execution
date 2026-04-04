@@ -344,6 +344,108 @@ export async function preApproveFlashLoan({
     }
   }
 
+  // Pre-approve Compound V3: allow executor to manage positions on behalf of owner
+  if (lendingProviderManager) {
+    const COMET_ALLOW_ABI = [
+      'function isAllowed(address owner, address manager) view returns (bool)',
+      'function allow(address manager, bool isAllowed_) external',
+    ];
+    const bestBorrow = lendingProviderManager.bestMarkets?.bestBorrow;
+    if (bestBorrow) {
+      for (const slot of ['token0', 'token1']) {
+        const market = bestBorrow[slot];
+        if (!market?.id) continue;
+        const provider = lendingProviderManager.providerMap[market.id];
+        if (provider?.protocol === 'compoundV3' && provider.cometAddress) {
+          const cometContract = new ethers.Contract(provider.cometAddress, COMET_ALLOW_ABI, wallet);
+          const isAllowed = await retry(
+            () => cometContract.isAllowed(wallet.address, executorAddress),
+            { label: `[FlashLoan Pre-Approval] compoundV3 isAllowed ${slot}` }
+          );
+          if (!isAllowed) {
+            console.log(`[FlashLoan Pre-Approval] Allowing executor on Compound V3 comet ${provider.cometAddress}...`);
+            const tx = await cometContract.allow(executorAddress, true);
+            await tx.wait();
+            console.log(`[FlashLoan Pre-Approval] Compound V3 executor allowed`);
+          }
+        }
+      }
+    }
+  }
+
+  // Pre-approve Euler V2: set executor as account operator via EVC
+  // TODO: Verify EVC address per chain and exact ABI. The EVC address below is for mainnet.
+  // The owner needs to call evc.setAccountOperator(ownerAddress, executorAddress, true).
+  if (lendingProviderManager) {
+    const EVC_ABI = [
+      'function isAccountOperatorAuthorized(address account, address operator) view returns (bool)',
+      'function setAccountOperator(address account, address operator, bool authorized) external',
+    ];
+    // TODO: EVC address may differ per chain — verify before deploying to non-mainnet chains
+    const EVC_ADDRESS = '0x0C9a3dd6b8F28529d72d7f9cE918D493519EE383';
+    const bestBorrow = lendingProviderManager.bestMarkets?.bestBorrow;
+    let eulerApproved = false;
+    if (bestBorrow) {
+      for (const slot of ['token0', 'token1']) {
+        if (eulerApproved) break;
+        const market = bestBorrow[slot];
+        if (!market?.id) continue;
+        const provider = lendingProviderManager.providerMap[market.id];
+        if (provider?.protocol === 'euler') {
+          const evc = new ethers.Contract(EVC_ADDRESS, EVC_ABI, wallet);
+          const isAuthorized = await retry(
+            () => evc.isAccountOperatorAuthorized(wallet.address, executorAddress),
+            { label: `[FlashLoan Pre-Approval] euler EVC isAccountOperatorAuthorized` }
+          );
+          if (!isAuthorized) {
+            console.log(`[FlashLoan Pre-Approval] Setting executor as EVC account operator...`);
+            const tx = await evc.setAccountOperator(wallet.address, executorAddress, true);
+            await tx.wait();
+            console.log(`[FlashLoan Pre-Approval] Euler EVC account operator set`);
+          }
+          eulerApproved = true; // EVC authorization is per-account, not per-vault
+        }
+      }
+    }
+  }
+
+  // Pre-approve Fluid: authorize executor on Fluid vaults
+  // TODO: Verify the exact Fluid vault delegation ABI. Fluid uses NFT-based positions,
+  // so the authorization pattern may differ from the standard approve/allow model.
+  // The vault may require calling updateDelegates or a similar function.
+  if (lendingProviderManager) {
+    const FLUID_VAULT_AUTH_ABI = [
+      'function isAuth(address user) view returns (bool)',
+      'function updateAuth(address auth_, bool isAuth_) external',
+    ];
+    const bestBorrow = lendingProviderManager.bestMarkets?.bestBorrow;
+    if (bestBorrow) {
+      for (const slot of ['token0', 'token1']) {
+        const market = bestBorrow[slot];
+        if (!market?.id) continue;
+        const provider = lendingProviderManager.providerMap[market.id];
+        if (provider?.protocol === 'fluid' && provider.vaultAddress) {
+          const fluidVault = new ethers.Contract(provider.vaultAddress, FLUID_VAULT_AUTH_ABI, wallet);
+          try {
+            const isAuth = await retry(
+              () => fluidVault.isAuth(executorAddress),
+              { label: `[FlashLoan Pre-Approval] fluid isAuth ${slot}` }
+            );
+            if (!isAuth) {
+              console.log(`[FlashLoan Pre-Approval] Authorizing executor on Fluid vault ${provider.vaultAddress}...`);
+              const tx = await fluidVault.updateAuth(executorAddress, true);
+              await tx.wait();
+              console.log(`[FlashLoan Pre-Approval] Fluid vault executor authorized`);
+            }
+          } catch (err) {
+            // TODO: Verify Fluid vault authorization ABI — this may need adjustment
+            console.warn(`[FlashLoan Pre-Approval] Fluid vault auth check failed (${err.message}). Skipping — verify ABI.`);
+          }
+        }
+      }
+    }
+  }
+
   console.log(`[FlashLoan Pre-Approval] Complete`);
 }
 

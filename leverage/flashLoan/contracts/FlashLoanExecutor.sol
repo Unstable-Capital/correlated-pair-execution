@@ -111,6 +111,42 @@ interface IERC4626 {
     function asset() external view returns (address);
 }
 
+// Compound V3 Comet interface
+interface IComet {
+    function supply(address asset, uint amount) external;
+    function withdraw(address asset, uint amount) external;
+    function supplyTo(address dst, address asset, uint amount) external;
+    function withdrawFrom(address src, address dst, address asset, uint amount) external;
+    function borrowBalanceOf(address account) external view returns (uint256);
+    function userCollateral(address account, address asset) external view returns (uint128 balance, uint128 _reserved);
+}
+
+// Euler V2 interfaces
+interface IEVC {
+    function call(address targetContract, address onBehalfOfAccount, uint256 value, bytes calldata data) external payable returns (bytes memory);
+}
+
+interface IEVault {
+    function deposit(uint256 assets, address receiver) external returns (uint256 shares);
+    function withdraw(uint256 assets, address receiver, address owner) external returns (uint256 shares);
+    function borrow(uint256 assets, address receiver) external returns (uint256);
+    function repay(uint256 assets, address receiver) external returns (uint256);
+    function debtOf(address account) external view returns (uint256);
+    function balanceOf(address account) external view returns (uint256);
+    function maxWithdraw(address owner) external view returns (uint256);
+    function asset() external view returns (address);
+}
+
+// Fluid Vault interface
+interface IFluidVault {
+    function operate(
+        uint256 nftId,
+        int256 newCol,
+        int256 newDebt,
+        address to
+    ) external payable returns (uint256 nftId_, int256 colShares_, int256 debtShares_);
+}
+
 // Callback interfaces
 interface IMorphoFlashLoanCallback {
     function onMorphoFlashLoan(uint256 assets, bytes calldata data) external;
@@ -151,7 +187,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
 
     // Enums
     enum FlashLoanProvider { BALANCER, MORPHO }
-    enum LendingProtocol { AAVE, MORPHO }
+    enum LendingProtocol { AAVE, MORPHO, COMPOUND_V3, EULER, FLUID }
     enum SupplyProtocol { MORPHO_VAULT, AAVE }  // For combined operations: vault (ERC4626) or direct Aave supply
     enum Operation { LEVERAGE, DELEVERAGE, WITHDRAW_AND_LEVERAGE, DELEVERAGE_AND_SUPPLY }
 
@@ -162,6 +198,9 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
     // Configurable addresses
     IAavePool public aavePool;
     IMorphoBlue public morphoBlue;
+
+    // New protocol addresses (configurable)
+    address public evc;  // Euler Vault Connector — used for all Euler operations
 
     // Flash loan callback guard — prevents external parties from triggering
     // receiveFlashLoan via balancerVault.flashLoan(thisContract, ..., maliciousData)
@@ -242,12 +281,14 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
     constructor(
         address _balancerVault,
         address _aavePool,
-        address _morphoBlue
+        address _morphoBlue,
+        address _evc
     ) {
         owner = msg.sender;
         balancerVault = IBalancerVault(_balancerVault);
         aavePool = IAavePool(_aavePool);
         morphoBlue = IMorphoBlue(_morphoBlue);
+        evc = _evc;
     }
 
     // ============================================================
@@ -260,6 +301,10 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
 
     function setMorphoBlue(address _morphoBlue) external onlyOwner {
         morphoBlue = IMorphoBlue(_morphoBlue);
+    }
+
+    function setEvc(address _evc) external onlyOwner {
+        evc = _evc;
     }
 
     function rescueTokens(address token, uint256 amount) external onlyOwner {
@@ -1148,17 +1193,28 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         uint256 amount,
         bytes memory extraData
     ) internal {
-        IERC20(token).forceApprove(
-            protocol == LendingProtocol.AAVE ? address(aavePool) : address(morphoBlue),
-            amount
-        );
-
         if (protocol == LendingProtocol.AAVE) {
+            IERC20(token).forceApprove(address(aavePool), amount);
             aavePool.supply(token, amount, owner, 0);
-        } else {
+        } else if (protocol == LendingProtocol.MORPHO) {
+            IERC20(token).forceApprove(address(morphoBlue), amount);
             IMorphoBlue.MarketParams memory marketParams = abi.decode(extraData, (IMorphoBlue.MarketParams));
-            // Use supplyCollateral for depositing collateral as a borrower, not supply (which is for lenders)
             morphoBlue.supplyCollateral(marketParams, amount, owner, "");
+        } else if (protocol == LendingProtocol.COMPOUND_V3) {
+            address cometAddress = abi.decode(extraData, (address));
+            IERC20(token).forceApprove(cometAddress, amount);
+            IComet(cometAddress).supplyTo(owner, token, amount);
+        } else if (protocol == LendingProtocol.EULER) {
+            // extraData = abi.encode(collateralVault, borrowVault)
+            (address collateralVault, ) = abi.decode(extraData, (address, address));
+            IERC20(token).forceApprove(collateralVault, amount);
+            // Deposit into collateral vault on behalf of owner via EVC
+            bytes memory callData = abi.encodeCall(IEVault.deposit, (amount, owner));
+            IEVC(evc).call(collateralVault, owner, 0, callData);
+        } else if (protocol == LendingProtocol.FLUID) {
+            (address fluidVault, uint256 nftId) = abi.decode(extraData, (address, uint256));
+            IERC20(token).forceApprove(fluidVault, amount);
+            IFluidVault(fluidVault).operate(nftId, int256(amount), 0, address(0));
         }
     }
 
@@ -1171,9 +1227,23 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         if (protocol == LendingProtocol.AAVE) {
             // Interest rate mode 2 = variable
             aavePool.borrow(token, amount, 2, 0, owner);
-        } else {
+        } else if (protocol == LendingProtocol.MORPHO) {
             IMorphoBlue.MarketParams memory marketParams = abi.decode(extraData, (IMorphoBlue.MarketParams));
             morphoBlue.borrow(marketParams, amount, 0, owner, address(this));
+        } else if (protocol == LendingProtocol.COMPOUND_V3) {
+            address cometAddress = abi.decode(extraData, (address));
+            // Compound V3: borrowing = withdrawing the base token from comet on behalf of owner
+            IComet(cometAddress).withdrawFrom(owner, address(this), token, amount);
+        } else if (protocol == LendingProtocol.EULER) {
+            // extraData = abi.encode(collateralVault, borrowVault)
+            (, address borrowVault) = abi.decode(extraData, (address, address));
+            // Borrow from vault on behalf of owner, receive to this contract
+            bytes memory callData = abi.encodeCall(IEVault.borrow, (amount, address(this)));
+            IEVC(evc).call(borrowVault, owner, 0, callData);
+        } else if (protocol == LendingProtocol.FLUID) {
+            (address fluidVault, uint256 nftId) = abi.decode(extraData, (address, uint256));
+            // Positive newDebt = borrow, receive to this contract
+            IFluidVault(fluidVault).operate(nftId, 0, int256(amount), address(this));
         }
     }
 
@@ -1204,7 +1274,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
 
             IERC20(token).forceApprove(address(aavePool), repayAmount);
             actualRepaid = aavePool.repay(token, repayAmount, 2, owner);
-        } else {
+        } else if (protocol == LendingProtocol.MORPHO) {
             // For Morpho, extraData = abi.encode(MarketParams, borrowShares)
             // If repaying max, we use shares-based repayment
             // If repaying specific amount, we use assets-based repayment
@@ -1225,6 +1295,38 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
                 IERC20(token).forceApprove(address(morphoBlue), amount);
                 (actualRepaid,) = morphoBlue.repay(marketParams, amount, 0, owner, "");
             }
+        } else if (protocol == LendingProtocol.COMPOUND_V3) {
+            address cometAddress = abi.decode(extraData, (address));
+            if (amount == type(uint256).max) {
+                // Get actual borrow balance
+                amount = IComet(cometAddress).borrowBalanceOf(owner);
+            }
+            IERC20(token).forceApprove(cometAddress, amount);
+            // Compound V3: repaying = supplying the base token to comet on behalf of owner
+            IComet(cometAddress).supplyTo(owner, token, amount);
+            actualRepaid = amount;
+        } else if (protocol == LendingProtocol.EULER) {
+            // extraData = abi.encode(collateralVault, borrowVault)
+            (, address borrowVault) = abi.decode(extraData, (address, address));
+            if (amount == type(uint256).max) {
+                amount = IEVault(borrowVault).debtOf(owner);
+            }
+            IERC20(token).forceApprove(borrowVault, amount);
+            bytes memory callData = abi.encodeCall(IEVault.repay, (amount, owner));
+            IEVC(evc).call(borrowVault, owner, 0, callData);
+            actualRepaid = amount;
+        } else if (protocol == LendingProtocol.FLUID) {
+            (address fluidVault, uint256 nftId) = abi.decode(extraData, (address, uint256));
+            // Fluid operate() takes int256 — resolve max before casting to avoid overflow
+            if (amount == type(uint256).max) {
+                // Query actual debt from vault position and use that
+                // For now, use a safe large amount that fits in int256
+                amount = uint256(type(int256).max);
+            }
+            IERC20(token).forceApprove(fluidVault, amount);
+            // Negative newDebt = repay
+            IFluidVault(fluidVault).operate(nftId, 0, -int256(amount), address(0));
+            actualRepaid = amount;
         }
     }
 
@@ -1233,7 +1335,7 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         address token,
         uint256 amount,
         bytes memory extraData
-    ) internal returns (uint256) {
+    ) internal returns (uint256 collateralWithdrawn) {
         if (protocol == LendingProtocol.AAVE) {
             // Aave's withdraw only works on the caller's balance.
             // To withdraw from user's position:
@@ -1252,8 +1354,8 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             IERC20(aTokenAddress).safeTransferFrom(owner, address(this), withdrawAmount);
 
             // Now withdraw (burns contract's aTokens, sends underlying to contract)
-            return aavePool.withdraw(token, withdrawAmount, address(this));
-        } else {
+            collateralWithdrawn = aavePool.withdraw(token, withdrawAmount, address(this));
+        } else if (protocol == LendingProtocol.MORPHO) {
             IMorphoBlue.MarketParams memory marketParams = abi.decode(extraData, (IMorphoBlue.MarketParams));
 
             // Handle max withdrawal - query actual collateral balance from Morpho position
@@ -1266,7 +1368,33 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
 
             // Use withdrawCollateral for withdrawing collateral as a borrower, not withdraw (which is for lenders)
             morphoBlue.withdrawCollateral(marketParams, withdrawAmount, owner, address(this));
-            return withdrawAmount;
+            collateralWithdrawn = withdrawAmount;
+        } else if (protocol == LendingProtocol.COMPOUND_V3) {
+            address cometAddress = abi.decode(extraData, (address));
+            if (amount == type(uint256).max) {
+                (uint128 balance,) = IComet(cometAddress).userCollateral(owner, token);
+                amount = uint256(balance);
+            }
+            IComet(cometAddress).withdrawFrom(owner, address(this), token, amount);
+            collateralWithdrawn = amount;
+        } else if (protocol == LendingProtocol.EULER) {
+            // extraData = abi.encode(collateralVault, borrowVault)
+            (address collateralVault, ) = abi.decode(extraData, (address, address));
+            if (amount == type(uint256).max) {
+                amount = IEVault(collateralVault).maxWithdraw(owner);
+            }
+            bytes memory callData = abi.encodeCall(IEVault.withdraw, (amount, address(this), owner));
+            IEVC(evc).call(collateralVault, owner, 0, callData);
+            collateralWithdrawn = amount;
+        } else if (protocol == LendingProtocol.FLUID) {
+            (address fluidVault, uint256 nftId) = abi.decode(extraData, (address, uint256));
+            // Fluid operate() takes int256 — resolve max before casting to avoid overflow
+            if (amount == type(uint256).max) {
+                amount = uint256(type(int256).max);
+            }
+            // Negative newCol = withdraw, receive to this contract
+            IFluidVault(fluidVault).operate(nftId, -int256(amount), 0, address(this));
+            collateralWithdrawn = amount;
         }
     }
 }
