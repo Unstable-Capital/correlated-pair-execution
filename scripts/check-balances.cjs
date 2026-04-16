@@ -78,6 +78,14 @@ const TOKENS = {
     ['WBTC',   '0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599', 8],
     ['cbBTC',  '0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf', 8],
     ['LBTC',   '0x8236a87084f8B84306f72007F36F2618A5634494', 8],
+    ['PYUSD',    '0x6c3ea9036406852006290770BEdFcAbA0e23A0e8', 6],
+    ['RLUSD',    '0x8292Bb45bf1Ee4d140127049757C2E0fF06317eD', 18],
+    ['USDtb',    '0xC139190F447e929f090Edeb554D95AbB8b18aC1C', 18],
+    ['savUSD',   '0xb8D89678E75a973E74698c976716308abB8a46A4', 18],
+    ['syrupUSDC','0x80ac24aA929eaF5013f6436cdA2a7ba190f5Cc0b', 6],
+    ['osETH',    '0xf1C9acDc66974dFB6dEcB12aA385b9cD01190E38', 18],
+    ['rETH',     '0xae78736Cd615f374D3085123A210448E74Fc6393', 18],
+    ['sUSDe',    '0x9D39A5DE30e57443BfF2A8307A4256c8797A3497', 18],
   ],
   base: [
     ['WETH',   '0x4200000000000000000000000000000000000006', 18],
@@ -321,9 +329,7 @@ async function checkChain(chain) {
   console.log(`  ${'Token'.padEnd(10)} Balance`);
   console.log(`  ${'ETH'.padEnd(10)} ${fmt(ethBalance, 18)}`);
   for (const { symbol, balance, decimals } of tokenBalances) {
-    if (balance > 0n) {
-      console.log(`  ${symbol.padEnd(10)} ${fmt(balance, decimals)}`);
-    }
+    console.log(`  ${symbol.padEnd(10)} ${fmt(balance, decimals)}`);
   }
 
   // Aave positions

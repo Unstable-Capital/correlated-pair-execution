@@ -1,0 +1,398 @@
+/**
+ * Detect and unwind leveraged positions for a wallet.
+ *
+ * Uses the same LendingProviderManager and flashLoanDeleverage patterns
+ * as the main execution system, but with safe defaults for the
+ * wallet-preparation context (no live signal, no slippage optimization).
+ */
+
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { ethers } from 'ethers';
+import { TokenService } from '../../services/TokenService.js';
+import { LendingProviderManager } from '../../leverage/providers/manager.js';
+import { getFlashLoanExecutorAddress } from '../../config/urls.js';
+import { address } from '../../config/addresses.js';
+import { preApproveFlashLoan } from '../../leverage/flashLoan/index.js';
+import { flashLoanDeleverage } from '../../leverage/flashLoanLeverage.js';
+import { fetchPosition } from '../../services/utils.js';
+import { aavePoolProxyImplAbi } from '../../config/index.js';
+import { blueAbi } from '@morpho-org/blue-sdk-viem';
+import { getChainAddresses } from '@morpho-org/blue-sdk';
+import { chainId } from '../../config/chains.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+/**
+ * Unwind all leveraged positions for a wallet.
+ *
+ * @param {Object} opts
+ * @param {string} opts.chain
+ * @param {import('ethers').Wallet} opts.wallet - signing wallet (with provider attached)
+ * @param {string} opts.token0 - token0 address
+ * @param {string} opts.token1 - token1 address
+ * @param {number} opts.walletIndex
+ * @returns {Promise<{ unwound: boolean, error?: string }>}
+ */
+export async function unwindLeveragedPositions({ chain, wallet, token0, token1, walletIndex }) {
+  const label = `[PositionUnwinder] wallet=${walletIndex} chain=${chain}`;
+
+  // 1. Resolve flash loan executor address
+  const flashLoanExecutorAddr = getFlashLoanExecutorAddress(chain, walletIndex);
+  if (!flashLoanExecutorAddr) {
+    console.warn(`${label} No FlashLoanExecutor address configured, skipping unwind`);
+    return { unwound: false, error: 'No FlashLoanExecutor address configured' };
+  }
+
+  try {
+    // 2. Create TokenService
+    const tokenService = await TokenService.create(token0, token1, wallet);
+    console.log(`${label} TokenService created: ${tokenService.toString()}`);
+
+    // 3. Build LendingProviderManager (discovers all providers, fetches positions)
+    const manager = await LendingProviderManager.build({
+      chain,
+      tokenService,
+      signingWallet: wallet,
+      userAddress: wallet.address,
+      // Use conservative defaults for safety margins
+      safetyMarginPercent: 5,
+      roundingMarginPercent: 1,
+      targetNumTrades: 1,
+    });
+
+    // 4. Pre-approve flash loan (credit delegation, aToken, Morpho auth)
+    const aavePoolAddress = address[chain]?.aave?.poolProxy;
+    if (!aavePoolAddress) {
+      console.warn(`${label} No Aave pool address for chain ${chain}, skipping Aave approvals`);
+    }
+
+    if (aavePoolAddress) {
+      await preApproveFlashLoan({
+        executorAddress: flashLoanExecutorAddr,
+        wallet,
+        chain,
+        token0Address: token0,
+        token1Address: token1,
+        aavePoolAddress,
+        lendingProviderManager: manager,
+      });
+    }
+
+    // 5. Find providers with leveraged positions
+    const nonZeroProviders = manager.getNonZeroProviders({ userAddress: wallet.address });
+    const leveragedProviders = [];
+
+    for (const prov of nonZeroProviders) {
+      let pos;
+      try {
+        pos = prov.readPosition();
+      } catch {
+        continue;
+      }
+
+      // Check for leverage: collateral on one token AND debt on the other
+      const t0Coll = Number(pos.token0?.collateral || 0);
+      const t0Debt = Number(pos.token0?.debt || 0);
+      const t1Coll = Number(pos.token1?.collateral || 0);
+      const t1Debt = Number(pos.token1?.debt || 0);
+
+      if (t0Coll > 0 && t1Debt > 0) {
+        leveragedProviders.push({ provider: prov, collateralSlot: 'token0' });
+      } else if (t1Coll > 0 && t0Debt > 0) {
+        leveragedProviders.push({ provider: prov, collateralSlot: 'token1' });
+      }
+    }
+
+    if (leveragedProviders.length === 0) {
+      console.log(`${label} No leveraged positions found`);
+      return { unwound: false };
+    }
+
+    console.log(`${label} Found ${leveragedProviders.length} leveraged position(s) to unwind`);
+
+    // 6. Unwind each leveraged position
+    let unwoundCount = 0;
+    for (const { provider: _prov, collateralSlot } of leveragedProviders) {
+      console.log(`${label} Unwinding: collateralSlot=${collateralSlot}`);
+
+      try {
+        // Re-fetch position data before each deleverage (state may have changed)
+        manager.invalidateAllCaches();
+        const allProviders = Object.values(manager.providerMap);
+        await fetchPosition({
+          tokenService,
+          userAddress: wallet.address,
+          providers: allProviders,
+          signer: wallet,
+        });
+
+        await flashLoanDeleverage({
+          collateralSlot,
+          tokenService,
+          lendingProviderManager: manager,
+          signingWallet: wallet,
+          chain,
+          flashLoanExecutorAddress: flashLoanExecutorAddr,
+          // Preparation context: no live signal
+          signalPrice: 0,
+          signal: 'PREPARE_WALLET',
+          // Conservative slippage defaults
+          slippageMethod: 'fixed',
+          meanPrice: null,
+          executionSignalBpsDiff: null,
+          thresholdMethod: 'bps',
+          estimateGas: false,
+          signalBps: 0,
+          signalThresholdPrice: null,
+          action: collateralSlot === 'token0' ? 'CLOSE_LONG_TOKEN0' : 'CLOSE_LONG_TOKEN1',
+          forceFlashLoanProvider: null,
+          gasFetchPromise: null,
+          poolAddress: null,
+          nativeTokenPriceUsdPromise: null,
+          quoteNetGas: false,
+          pairIndex: null,
+        });
+
+        unwoundCount++;
+        console.log(`${label} Successfully unwound collateralSlot=${collateralSlot}`);
+      } catch (err) {
+        console.error(`${label} Failed to unwind collateralSlot=${collateralSlot}: ${err.message}`);
+        return {
+          unwound: unwoundCount > 0,
+          error: `Failed to unwind ${collateralSlot}: ${err.message}`,
+        };
+      }
+    }
+
+    console.log(`${label} Unwind complete: ${unwoundCount}/${leveragedProviders.length} positions unwound`);
+    return { unwound: true };
+  } catch (err) {
+    console.error(`${label} Unwind failed: ${err.message}`);
+    return { unwound: false, error: err.message };
+  }
+}
+
+// ── Supply position withdrawal ──
+
+/**
+ * Load Morpho market data from the latest discovery snapshot (same as walletScanner).
+ * Returns a Map of marketId → market object (includes marketParams).
+ */
+function loadMorphoMarketsMap(chain) {
+  const rawDir = path.join(__dirname, '..', '..', 'discovery', 'snapshots', 'raw');
+  try {
+    const files = fs.readdirSync(rawDir)
+      .filter(f => f.startsWith(`${chain}_morpho_`) && !f.includes('flash'))
+      .sort()
+      .reverse();
+    if (files.length === 0) return new Map();
+    const raw = JSON.parse(fs.readFileSync(path.join(rawDir, files[0])));
+    const markets = (Array.isArray(raw) ? raw : raw.markets || []).filter(m => m.marketId);
+    const map = new Map();
+    for (const m of markets) map.set(m.marketId, m);
+    return map;
+  } catch {
+    return new Map();
+  }
+}
+
+/**
+ * Withdraw supply-only positions (no debt) back to wallet.
+ *
+ * Handles three cases:
+ *   1. Aave supply: collateral > 0, debt === 0 → Pool.withdraw(asset, max, wallet)
+ *   2. Morpho Blue collateral: collateral > 0, borrowShares === 0 → withdrawCollateral()
+ *   3. Morpho Blue supply shares: supplyShares > 0, borrowShares === 0 → withdraw() by shares
+ *
+ * @param {Object} opts
+ * @param {string} opts.chain
+ * @param {import('ethers').Provider} opts.provider
+ * @param {import('ethers').Wallet} opts.signer - signing wallet
+ * @param {Object} opts.result - scan result for this wallet (from walletScanner)
+ * @param {boolean} opts.dryRun
+ * @param {number} opts.walletIndex - for logging
+ * @returns {Promise<{ withdrawn: number, errors: string[] }>}
+ */
+export async function withdrawSupplyPositions({ chain, provider, signer, result, dryRun, walletIndex }) {
+  const label = `[SupplyWithdraw] wallet=${walletIndex} chain=${chain}`;
+  let withdrawn = 0;
+  const errors = [];
+
+  // ── Aave supply-only positions ──
+
+  const aaveSupplyPositions = (result.aavePositions || []).filter(
+    pos => pos.collateral > 0n && pos.debt === 0n
+  );
+
+  if (aaveSupplyPositions.length > 0) {
+    const aavePoolAddress = address[chain]?.aave?.poolProxy;
+    if (!aavePoolAddress) {
+      console.warn(`${label} No Aave pool address for ${chain}, skipping Aave supply withdrawal`);
+    } else {
+      const aavePool = new ethers.Contract(aavePoolAddress, aavePoolProxyImplAbi, signer);
+
+      for (const pos of aaveSupplyPositions) {
+        const decimals = result.tokenBalances[pos.symbol]?.decimals ?? 18;
+        const collFormatted = ethers.formatUnits(pos.collateral, decimals);
+        console.log(`${label} Aave supply: ${pos.symbol} collateral=${collFormatted}`);
+
+        if (dryRun) {
+          console.log(`${label} [DRY RUN] Would withdraw ${collFormatted} ${pos.symbol} from Aave`);
+          withdrawn++;
+          continue;
+        }
+
+        try {
+          // withdraw(asset, amount, to) — use MaxUint256 for full withdrawal
+          const tx = await aavePool.withdraw(pos.reserve, ethers.MaxUint256, signer.address);
+          console.log(`${label} Aave withdraw tx sent: ${tx.hash}`);
+          const receipt = await tx.wait();
+          console.log(`${label} Aave withdraw confirmed block=${receipt.blockNumber} ${pos.symbol}`);
+          withdrawn++;
+        } catch (err) {
+          const msg = `Aave withdraw ${pos.symbol} failed: ${err.message}`;
+          console.error(`${label} ${msg}`);
+          errors.push(msg);
+        }
+      }
+    }
+  }
+
+  // ── Morpho Blue supply-only positions ──
+
+  const morphoSupplyPositions = (result.morphoPositions || []).filter(
+    pos => (pos.collateral > 0n || pos.supplyShares > 0n) && pos.borrowShares === 0n
+  );
+
+  if (morphoSupplyPositions.length > 0) {
+    // Load morpho market snapshot data to get marketParams
+    const morphoMarketsMap = loadMorphoMarketsMap(chain);
+
+    // Get Morpho Blue contract address from SDK
+    const morphoAddress = getChainAddresses(chainId[chain]).morpho;
+    const morphoBlue = new ethers.Contract(morphoAddress, blueAbi, signer);
+
+    for (const pos of morphoSupplyPositions) {
+      const market = morphoMarketsMap.get(pos.marketId);
+      if (!market || !market.marketParams) {
+        const msg = `Morpho market ${pos.marketId.slice(0, 14)} not found in snapshot, skipping`;
+        console.warn(`${label} ${msg}`);
+        errors.push(msg);
+        continue;
+      }
+
+      const mp = market.marketParams;
+      // ethers needs lltv as BigInt
+      const marketParams = {
+        loanToken: mp.loanToken,
+        collateralToken: mp.collateralToken,
+        oracle: mp.oracle,
+        irm: mp.irm,
+        lltv: BigInt(mp.lltv),
+      };
+
+      // Case A: collateral > 0 → withdrawCollateral
+      if (pos.collateral > 0n) {
+        const collFormatted = ethers.formatUnits(pos.collateral, pos.collDecimals);
+        console.log(`${label} Morpho collateral: ${pos.collSymbol || 'unknown'} amount=${collFormatted} market=${pos.marketId.slice(0, 14)}`);
+
+        if (dryRun) {
+          console.log(`${label} [DRY RUN] Would withdrawCollateral ${collFormatted} ${pos.collSymbol || ''} from Morpho`);
+        } else {
+          try {
+            const tx = await morphoBlue.withdrawCollateral(
+              marketParams,
+              pos.collateral,         // full amount
+              signer.address,         // onBehalf
+              signer.address,         // receiver
+            );
+            console.log(`${label} Morpho withdrawCollateral tx sent: ${tx.hash}`);
+            const receipt = await tx.wait();
+            console.log(`${label} Morpho withdrawCollateral confirmed block=${receipt.blockNumber} ${pos.collSymbol || ''}`);
+          } catch (err) {
+            const msg = `Morpho withdrawCollateral ${pos.collSymbol || pos.marketId.slice(0, 14)} failed: ${err.message}`;
+            console.error(`${label} ${msg}`);
+            errors.push(msg);
+          }
+        }
+        withdrawn++;
+      }
+
+      // Case B: supplyShares > 0 → withdraw (lending supply in the market)
+      if (pos.supplyShares > 0n) {
+        const sharesFormatted = ethers.formatUnits(pos.supplyShares, 18); // shares are always 18 decimals
+        console.log(`${label} Morpho supply shares: ${pos.loanSymbol || 'unknown'} shares=${sharesFormatted} market=${pos.marketId.slice(0, 14)}`);
+
+        if (dryRun) {
+          console.log(`${label} [DRY RUN] Would withdraw supply shares (${sharesFormatted}) for ${pos.loanSymbol || ''} from Morpho`);
+        } else {
+          try {
+            // withdraw(marketParams, assets=0, shares=supplyShares, onBehalf, receiver)
+            const tx = await morphoBlue.withdraw(
+              marketParams,
+              0n,                     // assets = 0 (withdraw by shares)
+              pos.supplyShares,       // shares = full amount
+              signer.address,         // onBehalf
+              signer.address,         // receiver
+            );
+            console.log(`${label} Morpho withdraw tx sent: ${tx.hash}`);
+            const receipt = await tx.wait();
+            console.log(`${label} Morpho withdraw confirmed block=${receipt.blockNumber} ${pos.loanSymbol || ''}`);
+          } catch (err) {
+            const msg = `Morpho withdraw supply ${pos.loanSymbol || pos.marketId.slice(0, 14)} failed: ${err.message}`;
+            console.error(`${label} ${msg}`);
+            errors.push(msg);
+          }
+        }
+        withdrawn++;
+      }
+    }
+  }
+
+  // ── MetaMorpho vault (ERC4626) supply positions ──
+  // These are earning vault deposits (not Morpho Blue markets).
+  // Scan all vaults for this chain's tokens and redeem any non-zero balanceOf.
+
+  if (result.vaultPositions && result.vaultPositions.length > 0) {
+    const vaultAbi = [
+      'function balanceOf(address) view returns (uint256)',
+      'function redeem(uint256 shares, address receiver, address owner) returns (uint256)',
+      'function symbol() view returns (string)',
+    ];
+
+    for (const vp of result.vaultPositions) {
+      if (vp.shares <= 0n) continue;
+
+      console.log(`${label} MetaMorpho vault: ${vp.symbol} shares=${vp.shares} at ${vp.address.slice(0, 10)}`);
+
+      if (dryRun) {
+        console.log(`${label} [DRY RUN] Would redeem ${vp.shares} shares from vault ${vp.symbol}`);
+        withdrawn++;
+        continue;
+      }
+
+      try {
+        const vaultContract = new ethers.Contract(vp.address, vaultAbi, signer);
+        const tx = await vaultContract.redeem(vp.shares, signer.address, signer.address);
+        console.log(`${label} Vault redeem tx sent: ${tx.hash}`);
+        const receipt = await tx.wait();
+        console.log(`${label} Vault redeem confirmed block=${receipt.blockNumber} ${vp.symbol}`);
+        withdrawn++;
+      } catch (err) {
+        const msg = `Vault redeem ${vp.symbol} (${vp.address.slice(0, 10)}) failed: ${err.message}`;
+        console.error(`${label} ${msg}`);
+        errors.push(msg);
+      }
+    }
+  }
+
+  if (withdrawn === 0 && errors.length === 0) {
+    console.log(`${label} No supply-only positions to withdraw`);
+  } else {
+    console.log(`${label} Supply withdrawal complete: ${withdrawn} position(s), ${errors.length} error(s)`);
+  }
+
+  return { withdrawn, errors };
+}

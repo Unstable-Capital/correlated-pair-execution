@@ -47,7 +47,7 @@ const FUNDING_MIN_USD = 10;       // Funding wallet must have at least this per 
 // For each pair, walk the list top-to-bottom and return the first symbol that matches token0 or token1.
 const FUNDING_ORDER = {
   ETH: ['WETH', 'wstETH', 'cbETH', 'rETH', 'rsETH', 'weETH', 'ezETH', 'osETH'],
-  USD: ['USDC', 'USDT', 'USDS', 'USDe', 'sUSDe'],
+  USD: ['USDC', 'USDT', 'USDS', 'USDe', 'sUSDe', 'PYUSD', 'RLUSD', 'USDtb', 'savUSD', 'syrupUSDC'],
   BTC: ['WBTC', 'cbBTC', 'LBTC'],
 };
 
@@ -56,6 +56,7 @@ const TOKEN_CLASS = {
   WETH: 'ETH', ETH: 'ETH', wstETH: 'ETH', rETH: 'ETH', rsETH: 'ETH',
   cbETH: 'ETH', weETH: 'ETH', ezETH: 'ETH', osETH: 'ETH',
   USDC: 'USD', USDT: 'USD', USDS: 'USD', USDe: 'USD', sUSDe: 'USD',
+  PYUSD: 'USD', RLUSD: 'USD', USDtb: 'USD', savUSD: 'USD', syrupUSDC: 'USD',
   WBTC: 'BTC', LBTC: 'BTC', cbBTC: 'BTC',
 };
 
@@ -71,6 +72,12 @@ const FUNDING_TOKENS = {
     sUSDe: '0x9D39A5DE30e57443BfF2A8307A4256c8797A3497',
     WBTC: '0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599',
     LBTC: '0x8236a87084f8B84306f72007F36F2618A5634494',
+    PYUSD: '0x6c3ea9036406852006290770BEdFcAbA0e23A0e8',
+    RLUSD: '0x8292Bb45bf1Ee4d140127049757C2E0fF06317eD',
+    USDtb: '0xC139190F447e929f090Edeb554D95AbB8b18aC1C',
+    savUSD: '0xb8D89678E75a973E74698c976716308abB8a46A4',
+    syrupUSDC: '0x80ac24aA929eaF5013f6436cdA2a7ba190f5Cc0b',
+    osETH: '0xf1C9acDc66974dFB6dEcB12aA385b9cD01190E38',
   },
   base: {
     WETH: '0x4200000000000000000000000000000000000006',
@@ -90,6 +97,7 @@ const FUNDING_TOKENS = {
 const TOKEN_DECIMALS = {
   WETH: 18, wstETH: 18, cbETH: 18, rETH: 18, rsETH: 18, weETH: 18, ezETH: 18, osETH: 18,
   USDC: 6, USDT: 6, USDS: 18, USDe: 18, sUSDe: 18,
+  PYUSD: 6, RLUSD: 18, USDtb: 18, savUSD: 18, syrupUSDC: 6,
   WBTC: 8, cbBTC: 8, LBTC: 8,
   ETH: 18,
 };

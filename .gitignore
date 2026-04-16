@@ -17,6 +17,7 @@ raw_data/
 
 # Foundry
 lib/
+!scripts/lib/
 
 # Discovery output
 discovery/snapshots/
@@ -36,3 +37,9 @@ wasm/compute-stats/pkg/
 
 # Claude Code worktrees
 .claude/worktrees/
+
+# AutoDolist runtime output
+autodolist-results/
+
+# Keep one-off test command files (otherwise caught by *.json)
+!config/wsteth_rseth_test_commands.json
