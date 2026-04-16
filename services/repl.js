@@ -56,6 +56,38 @@ function print(...args) {
   consoleWrite('log', ...args);
 }
 
+// Command-file timeout constants (used by executeCommandFile and _executeOneCommand)
+const CMD_TIMEOUT_BASE_MS = 20_000;
+const CMD_TIMEOUT_MAINNET_MS = 120_000;
+const CMD_TIMEOUT_DC_MS = 20_000;
+
+// Commands safe for concurrent execution — don't read this.activePairIndex
+const SAFE_COMMANDS = new Set(['help', 'h', '?', 'quiet', 'verbose', 'v', 'rpc']);
+
+// Timestamp helper for interleaved command-file logging
+const cmdTs = () => new Date().toISOString().slice(11, 23); // "HH:MM:SS.mmm"
+
+// Wait for N real block events on an executor (for DC inject spacing).
+// Promoted to module level — no `this` dependency.
+function _waitForBlocks(executor, n, timeoutMs) {
+  if (n <= 0) return Promise.resolve();
+  return new Promise(resolve => {
+    let count = 0;
+    const timer = setTimeout(() => {
+      executor.removeListener('newBlock', onBlock);
+      resolve(); // graceful timeout — don't reject
+    }, timeoutMs);
+    const onBlock = () => {
+      if (++count >= n) {
+        clearTimeout(timer);
+        executor.removeListener('newBlock', onBlock);
+        resolve();
+      }
+    };
+    executor.on('newBlock', onBlock);
+  });
+}
+
 export class ReplTerminal {
   /**
    * @param {Object} options
@@ -2697,16 +2729,208 @@ Examples:
   }
 
   /**
+   * Execute a single command from a command file, without depending on this.activePairIndex.
+   * Used internally by executeCommandFile for parallel group execution.
+   *
+   * @param {Object} entry - The command entry from the JSON array
+   * @param {number} i - Original index in the command array
+   * @param {number} totalCount - Total command count
+   * @param {Object} pair - The resolved pair object
+   * @param {number} pairIndex - The resolved REPL pair index
+   * @param {number} csvPairIndex - The original CSV pair index
+   * @param {Set} failedPairs - Per-group set of failed CSV pair indices
+   * @returns {Promise<Object>} Result object
+   */
+  async _executeOneCommand(entry, i, totalCount, pair, pairIndex, csvPairIndex, failedPairs) {
+    const ts = cmdTs;
+    const { command } = entry;
+    const cmdLower = command.toLowerCase();
+    const isSignalArm = cmdLower.startsWith('signal arm');
+    const isSignalInject = cmdLower.startsWith('signal inject');
+
+    // Skip signal commands for pairs that have already had a failure
+    if ((isSignalArm || isSignalInject) && csvPairIndex != null && failedPairs.has(csvPairIndex)) {
+      print(`[CommandFile] [${i + 1}/${totalCount}] [${ts()}] SKIPPED: pair ${csvPairIndex} had a prior failure — "${command}" (${entry._comment ?? ''})`);
+      return { index: i, command, pair: pairIndex, skipped: true, reason: `pair ${csvPairIndex} aborted after earlier failure` };
+    }
+
+    print(`\n[CommandFile] [${i + 1}/${totalCount}] [${ts()}] pair=${pairIndex} cmd="${command}"`);
+
+    if (isSignalArm || isSignalInject) {
+      // Common validation
+      if (!pair.executor.isPaused()) {
+        if (csvPairIndex != null) failedPairs.add(csvPairIndex);
+        return { index: i, command, pair: pairIndex, success: false, error: 'Executor not paused (manualSignal must be true)' };
+      }
+
+      let eventName, startFn;
+
+      if (isSignalArm) {
+        const armParts = command.split(/\s+/);
+        const signalArg = armParts[2]?.toUpperCase() ?? null;
+        const signalToArm = signalArg && VALID_SIGNALS.includes(signalArg) ? signalArg : null;
+        if (signalArg && !signalToArm) {
+          if (csvPairIndex != null) failedPairs.add(csvPairIndex);
+          return { index: i, command, pair: pairIndex, success: false, error: `Invalid signal: ${signalArg}` };
+        }
+        if (!pair.executor?.armSignal) {
+          if (csvPairIndex != null) failedPairs.add(csvPairIndex);
+          return { index: i, command, pair: pairIndex, success: false, error: 'Executor does not support armSignal' };
+        }
+        eventName = 'armedSignalComplete';
+        startFn = () => {
+          pair.executor.armSignal(signalToArm);
+          print(`[CommandFile] [${ts()}] Armed${signalToArm ? ` signal: ${signalToArm}` : ' for computed signal'} — waiting for next block...`);
+        };
+      } else {
+        // signal inject <BPS>
+        const injectParts = command.split(/\s+/);
+        const bpsArg = injectParts[2];
+        const bpsDiff = Number(bpsArg);
+        if (!Number.isFinite(bpsDiff)) {
+          if (csvPairIndex != null) failedPairs.add(csvPairIndex);
+          return { index: i, command, pair: pairIndex, success: false, error: `Invalid BPS value: ${bpsArg}` };
+        }
+        if (!pair.executor?.injectSignal) {
+          if (csvPairIndex != null) failedPairs.add(csvPairIndex);
+          return { index: i, command, pair: pairIndex, success: false, error: 'Executor does not support injectSignal' };
+        }
+
+        // DC pairs: arm + wait for block trigger (two-phase)
+        const isDCInject = pair.mode === 'dataCollection';
+        if (isDCInject) {
+          const sign = bpsDiff >= 0 ? '+' : '';
+          const info = pair.executor.injectSignal(bpsDiff, { armOnly: true });
+          if (!info) {
+            if (csvPairIndex != null) failedPairs.add(csvPairIndex);
+            return { index: i, command, pair: pairIndex, success: false, error: 'DC injectSignal arm failed (insufficient data or mean not available)' };
+          }
+          print(`[CommandFile] [${i + 1}/${totalCount}] [${ts()}] pair=${pairIndex} Armed DC inject ${sign}${bpsDiff} BPS — expected: ${info.expectedSignal}, waiting for block trigger...`);
+          const pairChainDC = pair.chain ?? '';
+          const blocksToWait = (pairChainDC === 'base' || pairChainDC === 'arbitrum') ? 3 : 2;
+          const dcTimeoutMs = CMD_TIMEOUT_DC_MS + blocksToWait * 15000;
+          await _waitForBlocks(pair.executor, blocksToWait, dcTimeoutMs);
+          return {
+            index: i, command, pair: pairIndex, label: pair.label,
+            success: true, action: info.expectedSignal, error: null,
+          };
+        }
+
+        // Trade pairs: arm + wait for injectedSignalComplete (existing flow)
+        eventName = 'injectedSignalComplete';
+        startFn = () => {
+          const info = pair.executor.injectSignal(bpsDiff);
+          if (!info) {
+            return new Error('injectSignal failed (insufficient data or mean not available)');
+          }
+          const sign = bpsDiff >= 0 ? '+' : '';
+          print(`[CommandFile] [${ts()}] Injected ${sign}${bpsDiff} BPS — expected signal: ${info.expectedSignal}, waiting for next block...`);
+          return null;
+        };
+      }
+
+      // Wait for completion event with chain-aware timeout
+      const pairChain = pair.chain ?? '';
+      const timeoutMs = (pairChain === 'base' || pairChain === 'arbitrum') ? CMD_TIMEOUT_BASE_MS : CMD_TIMEOUT_MAINNET_MS;
+      try {
+        const result = await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            pair.executor.removeListener(eventName, onComplete);
+            reject(new Error(`Timed out after ${timeoutMs / 1000}s`));
+          }, timeoutMs);
+
+          const onComplete = (res) => {
+            clearTimeout(timer);
+            resolve(res);
+          };
+
+          pair.executor.once(eventName, onComplete);
+
+          const err = startFn();
+          if (err) {
+            clearTimeout(timer);
+            pair.executor.removeListener(eventName, onComplete);
+            reject(err);
+          }
+        });
+
+        const success = result != null;
+        if (!success) {
+          if (csvPairIndex != null) failedPairs.add(csvPairIndex);
+          print(`[CommandFile] [${ts()}] Command ${i} pipeline returned null (failed)`);
+        }
+        return {
+          index: i, command, pair: pairIndex, label: pair.label,
+          success,
+          action: result?.action ?? null,
+          position: result?.position ?? null,
+          error: success ? null : 'Pipeline returned null',
+        };
+      } catch (err) {
+        if (csvPairIndex != null) failedPairs.add(csvPairIndex);
+        console.error(`[CommandFile] [${ts()}] Command ${i} failed: ${err.message}`);
+        return {
+          index: i, command, pair: pairIndex, label: pair.label,
+          success: false, error: err.message,
+        };
+      }
+    } else {
+      // Non-signal command handling — classify by safety for parallel execution
+      const cmdParts = command.split(/\s+/);
+      const cmdName = cmdParts[0].toLowerCase();
+
+      // Pair-targeted commands: handle directly without this.activePairIndex
+      if (cmdName === 'pause' || cmdName === 'p') {
+        if (pair.executor?.pause) pair.executor.pause();
+        const modeLabel = pair.mode === 'dataCollection' ? 'DC ' : '';
+        print(`[CommandFile] [${ts()}] Paused ${modeLabel}pair ${pairIndex} (${pair.label})`);
+        if (pair.logStream) writeToStream(pair.logStream, `[Pair ${pairIndex}]`, '[REPL] Paused');
+        return { index: i, command, pair: pairIndex, success: true };
+      }
+      if (cmdName === 'resume' || cmdName === 'r') {
+        if (pair.executor?.resume) pair.executor.resume();
+        const modeLabel = pair.mode === 'dataCollection' ? 'DC ' : '';
+        print(`[CommandFile] [${ts()}] Resumed ${modeLabel}pair ${pairIndex} (${pair.label})`);
+        if (pair.logStream) writeToStream(pair.logStream, `[Pair ${pairIndex}]`, '[REPL] Resumed');
+        return { index: i, command, pair: pairIndex, success: true };
+      }
+
+      // Safe non-pair commands (don't read this.activePairIndex)
+      if (SAFE_COMMANDS.has(cmdName)) {
+        try {
+          await this.handleCommand(command);
+          return { index: i, command, pair: pairIndex, success: true };
+        } catch (err) {
+          console.error(`[CommandFile] [${ts()}] Command ${i} failed: ${err.message}`);
+          return { index: i, command, pair: pairIndex, success: false, error: err.message };
+        }
+      }
+
+      // ip (read-only forms only: no args or 'stats')
+      if (cmdName === 'ip') {
+        const ipSub = cmdParts[1]?.toLowerCase();
+        if (!ipSub || ipSub === 'stats') {
+          try {
+            await this.handleCommand(command);
+            return { index: i, command, pair: pairIndex, success: true };
+          } catch (err) {
+            console.error(`[CommandFile] [${ts()}] Command ${i} failed: ${err.message}`);
+            return { index: i, command, pair: pairIndex, success: false, error: err.message };
+          }
+        }
+      }
+
+      // All other commands rejected in parallel mode
+      return { index: i, command, pair: pairIndex, success: false, error: 'Command not supported in parallel command-file mode' };
+    }
+  }
+
+  /**
    * Execute a JSON command file for automated test runs.
    *
-   * Command file format:
-   * [
-   *   { "pair": 0, "command": "signal arm TOKEN0_BUY" },
-   *   { "pair": 0, "command": "signal arm TOKEN0_MEAN_REVERT" }
-   * ]
-   *
-   * Each command with "signal arm" waits for `armedSignalComplete` before proceeding.
-   * Other commands (pair, pause, resume, etc.) execute immediately.
+   * Commands are grouped by (chain, walletIndex) and executed in parallel across groups.
+   * Commands within the same group remain serial to preserve nonce ordering.
+   * Results are collected in original JSON order regardless of execution order.
    *
    * @param {string} filePath - Path to JSON command file
    * @param {string} [runDir] - Run directory for writing the test report
@@ -2734,40 +2958,20 @@ Examples:
     print(`\n[CommandFile] Executing ${commands.length} command(s) from ${path.basename(filePath)}`);
 
     const startedAt = new Date().toISOString();
-    const results = [];
-    // Track CSV pair indices that have had a failure — skip all subsequent commands for that pair
-    const failedPairs = new Set();
-    // Chain-aware timeouts: Base has 2s blocks, DC pairs use block-wait
-    const TIMEOUT_BASE_MS = 20_000;
-    const TIMEOUT_MAINNET_MS = 120_000;
-    const TIMEOUT_DC_MS = 20_000;
 
-    // Wait for N real block events on an executor (for DC inject spacing)
-    function _waitForBlocks(executor, n, timeoutMs) {
-      if (n <= 0) return Promise.resolve();
-      return new Promise(resolve => {
-        let count = 0;
-        const timer = setTimeout(() => {
-          executor.removeListener('newBlock', onBlock);
-          resolve(); // graceful timeout — don't reject
-        }, timeoutMs);
-        const onBlock = () => {
-          if (++count >= n) {
-            clearTimeout(timer);
-            executor.removeListener('newBlock', onBlock);
-            resolve();
-          }
-        };
-        executor.on('newBlock', onBlock);
-      });
-    }
+    // --- Pre-processing phase: resolve pairs and group by (chain, walletIndex) ---
+    const results = new Array(commands.length); // pre-allocated, indexed by original position
+    const groupMap = new Map(); // groupKey → [{ originalIndex, entry, pair, pairIndex, csvPairIndex }]
 
     for (let i = 0; i < commands.length; i++) {
       const entry = commands[i];
       const { pair: csvPairIndex, command, skip } = entry;
 
-      // Skip comment-only entries (no pair, no command — just _comment metadata)
-      if (csvPairIndex == null && !command) continue;
+      // Comment-only entries (no pair, no command — just _comment metadata)
+      if (csvPairIndex == null && !command) {
+        results[i] = { index: i, skipped: true, reason: 'comment-only' };
+        continue;
+      }
 
       // Translate CSV row index to REPL pair index (handles failed pair gaps)
       let pairIndex = csvPairIndex;
@@ -2775,7 +2979,7 @@ Examples:
         const mapped = csvToReplIndex.get(csvPairIndex);
         if (mapped == null) {
           print(`[CommandFile] [${i + 1}/${commands.length}] SKIPPED: pair ${csvPairIndex} failed to initialize`);
-          results.push({ index: i, command, pair: csvPairIndex, skipped: true, reason: 'pair failed to initialize' });
+          results[i] = { index: i, command, pair: csvPairIndex, skipped: true, reason: 'pair failed to initialize' };
           continue;
         }
         pairIndex = mapped;
@@ -2784,14 +2988,14 @@ Examples:
       // Skip entries marked with "skip": true (allows commenting out commands in JSON)
       if (skip) {
         print(`[CommandFile] [${i + 1}/${commands.length}] SKIPPED: ${command} (${entry._comment ?? 'skip=true'})`);
-        results.push({ index: i, command, skipped: true });
+        results[i] = { index: i, command, skipped: true };
         continue;
       }
 
       // Apply pair index filter (uses CSV pair index, before REPL mapping)
       if (filters.pairIndices && csvPairIndex != null && !filters.pairIndices.has(csvPairIndex)) {
         print(`[CommandFile] [${i + 1}/${commands.length}] FILTERED: pair=${csvPairIndex} (not in --command-pairs)`);
-        results.push({ index: i, command, pair: csvPairIndex, skipped: true, reason: `pair filter` });
+        results[i] = { index: i, command, pair: csvPairIndex, skipped: true, reason: 'pair filter' };
         continue;
       }
 
@@ -2803,12 +3007,12 @@ Examples:
           const pairWallet = pairData.walletIndex;
           if (filters.chain && pairChain !== filters.chain) {
             print(`[CommandFile] [${i + 1}/${commands.length}] FILTERED: pair=${pairIndex} (chain=${pairChain}, want ${filters.chain})`);
-            results.push({ index: i, command, pair: pairIndex, skipped: true, reason: `chain filter: ${filters.chain}` });
+            results[i] = { index: i, command, pair: pairIndex, skipped: true, reason: `chain filter: ${filters.chain}` };
             continue;
           }
           if (filters.walletIndex != null && pairWallet !== filters.walletIndex) {
             print(`[CommandFile] [${i + 1}/${commands.length}] FILTERED: pair=${pairIndex} (wallet=${pairWallet}, want ${filters.walletIndex})`);
-            results.push({ index: i, command, pair: pairIndex, skipped: true, reason: `wallet filter: ${filters.walletIndex}` });
+            results[i] = { index: i, command, pair: pairIndex, skipped: true, reason: `wallet filter: ${filters.walletIndex}` };
             continue;
           }
         }
@@ -2816,196 +3020,71 @@ Examples:
 
       if (command == null || typeof command !== 'string') {
         console.error(`[CommandFile] Command ${i}: missing or invalid "command" field`);
-        results.push({ index: i, command: String(command), success: false, error: 'Invalid command field' });
+        results[i] = { index: i, command: String(command), success: false, error: 'Invalid command field' };
         continue;
       }
 
-      // Switch pair if specified and different from current
-      if (pairIndex != null && pairIndex !== this.activePairIndex) {
-        this.handlePairSwitch([String(pairIndex)]);
-      }
-
-      const pair = this.getActivePair();
+      // Resolve pair object
+      const pair = pairIndex != null ? this.pairs[pairIndex] : null;
       if (!pair) {
-        console.error(`[CommandFile] Command ${i}: no active pair`);
-        results.push({ index: i, command, success: false, error: 'No active pair' });
+        console.error(`[CommandFile] Command ${i}: no pair resolved (pairIndex=${pairIndex})`);
+        results[i] = { index: i, command, success: false, error: 'No pair resolved' };
         continue;
       }
 
-      const cmdLower = command.toLowerCase();
-      const isSignalArm = cmdLower.startsWith('signal arm');
-      const isSignalInject = cmdLower.startsWith('signal inject');
-
-      // Skip signal commands for pairs that have already had a failure
-      if ((isSignalArm || isSignalInject) && csvPairIndex != null && failedPairs.has(csvPairIndex)) {
-        print(`[CommandFile] [${i + 1}/${commands.length}] SKIPPED: pair ${csvPairIndex} had a prior failure — "${command}" (${entry._comment ?? ''})`);
-        results.push({ index: i, command, pair: this.activePairIndex, skipped: true, reason: `pair ${csvPairIndex} aborted after earlier failure` });
-        continue;
-      }
-
-      print(`\n[CommandFile] [${i + 1}/${commands.length}] pair=${this.activePairIndex} cmd="${command}"`);
-
-      if (isSignalArm || isSignalInject) {
-        // Common validation
-        if (!pair.executor.isPaused()) {
-          if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-          results.push({ index: i, command, pair: this.activePairIndex, success: false, error: 'Executor not paused (manualSignal must be true)' });
-          continue;
-        }
-
-        // Determine which method to call and which event to wait for
-        let eventName, startFn;
-
-        if (isSignalArm) {
-          const armParts = command.split(/\s+/);
-          const signalArg = armParts[2]?.toUpperCase() ?? null;
-          const signalToArm = signalArg && VALID_SIGNALS.includes(signalArg) ? signalArg : null;
-          if (signalArg && !signalToArm) {
-            if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-            results.push({ index: i, command, pair: this.activePairIndex, success: false, error: `Invalid signal: ${signalArg}` });
-            continue;
-          }
-          if (!pair.executor?.armSignal) {
-            if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-            results.push({ index: i, command, pair: this.activePairIndex, success: false, error: 'Executor does not support armSignal' });
-            continue;
-          }
-          eventName = 'armedSignalComplete';
-          startFn = () => {
-            pair.executor.armSignal(signalToArm);
-            print(`[CommandFile] Armed${signalToArm ? ` signal: ${signalToArm}` : ' for computed signal'} — waiting for next block...`);
-          };
-        } else {
-          // signal inject <BPS>
-          const injectParts = command.split(/\s+/);
-          const bpsArg = injectParts[2];
-          const bpsDiff = Number(bpsArg);
-          if (!Number.isFinite(bpsDiff)) {
-            if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-            results.push({ index: i, command, pair: this.activePairIndex, success: false, error: `Invalid BPS value: ${bpsArg}` });
-            continue;
-          }
-          if (!pair.executor?.injectSignal) {
-            if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-            results.push({ index: i, command, pair: this.activePairIndex, success: false, error: 'Executor does not support injectSignal' });
-            continue;
-          }
-
-          // DC pairs: arm + wait for block trigger (two-phase)
-          const isDCInject = pair.mode === 'dataCollection';
-          if (isDCInject) {
-            const sign = bpsDiff >= 0 ? '+' : '';
-            const info = pair.executor.injectSignal(bpsDiff, { armOnly: true });
-            if (!info) {
-              if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-              results.push({ index: i, command, pair: this.activePairIndex, success: false, error: 'DC injectSignal arm failed (insufficient data or mean not available)' });
-              continue;
-            }
-            print(`[CommandFile] [${i + 1}/${commands.length}] pair=${this.activePairIndex} Armed DC inject ${sign}${bpsDiff} BPS — expected: ${info.expectedSignal}, waiting for block trigger...`);
-            const pairChainDC = pair.chain ?? '';
-            const blocksToWait = (pairChainDC === 'base' || pairChainDC === 'arbitrum') ? 3 : 2;
-            const dcTimeoutMs = TIMEOUT_DC_MS + blocksToWait * 15000; // generous timeout
-            await _waitForBlocks(pair.executor, blocksToWait, dcTimeoutMs);
-            results.push({
-              index: i, command, pair: this.activePairIndex, label: pair.label,
-              success: true, action: info.expectedSignal, error: null,
-            });
-            continue;
-          }
-
-          // Trade pairs: arm + wait for injectedSignalComplete (existing flow)
-          eventName = 'injectedSignalComplete';
-          startFn = () => {
-            const info = pair.executor.injectSignal(bpsDiff);
-            if (!info) {
-              return new Error('injectSignal failed (insufficient data or mean not available)');
-            }
-            const sign = bpsDiff >= 0 ? '+' : '';
-            print(`[CommandFile] Injected ${sign}${bpsDiff} BPS — expected signal: ${info.expectedSignal}, waiting for next block...`);
-            return null;
-          };
-        }
-
-        // Wait for completion event with chain-aware timeout (trade pairs only — DC inject handled above via continue)
-        const pairChain = pair.chain ?? '';
-        const timeoutMs = (pairChain === 'base' || pairChain === 'arbitrum') ? TIMEOUT_BASE_MS
-          : TIMEOUT_MAINNET_MS;
-        try {
-          const result = await new Promise((resolve, reject) => {
-            const timer = setTimeout(() => {
-              pair.executor.removeListener(eventName, onComplete);
-              reject(new Error(`Timed out after ${timeoutMs / 1000}s`));
-            }, timeoutMs);
-
-            const onComplete = (res) => {
-              clearTimeout(timer);
-              resolve(res);
-            };
-
-            pair.executor.once(eventName, onComplete);
-
-            // Start the operation (armSignal or injectSignal)
-            const err = startFn();
-            if (err) {
-              clearTimeout(timer);
-              pair.executor.removeListener(eventName, onComplete);
-              reject(err);
-            }
-          });
-
-          const success = result != null;
-          results.push({
-            index: i,
-            command,
-            pair: this.activePairIndex,
-            label: pair.label,
-            success,
-            action: result?.action ?? null,
-            position: result?.position ?? null,
-            error: success ? null : 'Pipeline returned null',
-          });
-
-          if (!success) {
-            if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-            print(`[CommandFile] Command ${i} pipeline returned null (failed)`);
-          }
-        } catch (err) {
-          if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-          console.error(`[CommandFile] Command ${i} failed: ${err.message}`);
-          results.push({
-            index: i,
-            command,
-            pair: this.activePairIndex,
-            label: pair.label,
-            success: false,
-            error: err.message,
-          });
-        }
-      } else {
-        // Non-arm command: execute immediately
-        try {
-          await this.handleCommand(command);
-          results.push({ index: i, command, pair: this.activePairIndex, success: true });
-        } catch (err) {
-          console.error(`[CommandFile] Command ${i} failed: ${err.message}`);
-          results.push({ index: i, command, pair: this.activePairIndex, success: false, error: err.message });
-        }
-      }
+      // Compute group key and add to group
+      const groupKey = `${pair.chain}|${pair.walletIndex}`;
+      if (!groupMap.has(groupKey)) groupMap.set(groupKey, []);
+      groupMap.get(groupKey).push({ originalIndex: i, entry, pair, pairIndex, csvPairIndex });
     }
 
-    // Write test report
-    const pairAborted = results.filter(r => r.skipped && r.reason?.includes('aborted after earlier failure')).length;
+    // --- Parallel group execution ---
+    print(`[CommandFile] Groups: ${groupMap.size} (${[...groupMap.keys()].join(', ')})`);
+
+    const groupFailedPairsList = [];
+    const groupPromises = [];
+    for (const [, groupCommands] of groupMap) {
+      const groupFailedPairs = new Set();
+      groupFailedPairsList.push(groupFailedPairs);
+      const groupPromise = (async () => {
+        for (const cmd of groupCommands) {
+          try {
+            const result = await this._executeOneCommand(
+              cmd.entry, cmd.originalIndex, commands.length,
+              cmd.pair, cmd.pairIndex, cmd.csvPairIndex,
+              groupFailedPairs,
+            );
+            results[cmd.originalIndex] = result;
+          } catch (err) {
+            console.error(`[CommandFile] Unexpected error in command ${cmd.originalIndex}: ${err.message}`);
+            results[cmd.originalIndex] = { index: cmd.originalIndex, command: cmd.entry.command, pair: cmd.pairIndex, success: false, error: err.message };
+          }
+        }
+      })();
+      groupPromises.push(groupPromise);
+    }
+    await Promise.all(groupPromises);
+
+    // Merge per-group failedPairs for the report
+    const failedPairs = new Set();
+    for (const gfp of groupFailedPairsList) {
+      for (const p of gfp) failedPairs.add(p);
+    }
+
+    // --- Write test report ---
+    const denseResults = results.filter(r => r != null);
+    const pairAborted = denseResults.filter(r => r.skipped && r.reason?.includes('aborted after earlier failure')).length;
     const report = {
       commandFile: path.basename(filePath),
       startedAt,
       completedAt: new Date().toISOString(),
       totalCommands: commands.length,
-      skipped: results.filter(r => r.skipped).length,
+      skipped: denseResults.filter(r => r.skipped).length,
       pairAborted,
-      succeeded: results.filter(r => !r.skipped && r.success).length,
-      failed: results.filter(r => !r.skipped && !r.success).length,
+      succeeded: denseResults.filter(r => !r.skipped && r.success).length,
+      failed: denseResults.filter(r => !r.skipped && !r.success).length,
       failedPairs: [...failedPairs],
-      results,
+      results: denseResults,
     };
 
     const reportDir = runDir ?? process.cwd();
@@ -3023,7 +3102,7 @@ Examples:
 
     if (report.failed > 0) {
       print('[CommandFile] Failed commands:');
-      for (const r of results.filter(r => !r.skipped && !r.success)) {
+      for (const r of denseResults.filter(r => !r.skipped && !r.success)) {
         print(`  [${r.index}] "${r.command}" — ${r.error}`);
       }
     }
