@@ -91,6 +91,23 @@ const MORPHO_ABI = [
   'function market(bytes32 id) view returns (uint128 totalSupplyAssets, uint128 totalSupplyShares, uint128 totalBorrowAssets, uint128 totalBorrowShares, uint128 lastUpdate, uint128 fee)',
 ];
 
+const COMET_ABI = [
+  'function userCollateral(address account, address asset) view returns (uint128 balance, uint128 _reserved)',
+  'function borrowBalanceOf(address account) view returns (uint256)',
+];
+
+const EVAULT_ABI = [
+  'function balanceOf(address account) view returns (uint256)',
+  'function debtOf(address account) view returns (uint256)',
+  'function convertToAssets(uint256 shares) view returns (uint256)',
+];
+
+const FLUID_POSITIONS_RESOLVER_ABI = [
+  'function getPositionsForAddress(address user) view returns (tuple(uint256 nftId, address vault, uint256 supply, uint256 borrow)[])',
+];
+
+const FLUID_POSITIONS_RESOLVER_ADDRESS = '0x7a215c21aeC1FF43FA5318ed843AAdf5A6A5fbf7';
+
 // Stablecoin symbols (always ~$1)
 const STABLECOIN_SYMBOLS = new Set([
   'USDC', 'USDT', 'USDe', 'USDS', 'DAI', 'FRAX', 'LUSD', 'GHO', 'crvUSD', 'sDAI',
@@ -169,6 +186,138 @@ function filterMorphoMarkets(morphoMarkets, pairs) {
   });
 }
 
+// ---- CompoundV3 discovery loading ----
+
+/**
+ * Load CompoundV3 Comet data from the latest discovery snapshot, grouped by Comet address.
+ * @param {string} chain
+ * @returns {Array<{cometAddress: string, baseToken: {address: string, symbol: string, decimals: number}, collaterals: Array}>}
+ */
+function loadCompoundV3Comets(chain) {
+  const rawDir = path.join(__dirname, '..', '..', 'discovery', 'snapshots', 'raw');
+  try {
+    const files = fs.readdirSync(rawDir)
+      .filter(f => f.startsWith(`${chain}_compound-v3_`))
+      .sort()
+      .reverse();
+    if (files.length === 0) return [];
+    const raw = JSON.parse(fs.readFileSync(path.join(rawDir, files[0])));
+    const markets = (Array.isArray(raw) ? raw : raw.markets || []).filter(m => m.collateral?.address);
+
+    const cometMap = new Map();
+    for (const m of markets) {
+      const addr = m.raw.cometAddress;
+      if (!cometMap.has(addr)) {
+        cometMap.set(addr, {
+          cometAddress: addr,
+          baseToken: { address: m.loan.address, symbol: m.loan.symbol, decimals: m.loan.decimals },
+          collaterals: [],
+        });
+      }
+      cometMap.get(addr).collaterals.push({
+        address: m.collateral.address,
+        symbol: m.collateral.symbol,
+        decimals: m.collateral.decimals,
+      });
+    }
+    return Array.from(cometMap.values());
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Filter Comets to those whose base token or any collateral matches a pair token.
+ */
+function filterCompoundV3Comets(comets, pairs) {
+  if (!pairs || pairs.length === 0) return comets;
+  const pairAddrs = new Set();
+  for (const p of pairs) {
+    pairAddrs.add(p.token0.toLowerCase());
+    pairAddrs.add(p.token1.toLowerCase());
+  }
+  return comets.filter(c => {
+    if (pairAddrs.has(c.baseToken.address.toLowerCase())) return true;
+    return c.collaterals.some(coll => pairAddrs.has(coll.address.toLowerCase()));
+  });
+}
+
+// ---- Euler V2 discovery loading ----
+
+/**
+ * Load Euler V2 vault data from the latest discovery snapshot.
+ * @param {string} chain
+ * @returns {Array<{borrowVault: string, collateralVault: string, collateral: Object, loan: Object}>}
+ */
+function loadEulerVaults(chain) {
+  const rawDir = path.join(__dirname, '..', '..', 'discovery', 'snapshots', 'raw');
+  try {
+    const files = fs.readdirSync(rawDir)
+      .filter(f => f.startsWith(`${chain}_euler_`))
+      .sort()
+      .reverse();
+    if (files.length === 0) return [];
+    const raw = JSON.parse(fs.readFileSync(path.join(rawDir, files[0])));
+    return (Array.isArray(raw) ? raw : raw.markets || [])
+      .filter(m => m.raw?.borrowVault && m.raw?.collateralVault)
+      .map(m => ({
+        borrowVault: m.raw.borrowVault,
+        collateralVault: m.raw.collateralVault,
+        collateral: { address: m.collateral.address, symbol: m.collateral.symbol, decimals: m.collateral.decimals },
+        loan: { address: m.loan.address, symbol: m.loan.symbol, decimals: m.loan.decimals },
+      }));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Filter Euler vaults to those whose collateral or loan matches a pair token.
+ */
+function filterEulerVaults(vaults, pairs) {
+  if (!pairs || pairs.length === 0) return vaults;
+  const pairAddrs = new Set();
+  for (const p of pairs) {
+    pairAddrs.add(p.token0.toLowerCase());
+    pairAddrs.add(p.token1.toLowerCase());
+  }
+  return vaults.filter(v =>
+    pairAddrs.has(v.collateral.address.toLowerCase()) || pairAddrs.has(v.loan.address.toLowerCase())
+  );
+}
+
+// ---- Fluid discovery loading ----
+
+/**
+ * Load Fluid vault metadata from the latest discovery snapshot.
+ * @param {string} chain
+ * @returns {Map<string, {collateral: Object, loan: Object, vaultId: number}>} vaultAddress -> metadata
+ */
+function loadFluidVaults(chain) {
+  const rawDir = path.join(__dirname, '..', '..', 'discovery', 'snapshots', 'raw');
+  const meta = new Map();
+  try {
+    const files = fs.readdirSync(rawDir)
+      .filter(f => f.startsWith(`${chain}_fluid_`) && !f.includes('dex'))
+      .sort()
+      .reverse();
+    if (files.length === 0) return meta;
+    const raw = JSON.parse(fs.readFileSync(path.join(rawDir, files[0])));
+    const markets = (Array.isArray(raw) ? raw : raw.markets || []);
+    for (const m of markets) {
+      if (!m.raw?.vaultAddress) continue;
+      meta.set(m.raw.vaultAddress.toLowerCase(), {
+        collateral: { address: m.collateral.address, symbol: m.collateral.symbol, decimals: m.collateral.decimals },
+        loan: { address: m.loan.address, symbol: m.loan.symbol, decimals: m.loan.decimals },
+        vaultId: m.raw.vaultId,
+      });
+    }
+  } catch {
+    // No snapshot available
+  }
+  return meta;
+}
+
 /**
  * Rough USD price estimate per symbol, given an ETH/USD price.
  * BTC price approximated as ETH * 30 (order-of-magnitude; only for rough totals).
@@ -203,6 +352,9 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
   const tokens = collectRelevantTokens(chain, pairs);
   const morphoMarketsAll = loadMorphoMarkets(chain);
   const morphoMarkets = filterMorphoMarkets(morphoMarketsAll, pairs);
+  const compoundV3Comets = filterCompoundV3Comets(loadCompoundV3Comets(chain), pairs);
+  const eulerVaults = filterEulerVaults(loadEulerVaults(chain), pairs);
+  const fluidVaultMeta = loadFluidVaults(chain);
   const aaveAP = AAVE_ADDRESSES_PROVIDERS[chain];
 
   // Build a known-decimals map for fast lookup
@@ -282,11 +434,45 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
     for (const m of morphoMarkets) {
       mc.add(`${addr}:morphoPos:${m.marketId}`, MORPHO_BLUE, MORPHO_ABI, 'position', [m.marketId, addr]);
     }
+
+    // CompoundV3 positions
+    for (const comet of compoundV3Comets) {
+      mc.add(`${addr}:compV3Borrow:${comet.cometAddress}`, comet.cometAddress, COMET_ABI, 'borrowBalanceOf', [addr]);
+      for (const coll of comet.collaterals) {
+        mc.add(`${addr}:compV3Coll:${comet.cometAddress}:${coll.address}`, comet.cometAddress, COMET_ABI, 'userCollateral', [addr, coll.address]);
+      }
+    }
+
+    // Euler V2 positions (deduplicate vault addresses within each wallet)
+    const seenCollVaults = new Set();
+    const seenBorrowVaults = new Set();
+    for (const vault of eulerVaults) {
+      if (!seenCollVaults.has(vault.collateralVault)) {
+        seenCollVaults.add(vault.collateralVault);
+        mc.add(`${addr}:eulerColl:${vault.collateralVault}`, vault.collateralVault, EVAULT_ABI, 'balanceOf', [addr]);
+      }
+      if (!seenBorrowVaults.has(vault.borrowVault)) {
+        seenBorrowVaults.add(vault.borrowVault);
+        mc.add(`${addr}:eulerDebt:${vault.borrowVault}`, vault.borrowVault, EVAULT_ABI, 'debtOf', [addr]);
+      }
+    }
+
+    // Fluid positions
+    mc.add(`${addr}:fluidPositions`, FLUID_POSITIONS_RESOLVER_ADDRESS, FLUID_POSITIONS_RESOLVER_ABI, 'getPositionsForAddress', [addr]);
   }
 
   // Market data is per-market, not per-wallet; add once
   for (const m of morphoMarkets) {
     mc.add(`morphoMkt:${m.marketId}`, MORPHO_BLUE, MORPHO_ABI, 'market', [m.marketId]);
+  }
+
+  // Euler share ratios (per-vault, not per-wallet)
+  const seenShareRatioVaults = new Set();
+  for (const vault of eulerVaults) {
+    if (!seenShareRatioVaults.has(vault.collateralVault)) {
+      seenShareRatioVaults.add(vault.collateralVault);
+      mc.add(`eulerShareRatio:${vault.collateralVault}`, vault.collateralVault, EVAULT_ABI, 'convertToAssets', [ethers.parseEther('1')]);
+    }
   }
 
   // Fetch ETH/USD price for USD estimates (use provided value if available)
@@ -305,6 +491,17 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
     const mkt = values[`morphoMkt:${m.marketId}`];
     if (mkt) {
       morphoMktData.set(m.marketId, mkt);
+    }
+  }
+
+  // ---- Pre-parse Euler share ratios (shared across wallets) ----
+
+  const eulerShareRatios = new Map();
+  for (const vault of eulerVaults) {
+    if (eulerShareRatios.has(vault.collateralVault)) continue;
+    const ratio = values[`eulerShareRatio:${vault.collateralVault}`];
+    if (ratio != null) {
+      eulerShareRatios.set(vault.collateralVault, BigInt(ratio));
     }
   }
 
@@ -394,8 +591,90 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
       });
     }
 
+    // CompoundV3 positions
+    const compoundV3Positions = [];
+    for (const comet of compoundV3Comets) {
+      const borrowBal = values[`${addr}:compV3Borrow:${comet.cometAddress}`];
+      const borrowAmount = borrowBal != null ? BigInt(borrowBal) : 0n;
+      const collaterals = [];
+      for (const coll of comet.collaterals) {
+        const collData = values[`${addr}:compV3Coll:${comet.cometAddress}:${coll.address}`];
+        if (collData != null) {
+          const balance = BigInt(collData[0]);
+          if (balance > 0n) collaterals.push({ symbol: coll.symbol, address: coll.address, decimals: coll.decimals, balance });
+        }
+      }
+      if (borrowAmount > 0n || collaterals.length > 0) {
+        compoundV3Positions.push({
+          cometAddress: comet.cometAddress,
+          baseSymbol: comet.baseToken.symbol,
+          baseDecimals: comet.baseToken.decimals,
+          borrow: borrowAmount,
+          collaterals,
+        });
+      }
+    }
+
+    // Euler V2 positions
+    const eulerPositions = [];
+    const seenEulerPairs = new Set();
+    for (const vault of eulerVaults) {
+      const pairKey = `${vault.borrowVault}:${vault.collateralVault}`;
+      if (seenEulerPairs.has(pairKey)) continue;
+      seenEulerPairs.add(pairKey);
+
+      const sharesRaw = values[`${addr}:eulerColl:${vault.collateralVault}`];
+      const debtRaw = values[`${addr}:eulerDebt:${vault.borrowVault}`];
+      const shares = sharesRaw != null ? BigInt(sharesRaw) : 0n;
+      const debt = debtRaw != null ? BigInt(debtRaw) : 0n;
+
+      const shareRatio = eulerShareRatios.get(vault.collateralVault);
+      const collateral = (shares > 0n && shareRatio != null) ? (shares * shareRatio) / (10n ** 18n) : 0n;
+
+      if (collateral > 0n || debt > 0n) {
+        eulerPositions.push({
+          borrowVault: vault.borrowVault,
+          collateralVault: vault.collateralVault,
+          collSymbol: vault.collateral.symbol,
+          collDecimals: vault.collateral.decimals,
+          loanSymbol: vault.loan.symbol,
+          loanDecimals: vault.loan.decimals,
+          collateral,
+          debt,
+        });
+      }
+    }
+
+    // Fluid positions
+    const fluidPositions = [];
+    const fluidPosRaw = values[`${addr}:fluidPositions`];
+    if (fluidPosRaw != null) {
+      try {
+        for (const pos of fluidPosRaw) {
+          const vaultAddr = pos[1];
+          const supply = BigInt(pos[2]);
+          const borrow = BigInt(pos[3]);
+          if (supply === 0n && borrow === 0n) continue;
+
+          const meta = fluidVaultMeta.get(vaultAddr.toLowerCase());
+          fluidPositions.push({
+            vaultAddress: vaultAddr,
+            vaultId: meta?.vaultId ?? 0,
+            collSymbol: meta?.collateral?.symbol ?? 'unknown',
+            collDecimals: meta?.collateral?.decimals ?? 18,
+            loanSymbol: meta?.loan?.symbol ?? 'unknown',
+            loanDecimals: meta?.loan?.decimals ?? 18,
+            supply,
+            borrow,
+          });
+        }
+      } catch {
+        // Fluid PositionsResolver may return unexpected data for T4 vaults
+      }
+    }
+
     // Detect isLeveraged
-    const isLeveraged = detectLeveraged(aavePositions, morphoPositions, morphoMktData, pairs);
+    const isLeveraged = detectLeveraged(aavePositions, morphoPositions, morphoMktData, pairs, compoundV3Positions, eulerPositions, fluidPositions);
 
     // USD estimate
     const totalUsdEstimate = estimateUsd({
@@ -407,6 +686,9 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
       aaveDecimalsMap,
       knownDecimals,
       ethPriceUsd: ethPriceUsd || 0,
+      compoundV3Positions,
+      eulerPositions,
+      fluidPositions,
     });
 
     results.set(addr.toLowerCase(), {
@@ -415,6 +697,9 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
       tokenBalances,
       aavePositions,
       morphoPositions,
+      compoundV3Positions,
+      eulerPositions,
+      fluidPositions,
       isLeveraged,
       totalUsdEstimate,
     });
@@ -434,7 +719,7 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
  * @param {Array<{token0: string, token1: string}>} pairs
  * @returns {boolean}
  */
-function detectLeveraged(aavePositions, morphoPositions, morphoMktData, pairs) {
+function detectLeveraged(aavePositions, morphoPositions, morphoMktData, pairs, compoundV3Positions, eulerPositions, fluidPositions) {
   // Morpho: straightforward -- collateral + borrow on same market
   for (const pos of morphoPositions) {
     if (pos.collateral > 0n && pos.borrowShares > 0n) {
@@ -473,6 +758,21 @@ function detectLeveraged(aavePositions, morphoPositions, morphoMktData, pairs) {
     }
   }
 
+  // CompoundV3: collateral + borrow on same Comet
+  for (const pos of (compoundV3Positions || [])) {
+    if (pos.collaterals.length > 0 && pos.borrow > 0n) return true;
+  }
+
+  // Euler V2: collateral + debt on same vault pair
+  for (const pos of (eulerPositions || [])) {
+    if (pos.collateral > 0n && pos.debt > 0n) return true;
+  }
+
+  // Fluid: supply + borrow on same vault
+  for (const pos of (fluidPositions || [])) {
+    if (pos.supply > 0n && pos.borrow > 0n) return true;
+  }
+
   return false;
 }
 
@@ -491,6 +791,9 @@ function estimateUsd({
   aaveDecimalsMap,
   knownDecimals,
   ethPriceUsd,
+  compoundV3Positions,
+  eulerPositions,
+  fluidPositions,
 }) {
   let total = 0;
 
@@ -542,6 +845,26 @@ function estimateUsd({
         total += supplyAmt * approxUsdPrice(pos.loanSymbol || '', ethPriceUsd);
       }
     }
+  }
+
+  // CompoundV3: collateral - borrow
+  for (const pos of (compoundV3Positions || [])) {
+    for (const coll of pos.collaterals) {
+      total += Number(ethers.formatUnits(coll.balance, coll.decimals)) * approxUsdPrice(coll.symbol, ethPriceUsd);
+    }
+    total -= Number(ethers.formatUnits(pos.borrow, pos.baseDecimals)) * approxUsdPrice(pos.baseSymbol, ethPriceUsd);
+  }
+
+  // Euler V2: collateral - debt
+  for (const pos of (eulerPositions || [])) {
+    total += Number(ethers.formatUnits(pos.collateral, pos.collDecimals)) * approxUsdPrice(pos.collSymbol, ethPriceUsd);
+    total -= Number(ethers.formatUnits(pos.debt, pos.loanDecimals)) * approxUsdPrice(pos.loanSymbol, ethPriceUsd);
+  }
+
+  // Fluid: supply - borrow
+  for (const pos of (fluidPositions || [])) {
+    total += Number(ethers.formatUnits(pos.supply, pos.collDecimals)) * approxUsdPrice(pos.collSymbol, ethPriceUsd);
+    total -= Number(ethers.formatUnits(pos.borrow, pos.loanDecimals)) * approxUsdPrice(pos.loanSymbol, ethPriceUsd);
   }
 
   return total;

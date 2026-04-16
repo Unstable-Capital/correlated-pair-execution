@@ -135,11 +135,31 @@ const MORPHO_ABI = [
   'function market(bytes32 id) view returns (uint128 totalSupplyAssets, uint128 totalSupplyShares, uint128 totalBorrowAssets, uint128 totalBorrowShares, uint128 lastUpdate, uint128 fee)',
 ];
 
+const COMET_ABI = [
+  'function userCollateral(address account, address asset) view returns (uint128 balance, uint128 _reserved)',
+  'function borrowBalanceOf(address account) view returns (uint256)',
+];
+
+const EVAULT_ABI = [
+  'function balanceOf(address account) view returns (uint256)',
+  'function debtOf(address account) view returns (uint256)',
+  'function convertToAssets(uint256 shares) view returns (uint256)',
+];
+
+const FLUID_POSITIONS_RESOLVER_ABI = [
+  'function getPositionsForAddress(address user) view returns (tuple(uint256 nftId, address vault, uint256 supply, uint256 borrow)[])',
+];
+
+const FLUID_POSITIONS_RESOLVER_ADDRESS = '0x7a215c21aeC1FF43FA5318ed843AAdf5A6A5fbf7';
+
 const mc3Iface = new ethers.Interface(MC3_ABI);
 const erc20Iface = new ethers.Interface(ERC20_ABI);
 const aaveApIface = new ethers.Interface(AAVE_AP_ABI);
 const aaveDpIface = new ethers.Interface(AAVE_DP_ABI);
 const morphoIface = new ethers.Interface(MORPHO_ABI);
+const cometIface = new ethers.Interface(COMET_ABI);
+const evaultIface = new ethers.Interface(EVAULT_ABI);
+const fluidPosIface = new ethers.Interface(FLUID_POSITIONS_RESOLVER_ABI);
 
 // ─── Morpho market loading ────────────────────────────────────
 
@@ -156,6 +176,94 @@ function loadMorphoMarkets(chain) {
   } catch {
     return [];
   }
+}
+
+// ─── CompoundV3 / Euler / Fluid discovery loading ────────────
+
+function loadCompoundV3Comets(chain) {
+  const rawDir = path.join(__dirname, '..', 'discovery', 'snapshots', 'raw');
+  try {
+    const files = fs.readdirSync(rawDir)
+      .filter(f => f.startsWith(`${chain}_compound-v3_`))
+      .sort()
+      .reverse();
+    if (files.length === 0) return [];
+    const raw = JSON.parse(fs.readFileSync(path.join(rawDir, files[0])));
+    const markets = (Array.isArray(raw) ? raw : raw.markets || []).filter(m => m.collateral && m.collateral.address);
+    const cometMap = new Map();
+    for (const m of markets) {
+      const addr = m.raw.cometAddress;
+      if (!cometMap.has(addr)) {
+        cometMap.set(addr, {
+          cometAddress: addr,
+          baseToken: { address: m.loan.address, symbol: m.loan.symbol, decimals: m.loan.decimals },
+          collaterals: [],
+        });
+      }
+      cometMap.get(addr).collaterals.push({
+        address: m.collateral.address,
+        symbol: m.collateral.symbol,
+        decimals: m.collateral.decimals,
+      });
+    }
+    return Array.from(cometMap.values());
+  } catch {
+    return [];
+  }
+}
+
+function loadEulerVaults(chain) {
+  const rawDir = path.join(__dirname, '..', 'discovery', 'snapshots', 'raw');
+  try {
+    const files = fs.readdirSync(rawDir)
+      .filter(f => f.startsWith(`${chain}_euler_`))
+      .sort()
+      .reverse();
+    if (files.length === 0) return [];
+    const raw = JSON.parse(fs.readFileSync(path.join(rawDir, files[0])));
+    return (Array.isArray(raw) ? raw : raw.markets || [])
+      .filter(m => m.raw && m.raw.borrowVault && m.raw.collateralVault)
+      .map(m => ({
+        borrowVault: m.raw.borrowVault,
+        collateralVault: m.raw.collateralVault,
+        collateral: { address: m.collateral.address, symbol: m.collateral.symbol, decimals: m.collateral.decimals },
+        loan: { address: m.loan.address, symbol: m.loan.symbol, decimals: m.loan.decimals },
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function filterEulerVaultsByTokens(vaults, chain) {
+  const tokenAddrs = new Set((TOKENS[chain] || []).map(function(t) { return t[1].toLowerCase(); }));
+  return vaults.filter(function(v) {
+    return tokenAddrs.has(v.collateral.address.toLowerCase()) || tokenAddrs.has(v.loan.address.toLowerCase());
+  });
+}
+
+function loadFluidVaults(chain) {
+  const rawDir = path.join(__dirname, '..', 'discovery', 'snapshots', 'raw');
+  const meta = new Map();
+  try {
+    const files = fs.readdirSync(rawDir)
+      .filter(f => f.startsWith(`${chain}_fluid_`) && !f.includes('dex'))
+      .sort()
+      .reverse();
+    if (files.length === 0) return meta;
+    const raw = JSON.parse(fs.readFileSync(path.join(rawDir, files[0])));
+    const markets = (Array.isArray(raw) ? raw : raw.markets || []);
+    for (const m of markets) {
+      if (!m.raw || !m.raw.vaultAddress) continue;
+      meta.set(m.raw.vaultAddress.toLowerCase(), {
+        collateral: { address: m.collateral.address, symbol: m.collateral.symbol, decimals: m.collateral.decimals },
+        loan: { address: m.loan.address, symbol: m.loan.symbol, decimals: m.loan.decimals },
+        vaultId: m.raw.vaultId,
+      });
+    }
+  } catch {
+    // No snapshot available
+  }
+  return meta;
 }
 
 // ─── Main ─────────────────────────────────────────────────────
@@ -179,6 +287,9 @@ async function checkChain(chain) {
   const provider = new ethers.JsonRpcProvider(rpcUrl);
   const tokens = TOKENS[chain] || [];
   const morphoMarkets = loadMorphoMarkets(chain);
+  const compoundV3Comets = loadCompoundV3Comets(chain);
+  const eulerVaults = filterEulerVaultsByTokens(loadEulerVaults(chain), chain);
+  const fluidVaultMeta = loadFluidVaults(chain);
   const aaveAP = AAVE_ADDRESSES_PROVIDERS[chain];
 
   const mc3 = new ethers.Contract(MULTICALL3, mc3Iface, provider);
@@ -261,6 +372,38 @@ async function checkChain(chain) {
     callMeta.push({ type: 'morphoMarket', marketId: m.marketId });
   }
 
+  // CompoundV3 positions
+  for (const comet of compoundV3Comets) {
+    calls.push({ target: comet.cometAddress, allowFailure: true, callData: cometIface.encodeFunctionData('borrowBalanceOf', [walletAddress]) });
+    callMeta.push({ type: 'compV3Borrow', cometAddress: comet.cometAddress, baseSymbol: comet.baseToken.symbol, baseDecimals: comet.baseToken.decimals });
+    for (const coll of comet.collaterals) {
+      calls.push({ target: comet.cometAddress, allowFailure: true, callData: cometIface.encodeFunctionData('userCollateral', [walletAddress, coll.address]) });
+      callMeta.push({ type: 'compV3Coll', cometAddress: comet.cometAddress, symbol: coll.symbol, decimals: coll.decimals });
+    }
+  }
+
+  // Euler V2 positions
+  const seenCollVaults = new Set();
+  const seenBorrowVaults = new Set();
+  for (const vault of eulerVaults) {
+    if (!seenCollVaults.has(vault.collateralVault)) {
+      seenCollVaults.add(vault.collateralVault);
+      calls.push({ target: vault.collateralVault, allowFailure: true, callData: evaultIface.encodeFunctionData('balanceOf', [walletAddress]) });
+      callMeta.push({ type: 'eulerColl', collateralVault: vault.collateralVault, symbol: vault.collateral.symbol, decimals: vault.collateral.decimals });
+      calls.push({ target: vault.collateralVault, allowFailure: true, callData: evaultIface.encodeFunctionData('convertToAssets', [ethers.parseEther('1')]) });
+      callMeta.push({ type: 'eulerShareRatio', collateralVault: vault.collateralVault });
+    }
+    if (!seenBorrowVaults.has(vault.borrowVault)) {
+      seenBorrowVaults.add(vault.borrowVault);
+      calls.push({ target: vault.borrowVault, allowFailure: true, callData: evaultIface.encodeFunctionData('debtOf', [walletAddress]) });
+      callMeta.push({ type: 'eulerDebt', borrowVault: vault.borrowVault, symbol: vault.loan.symbol, decimals: vault.loan.decimals });
+    }
+  }
+
+  // Fluid positions
+  calls.push({ target: FLUID_POSITIONS_RESOLVER_ADDRESS, allowFailure: true, callData: fluidPosIface.encodeFunctionData('getPositionsForAddress', [walletAddress]) });
+  callMeta.push({ type: 'fluidPositions' });
+
   const results = await mc3.aggregate3(calls);
 
   // ── Decode results ──
@@ -269,6 +412,12 @@ async function checkChain(chain) {
   const aavePositions = [];
   const aaveDecimalsMap = new Map(); // address -> decimals
   const morphoPositions = new Map();
+  const compV3BorrowMap = new Map(); // cometAddress -> { borrow, baseSymbol, baseDecimals }
+  const compV3CollMap = new Map();   // cometAddress -> [{ symbol, decimals, balance }]
+  const eulerCollMap = new Map();    // collateralVault -> { shares, symbol, decimals }
+  const eulerShareRatioMap = new Map(); // collateralVault -> shareRatio (BigInt)
+  const eulerDebtMap = new Map();    // borrowVault -> { debt, symbol, decimals }
+  let fluidPositionsRaw = null;
 
   // Known decimals from our token list
   const knownDecimals = new Map();
@@ -308,6 +457,27 @@ async function checkChain(chain) {
         const decoded = morphoIface.decodeFunctionResult('market', returnData);
         if (!morphoPositions.has(meta.marketId)) morphoPositions.set(meta.marketId, {});
         morphoPositions.get(meta.marketId).market = decoded;
+      } else if (meta.type === 'compV3Borrow') {
+        const borrow = cometIface.decodeFunctionResult('borrowBalanceOf', returnData)[0];
+        compV3BorrowMap.set(meta.cometAddress, { borrow, baseSymbol: meta.baseSymbol, baseDecimals: meta.baseDecimals });
+      } else if (meta.type === 'compV3Coll') {
+        const decoded = cometIface.decodeFunctionResult('userCollateral', returnData);
+        const balance = BigInt(decoded[0]);
+        if (balance > 0n) {
+          if (!compV3CollMap.has(meta.cometAddress)) compV3CollMap.set(meta.cometAddress, []);
+          compV3CollMap.get(meta.cometAddress).push({ symbol: meta.symbol, decimals: meta.decimals, balance });
+        }
+      } else if (meta.type === 'eulerColl') {
+        const shares = evaultIface.decodeFunctionResult('balanceOf', returnData)[0];
+        eulerCollMap.set(meta.collateralVault, { shares: BigInt(shares), symbol: meta.symbol, decimals: meta.decimals });
+      } else if (meta.type === 'eulerShareRatio') {
+        const ratio = evaultIface.decodeFunctionResult('convertToAssets', returnData)[0];
+        eulerShareRatioMap.set(meta.collateralVault, BigInt(ratio));
+      } else if (meta.type === 'eulerDebt') {
+        const debt = evaultIface.decodeFunctionResult('debtOf', returnData)[0];
+        eulerDebtMap.set(meta.borrowVault, { debt: BigInt(debt), symbol: meta.symbol, decimals: meta.decimals });
+      } else if (meta.type === 'fluidPositions') {
+        fluidPositionsRaw = fluidPosIface.decodeFunctionResult('getPositionsForAddress', returnData)[0];
       }
     } catch {
       // Decode failure — skip
@@ -385,6 +555,103 @@ async function checkChain(chain) {
     }
   } else {
     console.log(`\n  Morpho Blue: no positions (checked ${morphoMarkets.length} markets)`);
+  }
+
+  // CompoundV3 positions
+  const activeCompV3 = [];
+  for (const [cometAddr, borrowInfo] of compV3BorrowMap) {
+    const collaterals = compV3CollMap.get(cometAddr) || [];
+    if (borrowInfo.borrow > 0n || collaterals.length > 0) {
+      activeCompV3.push({ cometAddress: cometAddr, ...borrowInfo, collaterals });
+    }
+  }
+  if (activeCompV3.length > 0) {
+    console.log(`\n  CompoundV3 Positions (${compoundV3Comets.length} comets scanned)`);
+    console.log('  ' + '─'.repeat(55));
+    for (const pos of activeCompV3) {
+      const collStr = pos.collaterals.map(c => `${fmt(c.balance, c.decimals)} ${c.symbol}`).join(', ');
+      const borrowStr = pos.borrow > 0n ? `${fmt(pos.borrow, pos.baseDecimals)} ${pos.baseSymbol}` : 'none';
+      console.log(`  Comet ${pos.baseSymbol.padEnd(6)} Coll: ${collStr.padEnd(30)} Borrow: ${borrowStr}`);
+    }
+  } else {
+    console.log(`\n  CompoundV3: no positions (checked ${compoundV3Comets.length} comets)`);
+  }
+
+  // Euler V2 positions
+  const activeEuler = [];
+  const seenEulerPairs = new Set();
+  for (const vault of eulerVaults) {
+    const pairKey = `${vault.borrowVault}:${vault.collateralVault}`;
+    if (seenEulerPairs.has(pairKey)) continue;
+    seenEulerPairs.add(pairKey);
+
+    const collInfo = eulerCollMap.get(vault.collateralVault);
+    const debtInfo = eulerDebtMap.get(vault.borrowVault);
+    const shares = collInfo ? collInfo.shares : 0n;
+    const debt = debtInfo ? debtInfo.debt : 0n;
+
+    const shareRatio = eulerShareRatioMap.get(vault.collateralVault);
+    const collateral = (shares > 0n && shareRatio != null) ? (shares * shareRatio) / (10n ** 18n) : 0n;
+
+    if (collateral > 0n || debt > 0n) {
+      activeEuler.push({
+        collSymbol: vault.collateral.symbol,
+        collDecimals: vault.collateral.decimals,
+        loanSymbol: vault.loan.symbol,
+        loanDecimals: vault.loan.decimals,
+        collateral,
+        debt,
+      });
+    }
+  }
+
+  if (activeEuler.length > 0) {
+    console.log(`\n  Euler V2 Positions (${eulerVaults.length} vaults scanned)`);
+    console.log('  ' + '─'.repeat(55));
+    console.log(`  ${'Market'.padEnd(22)} ${'Collateral'.padStart(18)} ${'Debt'.padStart(18)}`);
+    for (const pos of activeEuler) {
+      const label = `${pos.collSymbol}/${pos.loanSymbol}`;
+      console.log(`  ${label.padEnd(22)} ${fmt(pos.collateral, pos.collDecimals).padStart(18)} ${fmt(pos.debt, pos.loanDecimals).padStart(18)}`);
+    }
+  } else {
+    console.log(`\n  Euler V2: no positions (checked ${eulerVaults.length} vaults)`);
+  }
+
+  // Fluid positions
+  const activeFluid = [];
+  if (fluidPositionsRaw != null) {
+    try {
+      for (const pos of fluidPositionsRaw) {
+        const vaultAddr = pos[1];
+        const supply = BigInt(pos[2]);
+        const borrow = BigInt(pos[3]);
+        if (supply === 0n && borrow === 0n) continue;
+        const meta = fluidVaultMeta.get(vaultAddr.toLowerCase());
+        activeFluid.push({
+          vaultId: meta ? meta.vaultId : 0,
+          collSymbol: meta ? meta.collateral.symbol : 'unknown',
+          collDecimals: meta ? meta.collateral.decimals : 18,
+          loanSymbol: meta ? meta.loan.symbol : 'unknown',
+          loanDecimals: meta ? meta.loan.decimals : 18,
+          supply,
+          borrow,
+        });
+      }
+    } catch {
+      // PositionsResolver may return unexpected data for T4 vaults
+    }
+  }
+
+  if (activeFluid.length > 0) {
+    console.log(`\n  Fluid Positions`);
+    console.log('  ' + '─'.repeat(55));
+    console.log(`  ${'Vault'.padEnd(22)} ${'Supply'.padStart(18)} ${'Borrow'.padStart(18)}`);
+    for (const pos of activeFluid) {
+      const label = `#${pos.vaultId} ${pos.collSymbol}/${pos.loanSymbol}`;
+      console.log(`  ${label.padEnd(22)} ${fmt(pos.supply, pos.collDecimals).padStart(18)} ${fmt(pos.borrow, pos.loanDecimals).padStart(18)}`);
+    }
+  } else {
+    console.log(`\n  Fluid: no positions`);
   }
 
   console.log('');

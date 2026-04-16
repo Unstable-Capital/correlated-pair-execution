@@ -443,6 +443,23 @@ async function main() {
         pos => (pos.collateral > 0n || pos.supplyShares > 0n) && pos.borrowShares === 0n
       );
 
+      const hasCompV3Supply = (result.compoundV3Positions || []).some(
+        pos => pos.collaterals.length > 0 && pos.borrow === 0n
+      );
+      const hasEulerSupply = (result.eulerPositions || []).some(
+        pos => pos.collateral > 0n && pos.debt === 0n
+      );
+      const hasFluidSupply = (result.fluidPositions || []).some(
+        pos => pos.supply > 0n && pos.borrow === 0n
+      );
+
+      if (!hasAaveSupply && !hasMorphoSupply && !hasCompV3Supply && !hasEulerSupply && !hasFluidSupply) continue;
+
+      if (hasCompV3Supply || hasEulerSupply || hasFluidSupply) {
+        const protos = [hasCompV3Supply && 'CompoundV3', hasEulerSupply && 'Euler', hasFluidSupply && 'Fluid'].filter(Boolean);
+        console.log(`  Wallet ${w.index}: detected supply on ${protos.join(', ')} — withdrawal not yet implemented, skipping`);
+      }
+
       if (!hasAaveSupply && !hasMorphoSupply) continue;
 
       console.log(`  Withdrawing supply positions for wallet ${w.index}...`);
