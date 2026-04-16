@@ -16,6 +16,7 @@ import { getFlashLoanExecutorAddress } from '../../config/urls.js';
 import { address } from '../../config/addresses.js';
 import { preApproveFlashLoan } from '../../leverage/flashLoan/index.js';
 import { flashLoanDeleverage } from '../../leverage/flashLoanLeverage.js';
+import { aaveRepay, aaveWithdraw } from '../../leverage/aave.js';
 import { fetchPosition } from '../../services/utils.js';
 import { aavePoolProxyImplAbi } from '../../config/index.js';
 import { blueAbi } from '@morpho-org/blue-sdk-viem';
@@ -128,6 +129,56 @@ export async function unwindLeveragedPositions({ chain, wallet, token0, token1, 
           signer: wallet,
         });
 
+        // Try direct repay for Aave if wallet has enough of the borrow token
+        const debtSlot = collateralSlot === 'token0' ? 'token1' : 'token0';
+        const provPos = _prov.readPosition();
+        const debtWei = BigInt(provPos[debtSlot].debtWei || '0');
+
+        if (debtWei > 0n && _prov.protocol === 'aave') {
+          const walletPos = tokenService.readPosition({ userAddress: wallet.address });
+          const walletWei = BigInt(walletPos[debtSlot].walletWei || '0');
+
+          if (walletWei >= debtWei) {
+            const debtTokenContract = tokenService.getContract(debtSlot);
+            const collTokenContract = tokenService.getContract(collateralSlot);
+            const pool = _prov.contracts.pool;
+            const debtSymbol = tokenService.get(debtSlot).symbol;
+            const collSymbol = tokenService.get(collateralSlot).symbol;
+            const debtDecimals = tokenService.get(debtSlot).decimals;
+            const collDecimals = tokenService.get(collateralSlot).decimals;
+
+            console.log(`${label} Attempting direct repay: wallet has enough ${debtSymbol} to cover debt`);
+
+            await aaveRepay({
+              signingRepayTokenContract: debtTokenContract,
+              signingAavePool: pool,
+              amount: 'max',
+              assetDecimals: debtDecimals,
+              priceUsd: 0,
+              tokenSymbol: debtSymbol,
+              approve: true,
+              estimateGas: false,
+            });
+            console.log(`${label} Direct repay confirmed for ${debtSymbol}`);
+
+            await aaveWithdraw({
+              withdrawTokenContract: collTokenContract,
+              signingAavePool: pool,
+              amount: 'max',
+              assetDecimals: collDecimals,
+              priceUsd: 0,
+              tokenSymbol: collSymbol,
+              estimateGas: false,
+            });
+            console.log(`${label} Direct withdraw confirmed for ${collSymbol}`);
+
+            unwoundCount++;
+            console.log(`${label} Successfully unwound collateralSlot=${collateralSlot} via direct repay`);
+            continue;
+          }
+        }
+
+        // Fall through to flash loan deleverage
         await flashLoanDeleverage({
           collateralSlot,
           tokenService,
@@ -135,10 +186,8 @@ export async function unwindLeveragedPositions({ chain, wallet, token0, token1, 
           signingWallet: wallet,
           chain,
           flashLoanExecutorAddress: flashLoanExecutorAddr,
-          // Preparation context: no live signal
           signalPrice: 0,
           signal: 'PREPARE_WALLET',
-          // Conservative slippage defaults
           slippageMethod: 'fixed',
           meanPrice: null,
           executionSignalBpsDiff: null,
