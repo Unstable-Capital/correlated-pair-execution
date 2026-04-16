@@ -357,13 +357,36 @@ export class FluidLendingProvider extends BaseProvider {
     const token1CollateralWei = token0IsCollateral ? "0" : totalSupplyWei.toString();
     const token1DebtWei = token0IsCollateral ? totalBorrowWei.toString() : "0";
 
-    // USD prices default to "0" — enriched by downstream position aggregation
+    // Derive estimated USD prices from Fluid vault oracle.
+    // oraclePriceOperate gives collateral/debt ratio at scaled precision.
+    // Scale = 10^(27 + borrowDecimals - supplyDecimals) per Fluid convention.
+    // This provides USD estimates for Fluid-only tokens where no other protocol
+    // oracle is available. For tokens also on Aave/Morpho, those protocols'
+    // absolute USD prices override this estimate in buildAggregatedPosition.
+    let collateralUsdPrice = "0";
+    let debtUsdPrice = "0";
+
+    const oracleNum = Number(oraclePriceOperate);
+    if (Number.isFinite(oracleNum) && oracleNum > 0) {
+      const scalePower = 27 + this.borrowDecimals - this.supplyDecimals;
+      const scale = 10 ** scalePower;
+      if (scale > 0) {
+        const collateralInDebt = oracleNum / scale;
+        // Collateral price in debt-token terms (≈ USD for stablecoin debt tokens)
+        collateralUsdPrice = collateralInDebt.toString();
+        debtUsdPrice = "1";
+      }
+    }
+
+    const token0UsdPrice = token0IsCollateral ? collateralUsdPrice : debtUsdPrice;
+    const token1UsdPrice = token0IsCollateral ? debtUsdPrice : collateralUsdPrice;
+
     const token0Net = Number(token0Collateral) - Number(token0Debt);
     const token1Net = Number(token1Collateral) - Number(token1Debt);
 
     return {
       token0: {
-        usdPrice: "0",
+        usdPrice: token0UsdPrice,
         collateral: token0Collateral,
         debt: token0Debt,
         asset: "0",
@@ -374,7 +397,7 @@ export class FluidLendingProvider extends BaseProvider {
         assetWei: "0",
       },
       token1: {
-        usdPrice: "0",
+        usdPrice: token1UsdPrice,
         collateral: token1Collateral,
         debt: token1Debt,
         asset: "0",
