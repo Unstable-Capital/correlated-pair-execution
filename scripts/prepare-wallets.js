@@ -327,21 +327,31 @@ async function main() {
           console.log(`  [DRY RUN] Would unwind ${pair.token0.slice(0, 10)}/${pair.token1.slice(0, 10)}`);
           continue;
         }
-        try {
-          const res = await unwindLeveragedPositions({
-            chain,
-            wallet: w.signer,
-            token0: pair.token0,
-            token1: pair.token1,
-            walletIndex: w.index,
-          });
-          if (res.unwound) {
-            console.log(`    ✓ Unwound ${pair.token0.slice(0, 10)}/${pair.token1.slice(0, 10)}`);
-          } else {
-            console.log(`    ○ No leverage found for ${pair.token0.slice(0, 10)}/${pair.token1.slice(0, 10)}`);
+        // Retry up to 3 times — flash loan swaps can go stale between quote and execution
+        let unwound = false;
+        for (let attempt = 1; attempt <= 3 && !unwound; attempt++) {
+          try {
+            const res = await unwindLeveragedPositions({
+              chain,
+              wallet: w.signer,
+              token0: pair.token0,
+              token1: pair.token1,
+              walletIndex: w.index,
+            });
+            if (res.unwound) {
+              console.log(`    ✓ Unwound ${pair.token0.slice(0, 10)}/${pair.token1.slice(0, 10)}`);
+              unwound = true;
+            } else {
+              console.log(`    ○ No leverage found for ${pair.token0.slice(0, 10)}/${pair.token1.slice(0, 10)}`);
+              break; // no position to unwind, no need to retry
+            }
+          } catch (err) {
+            if (attempt < 3) {
+              console.warn(`    ⚠ Unwind attempt ${attempt}/3 failed: ${err.message.slice(0, 80)}, retrying...`);
+            } else {
+              console.error(`    ✗ Unwind failed after 3 attempts: ${err.message}`);
+            }
           }
-        } catch (err) {
-          console.error(`    ✗ Unwind failed: ${err.message}`);
         }
       }
     }
