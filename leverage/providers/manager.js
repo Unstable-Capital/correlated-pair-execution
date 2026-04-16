@@ -1031,7 +1031,8 @@ export class LendingProviderManager extends ILendingProviderManager {
       }
 
       if (!candidates.length) {
-        throw new Error("[Earning] No candidates found for " + tokenKey);
+        console.warn(`[Earning] No candidates found for ${tokenKey} — earning will be unavailable for this token`);
+        continue;
       }
 
       candidates.forEach((c) => {
