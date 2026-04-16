@@ -424,8 +424,11 @@ export class FluidLendingProvider extends BaseProvider {
    */
   hasCachedPosition() {
     const keys = this._cacheKeys();
-    const hasPositionData = this.cache.isValid(keys.positions) || this.cache.isValid(keys.executorPositions);
-    return hasPositionData && this.cache.isValid(keys.vaultData);
+    // Only require vault data — readPosition() handles missing position arrays
+    // gracefully (returns zeros). This allows the USD price fallback in
+    // readAggregatedPosition() to collect oracle-derived prices even when
+    // the PositionsResolver fails (e.g., for T4 vaults returning 0x).
+    return this.cache.isValid(keys.vaultData);
   }
 
   /**
