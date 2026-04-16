@@ -55,7 +55,7 @@ async function buildProvidersList({
       safetyMarginPercent,
       roundingMarginPercent,
       targetNumTrades,
-    }),
+    }).catch(err => { console.warn(`[Aave] Provider creation failed: ${err.message}`); return null; }),
     createMorphoLendingProviders({
       chain,
       tokenService,
@@ -95,7 +95,9 @@ async function buildProvidersList({
   ]);
 
   // Register all providers
-  providerMap[aaveProvider.id] = aaveProvider;
+  if (aaveProvider) {
+    providerMap[aaveProvider.id] = aaveProvider;
+  }
   for (const provider of morphoProviders) {
     providerMap[provider.id] = provider;
   }

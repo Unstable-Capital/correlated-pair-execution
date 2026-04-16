@@ -43,3 +43,4 @@ autodolist-results/
 
 # Keep one-off test command files (otherwise caught by *.json)
 !config/wsteth_rseth_test_commands.json
+!config/new_pairs_test_commands.json

@@ -539,8 +539,8 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
         console.log(`${pairPrefix} [Main] borrowDirection=${dir} — ${missing} borrow signals will be suppressed`);
       }
     } catch (error) {
-      console.error('[Main] Failed to initialize lending providers:', error);
-      process.exit(1);
+      console.error(`${pairPrefix} [Main] Failed to initialize lending providers:`, error);
+      throw error;
     }
 
     try {
@@ -632,8 +632,7 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
         for (const { slot, address: tokenAddress } of tokensToCheck) {
           const tradingLtv = tradingLtvs[slot];
           if (!tradingLtv) {
-            console.error(`[Main] No trading LTV for ${slot} but flashLoan=${cfg.flashLoan} includes it — flashLoan must match borrowDirection`);
-            process.exit(1);
+            throw new Error(`No trading LTV for ${slot} but flashLoan=${cfg.flashLoan} includes it — flashLoan must match borrowDirection`);
           }
 
           const maxLeverage = 1 / (1 - tradingLtv);
@@ -643,12 +642,10 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
 
           // Validate price data exists
           if (tokenPos?.usdPrice == null) {
-            console.error(`[Main] Missing USD price for ${slot}, cannot check flash loan liquidity`);
-            process.exit(1);
+            throw new Error(`Missing USD price for ${slot}, cannot check flash loan liquidity`);
           }
           if (otherPos?.usdPrice == null) {
-            console.error(`[Main] Missing USD price for ${otherSlot}, cannot check flash loan liquidity`);
-            process.exit(1);
+            throw new Error(`Missing USD price for ${otherSlot}, cannot check flash loan liquidity`);
           }
 
           // Calculate net USD value
