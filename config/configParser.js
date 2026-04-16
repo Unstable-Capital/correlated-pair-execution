@@ -183,6 +183,33 @@ function enforceSlippageParams(config, i) {
 }
 
 /**
+ * Enforce flashLoan/borrowDirection compatibility for pair i.
+ * When borrowDirection is directional (token0 or token1), flashLoan=both is auto-corrected
+ * to match borrowDirection. flashLoan=<opposite token> is a hard error.
+ */
+export function enforceFlashLoanBorrowDirection(config, i) {
+  const borrowDir = config.borrowDirection[i];
+  const flashLoan = config.flashLoan[i];
+
+  // No conflict when borrowDirection allows both directions
+  if (borrowDir === 'both') return;
+
+  // No conflict when flashLoan is 'none' or already matches borrowDirection
+  if (flashLoan === 'none' || flashLoan === borrowDir) return;
+
+  // flashLoan='both' with directional borrowDirection → auto-correct to borrowDirection
+  if (flashLoan === 'both') {
+    console.warn(`[Config] Warning: flashLoan=both is incompatible with borrowDirection=${borrowDir} for pair ${i} — auto-correcting to flashLoan=${borrowDir}`);
+    config.flashLoan[i] = borrowDir;
+    return;
+  }
+
+  // flashLoan=<opposite token> with directional borrowDirection → error
+  console.error(`Error: flashLoan=${flashLoan} is incompatible with borrowDirection=${borrowDir} for pair ${i} — flashLoan must be '${borrowDir}' or 'none' when borrowDirection=${borrowDir}`);
+  process.exit(1);
+}
+
+/**
  * Enforce mode parameter rules for pair i.
  * dataCollection: requires dcBpsValues, dcOutputFile; forces thresholdMethod=bps, strategyType=blockLastPrice.
  * trade: warns if dc* fields are set.
@@ -1106,6 +1133,7 @@ Examples:
     enforceStrategyParams(config, i);
     enforceThresholdParams(config, i);
     enforceSlippageParams(config, i);
+    enforceFlashLoanBorrowDirection(config, i);
   }
 
   // Enforce rolling rate limiter identical across pairs

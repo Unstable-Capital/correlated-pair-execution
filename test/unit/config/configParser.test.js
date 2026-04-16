@@ -10,9 +10,11 @@ import {
   REQUIRED_KEYS,
   ALL_CONFIG_KEYS,
   VALID_FLASH_LOAN_OPTIONS,
+  VALID_BORROW_DIRECTION_OPTIONS,
   VALID_SLIPPAGE_METHODS,
   VALID_STRATEGY_TYPES,
   configToCsv,
+  enforceFlashLoanBorrowDirection,
 } from '../../../config/configParser.js';
 
 // Test helper
@@ -251,6 +253,55 @@ if (test('configToCsv handles multiple pairs with different values', () => {
   assert.strictEqual(row2[0], 'arbitrum');
   assert.strictEqual(row1[8], '0');
   assert.strictEqual(row2[8], '1');
+})) passed++; else failed++;
+
+// ========== enforceFlashLoanBorrowDirection Tests ==========
+console.log('\n--- enforceFlashLoanBorrowDirection Tests ---');
+
+if (test('VALID_BORROW_DIRECTION_OPTIONS has correct values', () => {
+  assert.deepStrictEqual(VALID_BORROW_DIRECTION_OPTIONS, ['token0', 'token1', 'both']);
+})) passed++; else failed++;
+
+if (test('borrowDirection=both, flashLoan=both → no change', () => {
+  const config = { borrowDirection: ['both'], flashLoan: ['both'] };
+  enforceFlashLoanBorrowDirection(config, 0);
+  assert.strictEqual(config.flashLoan[0], 'both');
+})) passed++; else failed++;
+
+if (test('borrowDirection=token0, flashLoan=both → auto-corrects to token0', () => {
+  const config = { borrowDirection: ['token0'], flashLoan: ['both'] };
+  enforceFlashLoanBorrowDirection(config, 0);
+  assert.strictEqual(config.flashLoan[0], 'token0');
+})) passed++; else failed++;
+
+if (test('borrowDirection=token1, flashLoan=both → auto-corrects to token1', () => {
+  const config = { borrowDirection: ['token1'], flashLoan: ['both'] };
+  enforceFlashLoanBorrowDirection(config, 0);
+  assert.strictEqual(config.flashLoan[0], 'token1');
+})) passed++; else failed++;
+
+if (test('borrowDirection=token0, flashLoan=token0 → no change', () => {
+  const config = { borrowDirection: ['token0'], flashLoan: ['token0'] };
+  enforceFlashLoanBorrowDirection(config, 0);
+  assert.strictEqual(config.flashLoan[0], 'token0');
+})) passed++; else failed++;
+
+if (test('borrowDirection=token0, flashLoan=none → no change', () => {
+  const config = { borrowDirection: ['token0'], flashLoan: ['none'] };
+  enforceFlashLoanBorrowDirection(config, 0);
+  assert.strictEqual(config.flashLoan[0], 'none');
+})) passed++; else failed++;
+
+if (test('borrowDirection=token1, flashLoan=token1 → no change', () => {
+  const config = { borrowDirection: ['token1'], flashLoan: ['token1'] };
+  enforceFlashLoanBorrowDirection(config, 0);
+  assert.strictEqual(config.flashLoan[0], 'token1');
+})) passed++; else failed++;
+
+if (test('borrowDirection=token1, flashLoan=none → no change', () => {
+  const config = { borrowDirection: ['token1'], flashLoan: ['none'] };
+  enforceFlashLoanBorrowDirection(config, 0);
+  assert.strictEqual(config.flashLoan[0], 'none');
 })) passed++; else failed++;
 
 // ========== Round-trip Consistency Tests ==========
