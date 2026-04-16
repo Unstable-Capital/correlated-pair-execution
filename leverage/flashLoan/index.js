@@ -224,19 +224,26 @@ export async function preApproveFlashLoan({
     retry(() => aavePool.getReserveData(token1Address), { label: '[FlashLoan Pre-Approval] token1 reserveData' }),
   ]);
 
-  // Create contracts for variable debt tokens (for credit delegation)
-  const variableDebtToken0 = new ethers.Contract(token0Reserve.variableDebtTokenAddress, VARIABLE_DEBT_TOKEN_ABI, wallet);
-  const variableDebtToken1 = new ethers.Contract(token1Reserve.variableDebtTokenAddress, VARIABLE_DEBT_TOKEN_ABI, wallet);
+  // Check if tokens have valid Aave reserves (non-Aave tokens return ZeroAddress)
+  const token0HasAave = token0Reserve.variableDebtTokenAddress !== ethers.ZeroAddress;
+  const token1HasAave = token1Reserve.variableDebtTokenAddress !== ethers.ZeroAddress;
 
-  // Create contracts for aTokens (for deleverage)
-  const aToken0 = new ethers.Contract(token0Reserve.aTokenAddress, ERC20_ABI, wallet);
-  const aToken1 = new ethers.Contract(token1Reserve.aTokenAddress, ERC20_ABI, wallet);
+  if (!token0HasAave) console.log(`[FlashLoan Pre-Approval] token0 not on Aave, skipping Aave-specific approvals`);
+  if (!token1HasAave) console.log(`[FlashLoan Pre-Approval] token1 not on Aave, skipping Aave-specific approvals`);
 
-  // Create or use provided token contracts (for contribution)
+  // Create contracts for variable debt tokens (for credit delegation) — only if token is on Aave
+  const variableDebtToken0 = token0HasAave ? new ethers.Contract(token0Reserve.variableDebtTokenAddress, VARIABLE_DEBT_TOKEN_ABI, wallet) : null;
+  const variableDebtToken1 = token1HasAave ? new ethers.Contract(token1Reserve.variableDebtTokenAddress, VARIABLE_DEBT_TOKEN_ABI, wallet) : null;
+
+  // Create contracts for aTokens (for deleverage) — only if token is on Aave
+  const aToken0 = token0HasAave ? new ethers.Contract(token0Reserve.aTokenAddress, ERC20_ABI, wallet) : null;
+  const aToken1 = token1HasAave ? new ethers.Contract(token1Reserve.aTokenAddress, ERC20_ABI, wallet) : null;
+
+  // Create or use provided token contracts (for contribution — always needed)
   const token0 = tokenContracts?.token0 || new ethers.Contract(token0Address, ERC20_ABI, wallet);
   const token1 = tokenContracts?.token1 || new ethers.Contract(token1Address, ERC20_ABI, wallet);
 
-  // Fetch all current allowances in parallel
+  // Fetch all current allowances in parallel (skip Aave-specific checks for non-Aave tokens)
   const [
     creditDelegation0,
     creditDelegation1,
@@ -245,16 +252,16 @@ export async function preApproveFlashLoan({
     aTokenAllowance0,
     aTokenAllowance1,
   ] = await Promise.all([
-    retry(() => variableDebtToken0.borrowAllowance(wallet.address, executorAddress), { label: '[FlashLoan Pre-Approval] creditDelegation0' }),
-    retry(() => variableDebtToken1.borrowAllowance(wallet.address, executorAddress), { label: '[FlashLoan Pre-Approval] creditDelegation1' }),
+    token0HasAave ? retry(() => variableDebtToken0.borrowAllowance(wallet.address, executorAddress), { label: '[FlashLoan Pre-Approval] creditDelegation0' }) : 0n,
+    token1HasAave ? retry(() => variableDebtToken1.borrowAllowance(wallet.address, executorAddress), { label: '[FlashLoan Pre-Approval] creditDelegation1' }) : 0n,
     retry(() => token0.allowance(wallet.address, executorAddress), { label: '[FlashLoan Pre-Approval] tokenAllowance0' }),
     retry(() => token1.allowance(wallet.address, executorAddress), { label: '[FlashLoan Pre-Approval] tokenAllowance1' }),
-    retry(() => aToken0.allowance(wallet.address, executorAddress), { label: '[FlashLoan Pre-Approval] aTokenAllowance0' }),
-    retry(() => aToken1.allowance(wallet.address, executorAddress), { label: '[FlashLoan Pre-Approval] aTokenAllowance1' }),
+    token0HasAave ? retry(() => aToken0.allowance(wallet.address, executorAddress), { label: '[FlashLoan Pre-Approval] aTokenAllowance0' }) : MAX_UINT,
+    token1HasAave ? retry(() => aToken1.allowance(wallet.address, executorAddress), { label: '[FlashLoan Pre-Approval] aTokenAllowance1' }) : MAX_UINT,
   ]);
 
   // Pre-approve credit delegation for token0 (for leverage borrow-on-behalf)
-  if (creditDelegation0 <= HALF_MAX) {
+  if (token0HasAave && creditDelegation0 <= HALF_MAX) {
     console.log(`[FlashLoan Pre-Approval] Approving credit delegation for token0...`);
     const tx = await variableDebtToken0.approveDelegation(executorAddress, MAX_UINT);
     await tx.wait();
@@ -262,14 +269,14 @@ export async function preApproveFlashLoan({
   }
 
   // Pre-approve credit delegation for token1 (for leverage borrow-on-behalf)
-  if (creditDelegation1 <= HALF_MAX) {
+  if (token1HasAave && creditDelegation1 <= HALF_MAX) {
     console.log(`[FlashLoan Pre-Approval] Approving credit delegation for token1...`);
     const tx = await variableDebtToken1.approveDelegation(executorAddress, MAX_UINT);
     await tx.wait();
     console.log(`[FlashLoan Pre-Approval] Credit delegation token1 approved`);
   }
 
-  // Pre-approve token0 to executor (for contribution pulling)
+  // Pre-approve token0 to executor (for contribution pulling — always needed)
   if (tokenAllowance0 <= HALF_MAX) {
     console.log(`[FlashLoan Pre-Approval] Approving token0 to executor...`);
     const tx = await token0.approve(executorAddress, MAX_UINT);
@@ -277,7 +284,7 @@ export async function preApproveFlashLoan({
     console.log(`[FlashLoan Pre-Approval] Token0 approved`);
   }
 
-  // Pre-approve token1 to executor (for contribution pulling)
+  // Pre-approve token1 to executor (for contribution pulling — always needed)
   if (tokenAllowance1 <= HALF_MAX) {
     console.log(`[FlashLoan Pre-Approval] Approving token1 to executor...`);
     const tx = await token1.approve(executorAddress, MAX_UINT);
@@ -286,7 +293,7 @@ export async function preApproveFlashLoan({
   }
 
   // Pre-approve aToken0 to executor (for deleverage collateral withdrawal)
-  if (aTokenAllowance0 <= HALF_MAX) {
+  if (token0HasAave && aTokenAllowance0 <= HALF_MAX) {
     console.log(`[FlashLoan Pre-Approval] Approving aToken0 to executor...`);
     const tx = await aToken0.approve(executorAddress, MAX_UINT);
     await tx.wait();
@@ -294,7 +301,7 @@ export async function preApproveFlashLoan({
   }
 
   // Pre-approve aToken1 to executor (for deleverage collateral withdrawal)
-  if (aTokenAllowance1 <= HALF_MAX) {
+  if (token1HasAave && aTokenAllowance1 <= HALF_MAX) {
     console.log(`[FlashLoan Pre-Approval] Approving aToken1 to executor...`);
     const tx = await aToken1.approve(executorAddress, MAX_UINT);
     await tx.wait();

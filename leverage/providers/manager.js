@@ -146,6 +146,19 @@ export class LendingProviderManager extends ILendingProviderManager {
     this._flashLoanCache = new PositionCache();
   }
 
+  /**
+   * Propagate executor address to all Fluid providers.
+   * Called once from pairInitializer after FlashLoanExecutor is set up.
+   * @param {string} addr - Executor contract address
+   */
+  setExecutorAddress(addr) {
+    for (const provider of Object.values(this.providerMap)) {
+      if (provider.protocol === 'fluid' && typeof provider.setExecutorAddress === 'function') {
+        provider.setExecutorAddress(addr);
+      }
+    }
+  }
+
   get nonZeroMarketIds() {
     return this._nonZeroMarketIds;
   }
@@ -805,7 +818,7 @@ export class LendingProviderManager extends ILendingProviderManager {
 
       // Protocols with deployed+tested FlashLoanExecutor Solidity support.
       // Remove from this gate after deploying the updated contract and running fork tests.
-      const EXECUTABLE_PROTOCOLS = new Set(['aave', 'morpho', 'compoundV3', 'euler']);
+      const EXECUTABLE_PROTOCOLS = new Set(['aave', 'morpho', 'compoundV3', 'euler', 'fluid']);
 
       for (const provider of Object.values(this.providerMap)) {
         if (provider.marketType === 'earning') {

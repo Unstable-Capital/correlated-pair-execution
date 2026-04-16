@@ -187,6 +187,7 @@ export class FluidLendingProvider extends BaseProvider {
     this.tokenService = tokenService;
     this.tokenData = tokenData ?? {};
     this.nftId = 0; // Set during parseAndCacheResults when position is found
+    this.executorAddress = null; // Set via setExecutorAddress() after executor is known
     this.decimals = Object.freeze({
       token0: decimals?.token0 ?? 18,
       token1: decimals?.token1 ?? 18,
@@ -195,10 +196,23 @@ export class FluidLendingProvider extends BaseProvider {
 
   // ========== Cache Support ==========
 
+  /**
+   * Set the executor address for querying executor-owned NFT positions.
+   * Called after FlashLoanExecutor is initialized in pairInitializer.
+   * @param {string} addr - Executor contract address
+   */
+  setExecutorAddress(addr) {
+    this.executorAddress = addr;
+    console.log(`[FluidLendingProvider ${this.id}] Executor address set: ${addr}`);
+    const keys = this._cacheKeys();
+    this.cache.invalidate(keys.executorPositions);
+  }
+
   /** @private */
   _cacheKeys() {
     return {
       positions: `${this.id}:positions`,
+      executorPositions: `${this.id}:executorPositions`,
       vaultData: `${this.id}:vaultData`,
     };
   }
@@ -220,6 +234,16 @@ export class FluidLendingProvider extends BaseProvider {
         abi: FLUID_POSITIONS_RESOLVER_ABI,
         method: 'getPositionsForAddress',
         args: [userAddress],
+      });
+    }
+
+    if (this.executorAddress && !this.cache.isValid(keys.executorPositions)) {
+      specs.push({
+        name: keys.executorPositions,
+        target: FLUID_POSITIONS_RESOLVER_ADDRESS,
+        abi: FLUID_POSITIONS_RESOLVER_ABI,
+        method: 'getPositionsForAddress',
+        args: [this.executorAddress],
       });
     }
 
@@ -250,6 +274,9 @@ export class FluidLendingProvider extends BaseProvider {
     if (values[keys.positions] !== undefined) {
       this.cache.set(keys.positions, values[keys.positions]);
     }
+    if (values[keys.executorPositions] !== undefined) {
+      this.cache.set(keys.executorPositions, values[keys.executorPositions]);
+    }
     if (values[keys.vaultData] !== undefined) {
       this.cache.set(keys.vaultData, values[keys.vaultData]);
     }
@@ -266,12 +293,24 @@ export class FluidLendingProvider extends BaseProvider {
     const positionsEntry = this.cache.get(keys.positions);
     const vaultDataEntry = this.cache.get(keys.vaultData);
 
-    if (!positionsEntry.valid || !vaultDataEntry.valid) {
-      throw new Error(`[FluidLendingProvider ${this.id}] Cannot build position: cache incomplete`);
+    if (!vaultDataEntry.valid) {
+      throw new Error(`[FluidLendingProvider ${this.id}] Cannot build position: vault data cache incomplete`);
     }
 
-    const positions = positionsEntry.value;
     const vaultData = vaultDataEntry.value;
+
+    // Reset nftId before re-reading so it always reflects current on-chain state.
+    // Without this, a stale nftId from a closed position would persist and cause
+    // operate() to target a non-existent NFT on the next leverage.
+    this.nftId = 0;
+
+    // Merge positions from user wallet AND executor contract
+    const positionSources = [positionsEntry.valid ? positionsEntry.value : []];
+
+    const executorEntry = this.cache.get(keys.executorPositions);
+    if (executorEntry.valid) {
+      positionSources.push(executorEntry.value);
+    }
 
     // Find all positions matching this vault address
     // User can have multiple NFT positions per vault — aggregate supply and borrow
@@ -279,15 +318,16 @@ export class FluidLendingProvider extends BaseProvider {
     let totalSupplyWei = 0n;
     let totalBorrowWei = 0n;
 
-    if (Array.isArray(positions)) {
+    for (const positions of positionSources) {
+      if (!Array.isArray(positions)) continue;
       for (const pos of positions) {
         const posVault = (pos.vault ?? pos[1])?.toLowerCase?.();
         if (posVault === vaultAddressLower) {
           totalSupplyWei += BigInt(pos.supply ?? pos[2] ?? 0);
           totalBorrowWei += BigInt(pos.borrow ?? pos[3] ?? 0);
-          // Store first matching nftId for flash loan operations
+          // Store matching nftId for flash loan operations
           const posNftId = Number(pos.nftId ?? pos[0] ?? 0);
-          if (posNftId > 0 && this.nftId === 0) {
+          if (posNftId > 0) {
             this.nftId = posNftId;
           }
         }
@@ -361,8 +401,8 @@ export class FluidLendingProvider extends BaseProvider {
    */
   hasCachedPosition() {
     const keys = this._cacheKeys();
-    return this.cache.isValid(keys.positions) &&
-           this.cache.isValid(keys.vaultData);
+    const hasPositionData = this.cache.isValid(keys.positions) || this.cache.isValid(keys.executorPositions);
+    return hasPositionData && this.cache.isValid(keys.vaultData);
   }
 
   /**

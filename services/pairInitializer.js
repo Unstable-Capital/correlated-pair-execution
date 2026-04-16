@@ -613,6 +613,21 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
       cfg.flashLoanExecutor = new FlashLoanExecutor(flashLoanExecutorAddress, cfg.signer);
       console.log(`[Main] FlashLoanExecutor initialized at ${flashLoanExecutorAddress} on ${cfg.chain}`);
 
+      // Propagate executor address to Fluid providers so they can query executor-owned positions
+      cfg.lendingProviderManager.setExecutorAddress(flashLoanExecutorAddress);
+
+      // Re-fetch positions including executor-owned Fluid NFTs.
+      // The initial fetchPosition() at line 550 ran BEFORE the executor was known,
+      // so Fluid providers only queried getPositionsForAddress(userAddress).
+      // After setExecutorAddress(), their getMulticallSpecs() will include the executor query.
+      await fetchPosition({
+        tokenService: cfg.tokenService,
+        userAddress: cfg.signer.address,
+        providers: cfg.lendingProviderManager.getBestMarkets(),
+        signer: cfg.signer,
+        lendingProviderManager: cfg.lendingProviderManager,
+      });
+
       // Skip liquidity check in manual signal mode (e.g., orphan recovery) - user is just unwinding
       if (cfg.manualSignal) {
         console.log(`[Main] Skipping flash loan liquidity check (manual signal mode)`);
