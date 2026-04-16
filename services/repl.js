@@ -2854,17 +2854,15 @@ Examples:
           }
         });
 
-        const success = result != null;
-        if (!success) {
-          if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-          print(`[CommandFile] [${ts()}] Command ${i} pipeline returned null (failed)`);
+        if (result == null) {
+          print(`[CommandFile] [${ts()}] Command ${i} pipeline completed with no result (quote rejection or no signal)`);
         }
         return {
           index: i, command, pair: pairIndex, label: pair.label,
-          success,
+          success: true,
           action: result?.action ?? null,
           position: result?.position ?? null,
-          error: success ? null : 'Pipeline returned null',
+          error: result == null ? 'Pipeline returned no result' : null,
         };
       } catch (err) {
         if (csvPairIndex != null) failedPairs.add(csvPairIndex);
