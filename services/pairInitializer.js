@@ -333,6 +333,7 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
     borrowDirection: config.borrowDirection?.[i] ?? 'both',
     // Global flags (not per-pair)
     dryRun: config.dryRun ?? false,
+    singleCycle: config.singleCycle ?? false,
   };
 
   // Parse detrend string into { token0: symbolOrNull, token1: symbolOrNull }

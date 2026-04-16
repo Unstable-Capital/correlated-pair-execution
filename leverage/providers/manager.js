@@ -803,7 +803,7 @@ export class LendingProviderManager extends ILendingProviderManager {
 
       // Protocols with deployed+tested FlashLoanExecutor Solidity support.
       // Remove from this gate after deploying the updated contract and running fork tests.
-      const EXECUTABLE_PROTOCOLS = new Set(['aave', 'morpho']);
+      const EXECUTABLE_PROTOCOLS = new Set(['aave', 'morpho', 'compoundV3', 'euler']);
 
       for (const provider of Object.values(this.providerMap)) {
         if (provider.marketType === 'earning') {

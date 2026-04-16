@@ -76,6 +76,13 @@ async function main() {
   }
   config.dryRun = dryRun;
 
+  // SINGLE_CYCLE mode: exit after first complete signal cycle
+  const singleCycle = process.env.SINGLE_CYCLE === 'true';
+  if (singleCycle) {
+    console.log('[Main] SINGLE_CYCLE mode enabled - will exit after first complete cycle');
+  }
+  config.singleCycle = singleCycle;
+
   // DURATION_SECONDS: auto-stop after N seconds
   const durationSeconds = process.env.DURATION_SECONDS
     ? parseInt(process.env.DURATION_SECONDS, 10)

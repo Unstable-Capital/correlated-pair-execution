@@ -297,6 +297,11 @@ export class Executor extends EventEmitter {
     } else {
       await pipelineWork();
     }
+    if (this.config.singleCycle) {
+      console.log('[Executor] SINGLE_CYCLE complete — initiating shutdown');
+      process.emit('SIGTERM');
+    }
+
     return result;
   }
 
