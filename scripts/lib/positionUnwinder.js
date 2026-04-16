@@ -34,9 +34,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
  * @param {string} opts.token0 - token0 address
  * @param {string} opts.token1 - token1 address
  * @param {number} opts.walletIndex
+ * @param {import('ethers').Wallet} [opts.fundingSigner] - optional signer to top up small shortfalls
  * @returns {Promise<{ unwound: boolean, error?: string }>}
  */
-export async function unwindLeveragedPositions({ chain, wallet, token0, token1, walletIndex }) {
+export async function unwindLeveragedPositions({ chain, wallet, token0, token1, walletIndex, fundingSigner }) {
   const label = `[PositionUnwinder] wallet=${walletIndex} chain=${chain}`;
 
   // 1. Resolve flash loan executor address
@@ -136,7 +137,26 @@ export async function unwindLeveragedPositions({ chain, wallet, token0, token1, 
 
         if (debtWei > 0n && _prov.protocol === 'aave') {
           const walletPos = tokenService.readPosition({ userAddress: wallet.address });
-          const walletWei = BigInt(walletPos[debtSlot].walletWei || '0');
+          let walletWei = BigInt(walletPos[debtSlot].walletWei || '0');
+
+          // Top up small shortfalls from the funding wallet (e.g., interest accrual since last check)
+          if (walletWei < debtWei && fundingSigner) {
+            const shortfall = debtWei - walletWei;
+            const shortfallPct = Number(shortfall * 10000n / debtWei); // basis points
+            if (shortfallPct <= 100) { // within 1% — likely interest accrual
+              const debtTokenAddr = tokenService.get(debtSlot).address;
+              const debtSymbol = tokenService.get(debtSlot).symbol;
+              const fundingContract = new ethers.Contract(debtTokenAddr, ['function transfer(address, uint256) returns (bool)', 'function balanceOf(address) view returns (uint256)'], fundingSigner);
+              const fundingBal = await fundingContract.balanceOf(fundingSigner.address);
+              if (fundingBal >= shortfall) {
+                console.log(`${label} Topping up ${shortfall} wei ${debtSymbol} from funding wallet (interest accrual)`);
+                const topUpTx = await fundingContract.transfer(wallet.address, shortfall);
+                await topUpTx.wait();
+                walletWei += shortfall;
+                console.log(`${label} Top-up confirmed, wallet now has ${walletWei} wei ${debtSymbol}`);
+              }
+            }
+          }
 
           if (walletWei >= debtWei) {
             const debtTokenContract = tokenService.getContract(debtSlot);
@@ -178,7 +198,15 @@ export async function unwindLeveragedPositions({ chain, wallet, token0, token1, 
           }
         }
 
-        // Fall through to flash loan deleverage
+        // Override bestBorrow to match the actual provider holding the position,
+        // so detectLendingProtocol in flashLoanDeleverage targets the correct protocol.
+        const origBestBorrow = manager.bestMarkets.bestBorrow[debtSlot];
+        manager.bestMarkets.bestBorrow[debtSlot] = {
+          id: _prov.id,
+          tradingLtv: _prov.getTradingLtv?.(collateralSlot) ?? _prov.tokenTradingLTV ?? 0.7,
+          targetLtv: _prov.getTargetLtv?.(collateralSlot) ?? _prov.tokenTargetLTV ?? 0.8,
+        };
+
         await flashLoanDeleverage({
           collateralSlot,
           tokenService,
@@ -203,6 +231,8 @@ export async function unwindLeveragedPositions({ chain, wallet, token0, token1, 
           quoteNetGas: false,
           pairIndex: null,
         });
+
+        manager.bestMarkets.bestBorrow[debtSlot] = origBestBorrow;
 
         unwoundCount++;
         console.log(`${label} Successfully unwound collateralSlot=${collateralSlot}`);

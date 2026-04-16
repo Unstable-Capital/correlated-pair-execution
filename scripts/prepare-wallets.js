@@ -334,6 +334,7 @@ async function main() {
             token0: pair.token0,
             token1: pair.token1,
             walletIndex: w.index,
+            fundingSigner,
           });
           if (res.unwound) {
             console.log(`    ✓ Unwound ${pair.token0.slice(0, 10)}/${pair.token1.slice(0, 10)}`);
