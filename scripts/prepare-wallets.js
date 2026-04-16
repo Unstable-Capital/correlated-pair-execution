@@ -11,12 +11,11 @@
  * Flow:
  *   1. Parse CSV → extract unique (chain, walletIndex, token0, token1) for trade pairs
  *   2. Batch-scan all wallets (ERC20 + Aave + Morpho positions)
- *   3. Check funding wallet balances (abort if insufficient)
- *   4. Fund gas ETH to wallets that need deleverage but lack gas
- *   5. Unwind leveraged positions via flashLoanDeleverage
- *   6. Withdraw supply-only positions (Aave supply, Morpho collateral/supply)
- *   7. Re-scan and fund wallets below $0.50 threshold
- *   8. Print summary
+ *   3. Fund gas ETH to leveraged wallets, unwind positions via flashLoanDeleverage
+ *   4. Withdraw supply-only positions (Aave supply, Morpho collateral/supply)
+ *   5. Re-scan, determine funding tokens, check funding wallet balance
+ *   6. Fund wallets below threshold (skip tokens funding wallet lacks)
+ *   7. Print summary
  */
 
 import 'dotenv/config';
@@ -291,99 +290,14 @@ async function main() {
       console.log(`  Wallet ${w.index} (${w.address.slice(0, 10)}): ${leverageStatus}, ~$${result.totalUsdEstimate.toFixed(2)}, gas=${result.gasEth.toFixed(4)} ETH`);
     }
 
-    // Step 2: Determine funding token for each wallet's pairs (trickle-down matching)
+    // ── Phase 1: Unwind/withdraw before funding check ──
     const fundingTokens = FUNDING_TOKENS[chain] || {};
     const gasAmount = GAS_ETH[chain] ?? 0.005;
     const gasThreshold = gasAmount / 2;
 
-    // Resolve funding token per wallet — which token to send for each wallet
-    const walletFundingTokens = new Map(); // walletIndex → { symbol, assetClass }
-    const neededFundingSymbols = new Set();
+    // Step 2: Fund gas ETH to leveraged wallets (before deleverage)
     for (const w of wallets) {
       if (w.index === fundIdx) continue;
-      const result = scanResults.get(w.address.toLowerCase());
-      // Use first pair's tokens to determine funding token
-      const p = w.tokenPairs[0];
-      const t0Sym = result ? Object.entries(result.tokenBalances).find(([, v]) => v.address?.toLowerCase() === p.token0.toLowerCase())?.[0] : null;
-      const t1Sym = result ? Object.entries(result.tokenBalances).find(([, v]) => v.address?.toLowerCase() === p.token1.toLowerCase())?.[0] : null;
-      const funding = getFundingToken(t0Sym || '', t1Sym || '', chain);
-      if (!funding) {
-        console.error(`  ✗ Cannot determine funding token for wallet ${w.index} pair ${t0Sym || p.token0.slice(0,10)}/${t1Sym || p.token1.slice(0,10)} on ${chain}`);
-        continue;
-      }
-      walletFundingTokens.set(w.index, funding);
-      neededFundingSymbols.add(funding.symbol);
-    }
-
-    // Check funding wallet has enough of each needed token
-    const requiredFunding = {};
-    // Only count wallets that actually need gas (below threshold or leveraged needing deleverage)
-    const walletsNeedingGas = wallets.filter(w => {
-      if (w.index === fundIdx) return false;
-      const result = scanResults.get(w.address.toLowerCase());
-      if (!result) return false;
-      return result.gasEth < gasThreshold || result.isLeveraged;
-    });
-    const gasReserve = walletsNeedingGas.length > 0
-      ? ethers.parseEther((gasAmount * walletsNeedingGas.length + 0.001).toFixed(18))
-      : 0n;
-    const minEthForFunding = ethers.parseEther((FUNDING_MIN_USD / ethPriceUsd).toFixed(18));
-    requiredFunding.ETH = gasReserve > minEthForFunding ? gasReserve : minEthForFunding;
-
-    for (const sym of neededFundingSymbols) {
-      if (!fundingTokens[sym]) {
-        console.error(`  ✗ No address for funding token ${sym} on ${chain}`);
-        continue;
-      }
-      const dec = TOKEN_DECIMALS[sym] ?? 18;
-      const assetClass = TOKEN_CLASS[sym];
-      if (assetClass === 'USD') {
-        requiredFunding[sym] = ethers.parseUnits(String(FUNDING_MIN_USD), dec);
-      } else if (assetClass === 'BTC') {
-        const btcPrice = ethPriceUsd * 25;
-        requiredFunding[sym] = ethers.parseUnits((FUNDING_MIN_USD / btcPrice).toFixed(dec > 8 ? 18 : 8), dec);
-      } else {
-        // ETH class — use ETH price
-        requiredFunding[sym] = ethers.parseUnits((FUNDING_MIN_USD / ethPriceUsd).toFixed(18), dec);
-      }
-    }
-
-    // Auto-wrap ETH→WETH if funding wallet has insufficient WETH but enough ETH
-    if (requiredFunding.WETH && fundingTokens.WETH) {
-      const wethContract = new ethers.Contract(fundingTokens.WETH, ['function balanceOf(address) view returns (uint256)', 'function deposit() payable'], fundingSigner);
-      const wethBal = await wethContract.balanceOf(fundingSigner.address);
-      if (wethBal < requiredFunding.WETH) {
-        const deficit = requiredFunding.WETH - wethBal;
-        const ethBal = await provider.getBalance(fundingSigner.address);
-        const ethReserve = requiredFunding.ETH ?? 0n;
-        const available = ethBal - ethReserve;
-        if (available >= deficit) {
-          console.log(`  Auto-wrapping ${ethers.formatEther(deficit)} ETH → WETH...`);
-          if (!opts.dryRun) {
-            const tx = await wethContract.deposit({ value: deficit });
-            await tx.wait();
-            console.log(`    ✓ Wrapped (tx: ${tx.hash.slice(0, 14)})`);
-          } else {
-            console.log(`    [DRY RUN] Would wrap ${ethers.formatEther(deficit)} ETH → WETH`);
-          }
-        } else {
-          console.log(`  ⚠ Need ${ethers.formatEther(deficit)} more WETH but only ${ethers.formatEther(available > 0n ? available : 0n)} ETH available after gas reserve`);
-        }
-      }
-    }
-
-    const fundCheck = await checkFundingBalance(fundingSigner, requiredFunding, fundingTokens);
-    if (!fundCheck.sufficient) {
-      console.error(`\n  ✗ Funding wallet ${fundIdx} (${fundingSigner.address.slice(0, 10)}) insufficient:`);
-      for (const s of fundCheck.shortfalls) console.error(`    ${s}`);
-      console.error(`  Add funds to wallet ${fundIdx} and re-run.`);
-      process.exit(1);
-    }
-    console.log(`  ✓ Funding wallet ${fundIdx} balance sufficient`);
-
-    // Step 3: Fund gas ETH to leveraged wallets that lack gas (before deleverage)
-    for (const w of wallets) {
-      if (w.index === fundIdx) continue; // Skip funding wallet
       const result = scanResults.get(w.address.toLowerCase());
       if (!result || !result.isLeveraged) continue;
       if (result.gasEth >= gasThreshold) continue;
@@ -391,13 +305,17 @@ async function main() {
       const gasWei = ethers.parseEther(String(gasAmount));
       console.log(`  Funding gas ETH to wallet ${w.index} for deleverage...`);
       if (!opts.dryRun) {
-        await fundWallet(fundingSigner, w.address, 'ETH', gasWei, fundingTokens);
+        try {
+          await fundWallet(fundingSigner, w.address, 'ETH', gasWei, fundingTokens);
+        } catch (err) {
+          console.error(`    ✗ Gas funding for deleverage failed: ${err.message}`);
+        }
       } else {
         console.log(`  [DRY RUN] Would send ${gasAmount} ETH → ${w.address.slice(0, 10)}`);
       }
     }
 
-    // Step 4: Unwind leveraged positions
+    // Step 3: Unwind leveraged positions
     for (const w of wallets) {
       if (w.index === fundIdx) continue; // Skip funding wallet
       const result = scanResults.get(w.address.toLowerCase());
@@ -428,7 +346,7 @@ async function main() {
       }
     }
 
-    // Step 5: Withdraw supply-only positions (Aave supply, Morpho collateral/supply)
+    // Step 4: Withdraw supply-only positions (Aave supply, Morpho collateral/supply)
     // Only runs with --withdraw-supply flag
     if (opts.withdrawSupply) for (const w of wallets) {
       if (w.index === fundIdx) continue;
@@ -483,7 +401,7 @@ async function main() {
       }
     }
 
-    // Step 5b: Scan and redeem Morpho earning vault shares (ERC4626)
+    // Step 4b: Scan and redeem Morpho earning vault shares (ERC4626)
     // Only runs with --withdraw-supply flag
     if (opts.withdrawSupply)
     // The wallet scanner checks Morpho Blue market positions but NOT MetaMorpho vault shares.
@@ -562,8 +480,8 @@ async function main() {
       }
     }
 
-    // Step 6: Re-scan and fund underfunded wallets
-    console.log(`\n  Re-scanning wallets...`);
+    // ── Phase 2: Re-scan, determine funding, fund ──
+    console.log(`\n  Re-scanning wallets after unwind/withdraw...`);
     const rescanResults = await scanWallets({
       chain,
       provider,
@@ -572,6 +490,97 @@ async function main() {
       ethPriceUsd,
     });
 
+    // Determine funding token per wallet (trickle-down matching, uses post-unwind balances)
+    const walletFundingTokens = new Map(); // walletIndex → { symbol, assetClass }
+    const neededFundingSymbols = new Set();
+    for (const w of wallets) {
+      if (w.index === fundIdx) continue;
+      const result = rescanResults.get(w.address.toLowerCase());
+      // Use first pair's tokens to determine funding token
+      const p = w.tokenPairs[0];
+      const t0Sym = result ? Object.entries(result.tokenBalances).find(([, v]) => v.address?.toLowerCase() === p.token0.toLowerCase())?.[0] : null;
+      const t1Sym = result ? Object.entries(result.tokenBalances).find(([, v]) => v.address?.toLowerCase() === p.token1.toLowerCase())?.[0] : null;
+      const funding = getFundingToken(t0Sym || '', t1Sym || '', chain);
+      if (!funding) {
+        console.error(`  ✗ Cannot determine funding token for wallet ${w.index} pair ${t0Sym || p.token0.slice(0,10)}/${t1Sym || p.token1.slice(0,10)} on ${chain}`);
+        continue;
+      }
+      walletFundingTokens.set(w.index, funding);
+      neededFundingSymbols.add(funding.symbol);
+    }
+
+    // Check funding wallet has enough of each needed token
+    const requiredFunding = {};
+    const walletsNeedingGas = wallets.filter(w => {
+      if (w.index === fundIdx) return false;
+      const result = rescanResults.get(w.address.toLowerCase());
+      if (!result) return false;
+      return result.gasEth < gasThreshold;
+    });
+    const gasReserve = walletsNeedingGas.length > 0
+      ? ethers.parseEther((gasAmount * walletsNeedingGas.length + 0.001).toFixed(18))
+      : 0n;
+    const minEthForFunding = ethers.parseEther((FUNDING_MIN_USD / ethPriceUsd).toFixed(18));
+    requiredFunding.ETH = gasReserve > minEthForFunding ? gasReserve : minEthForFunding;
+
+    for (const sym of neededFundingSymbols) {
+      if (!fundingTokens[sym]) {
+        console.error(`  ✗ No address for funding token ${sym} on ${chain}`);
+        continue;
+      }
+      const dec = TOKEN_DECIMALS[sym] ?? 18;
+      const assetClass = TOKEN_CLASS[sym];
+      if (assetClass === 'USD') {
+        requiredFunding[sym] = ethers.parseUnits(String(FUNDING_MIN_USD), dec);
+      } else if (assetClass === 'BTC') {
+        const btcPrice = ethPriceUsd * 25;
+        requiredFunding[sym] = ethers.parseUnits((FUNDING_MIN_USD / btcPrice).toFixed(dec > 8 ? 18 : 8), dec);
+      } else {
+        // ETH class — use ETH price
+        requiredFunding[sym] = ethers.parseUnits((FUNDING_MIN_USD / ethPriceUsd).toFixed(18), dec);
+      }
+    }
+
+    // Auto-wrap ETH→WETH if funding wallet has insufficient WETH but enough ETH
+    if (requiredFunding.WETH && fundingTokens.WETH) {
+      const wethContract = new ethers.Contract(fundingTokens.WETH, ['function balanceOf(address) view returns (uint256)', 'function deposit() payable'], fundingSigner);
+      const wethBal = await wethContract.balanceOf(fundingSigner.address);
+      if (wethBal < requiredFunding.WETH) {
+        const deficit = requiredFunding.WETH - wethBal;
+        const ethBal = await provider.getBalance(fundingSigner.address);
+        const ethReserve = requiredFunding.ETH ?? 0n;
+        const available = ethBal - ethReserve;
+        if (available >= deficit) {
+          console.log(`  Auto-wrapping ${ethers.formatEther(deficit)} ETH → WETH...`);
+          if (!opts.dryRun) {
+            const tx = await wethContract.deposit({ value: deficit });
+            await tx.wait();
+            console.log(`    ✓ Wrapped (tx: ${tx.hash.slice(0, 14)})`);
+          } else {
+            console.log(`    [DRY RUN] Would wrap ${ethers.formatEther(deficit)} ETH → WETH`);
+          }
+        } else {
+          console.log(`  ⚠ Need ${ethers.formatEther(deficit)} more WETH but only ${ethers.formatEther(available > 0n ? available : 0n)} ETH available after gas reserve`);
+        }
+      }
+    }
+
+    const fundCheck = await checkFundingBalance(fundingSigner, requiredFunding, fundingTokens);
+    const shortTokens = new Set();
+    if (!fundCheck.sufficient) {
+      console.warn(`\n  ⚠ Funding wallet ${fundIdx} (${fundingSigner.address.slice(0, 10)}) insufficient for some tokens:`);
+      for (const s of fundCheck.shortfalls) {
+        console.warn(`    ${s}`);
+        // Extract token symbol from shortfall format "SYMBOL: have X, need Y"
+        const sym = s.split(':')[0].trim();
+        shortTokens.add(sym);
+      }
+      console.warn(`  Will skip wallets needing unavailable tokens and fund the rest.`);
+    } else {
+      console.log(`  ✓ Funding wallet ${fundIdx} balance sufficient`);
+    }
+
+    // Step 6: Fund underfunded wallets (skip if funding token unavailable)
     for (const w of wallets) {
       if (w.index === fundIdx) continue;
       const result = rescanResults.get(w.address.toLowerCase());
@@ -582,25 +591,33 @@ async function main() {
         continue;
       }
 
-      // Fund gas ETH if below threshold (always, regardless of token balance)
+      // Fund gas ETH if below threshold
       if (result.gasEth < gasThreshold) {
-        const gasWei = ethers.parseEther(String(gasAmount));
-        console.log(`  Wallet ${w.index}: gas ${result.gasEth.toFixed(6)} < ${gasThreshold} ETH, funding ${gasAmount} ETH...`);
-        if (!opts.dryRun) {
-          try {
-            await fundWallet(fundingSigner, w.address, 'ETH', gasWei, fundingTokens);
-          } catch (err) {
-            console.error(`    ✗ Gas funding failed: ${err.message}`);
-          }
+        if (shortTokens.has('ETH')) {
+          console.warn(`  Wallet ${w.index}: ⚠ needs gas but funding wallet ETH insufficient, skipping`);
         } else {
-          console.log(`  [DRY RUN] Would send ${gasAmount} ETH → ${w.address.slice(0, 10)}`);
+          const gasWei = ethers.parseEther(String(gasAmount));
+          console.log(`  Wallet ${w.index}: gas ${result.gasEth.toFixed(6)} < ${gasThreshold} ETH, funding ${gasAmount} ETH...`);
+          if (!opts.dryRun) {
+            try {
+              await fundWallet(fundingSigner, w.address, 'ETH', gasWei, fundingTokens);
+            } catch (err) {
+              console.error(`    ✗ Gas funding failed: ${err.message}`);
+            }
+          } else {
+            console.log(`  [DRY RUN] Would send ${gasAmount} ETH → ${w.address.slice(0, 10)}`);
+          }
         }
       }
 
-      // Use pre-computed funding token for this wallet (from trickle-down matching)
+      // Fund token (skip if funding token unavailable)
       const funding = walletFundingTokens.get(w.index);
       if (!funding) {
         console.warn(`  Wallet ${w.index}: no funding token resolved, skipping`);
+        continue;
+      }
+      if (shortTokens.has(funding.symbol)) {
+        console.warn(`  Wallet ${w.index}: ⚠ skipping ${funding.symbol} funding — wallet 0 has insufficient ${funding.symbol}`);
         continue;
       }
       const { symbol: fundToken, assetClass } = funding;
