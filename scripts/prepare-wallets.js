@@ -341,13 +341,16 @@ async function main() {
             if (res.unwound) {
               console.log(`    ✓ Unwound ${pair.token0.slice(0, 10)}/${pair.token1.slice(0, 10)}`);
               unwound = true;
+            } else if (res.error) {
+              // positionUnwinder catches errors internally — treat as retryable
+              throw new Error(res.error);
             } else {
               console.log(`    ○ No leverage found for ${pair.token0.slice(0, 10)}/${pair.token1.slice(0, 10)}`);
               break; // no position to unwind, no need to retry
             }
           } catch (err) {
             if (attempt < 3) {
-              console.warn(`    ⚠ Unwind attempt ${attempt}/3 failed: ${err.message.slice(0, 80)}, retrying...`);
+              console.warn(`    ⚠ Unwind attempt ${attempt}/3 failed, retrying...`);
             } else {
               console.error(`    ✗ Unwind failed after 3 attempts: ${err.message}`);
             }
