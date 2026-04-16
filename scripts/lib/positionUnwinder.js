@@ -139,21 +139,70 @@ export async function unwindLeveragedPositions({ chain, wallet, token0, token1, 
           const walletPos = tokenService.readPosition({ userAddress: wallet.address });
           let walletWei = BigInt(walletPos[debtSlot].walletWei || '0');
 
-          // Top up small shortfalls from the funding wallet (e.g., interest accrual since last check)
+          // Top up small shortfalls (e.g., interest accrual) via funding wallet or micro-swap
           if (walletWei < debtWei && fundingSigner) {
             const shortfall = debtWei - walletWei;
             const shortfallPct = Number(shortfall * 10000n / debtWei); // basis points
             if (shortfallPct <= 100) { // within 1% — likely interest accrual
               const debtTokenAddr = tokenService.get(debtSlot).address;
               const debtSymbol = tokenService.get(debtSlot).symbol;
-              const fundingContract = new ethers.Contract(debtTokenAddr, ['function transfer(address, uint256) returns (bool)', 'function balanceOf(address) view returns (uint256)'], fundingSigner);
-              const fundingBal = await fundingContract.balanceOf(fundingSigner.address);
-              if (fundingBal >= shortfall) {
-                console.log(`${label} Topping up ${shortfall} wei ${debtSymbol} from funding wallet (interest accrual)`);
-                const topUpTx = await fundingContract.transfer(wallet.address, shortfall);
+
+              // Try 1: Direct top-up if funding wallet has the debt token
+              const erc20Abi = ['function transfer(address, uint256) returns (bool)', 'function balanceOf(address) view returns (uint256)', 'function approve(address, uint256) returns (bool)'];
+              const fundingDebtContract = new ethers.Contract(debtTokenAddr, erc20Abi, fundingSigner);
+              const fundingDebtBal = await fundingDebtContract.balanceOf(fundingSigner.address);
+              if (fundingDebtBal >= shortfall) {
+                console.log(`${label} Topping up ${shortfall} wei ${debtSymbol} from funding wallet`);
+                const topUpTx = await fundingDebtContract.transfer(wallet.address, shortfall);
                 await topUpTx.wait();
                 walletWei += shortfall;
                 console.log(`${label} Top-up confirmed, wallet now has ${walletWei} wei ${debtSymbol}`);
+              } else {
+                // Try 2: Send collateral token from funding wallet, swap → debt token via Uniswap V3
+                const collTokenAddr = tokenService.get(collateralSlot).address;
+                const collSymbol = tokenService.get(collateralSlot).symbol;
+                const acquireAmount = shortfall * 3n; // 3x buffer for interest accrual between blocks
+                const inputMax = acquireAmount * 2n;
+                const fundingCollContract = new ethers.Contract(collTokenAddr, erc20Abi, fundingSigner);
+                const fundingCollBal = await fundingCollContract.balanceOf(fundingSigner.address);
+
+                if (fundingCollBal >= inputMax) {
+                  console.log(`${label} Funding wallet lacks ${debtSymbol}; sending ${inputMax} wei ${collSymbol} for micro-swap`);
+                  const sendTx = await fundingCollContract.transfer(wallet.address, inputMax);
+                  await sendTx.wait();
+
+                  const SWAP_ROUTER = '0xE592427A0AEce92De3Edee1F18E0157C05861564';
+                  const routerAbi = ['function exactOutputSingle(tuple(address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 deadline, uint256 amountOut, uint256 amountInMaximum, uint160 sqrtPriceLimitX96)) external payable returns (uint256)'];
+                  const router = new ethers.Contract(SWAP_ROUTER, routerAbi, wallet);
+                  const walletCollContract = new ethers.Contract(collTokenAddr, erc20Abi, wallet);
+                  await walletCollContract.approve(SWAP_ROUTER, inputMax);
+
+                  let swapped = false;
+                  for (const fee of [100, 500, 3000]) {
+                    try {
+                      const swapTx = await router.exactOutputSingle({
+                        tokenIn: collTokenAddr,
+                        tokenOut: debtTokenAddr,
+                        fee,
+                        recipient: wallet.address,
+                        deadline: BigInt(Math.floor(Date.now() / 1000) + 300),
+                        amountOut: acquireAmount,
+                        amountInMaximum: inputMax,
+                        sqrtPriceLimitX96: 0n,
+                      });
+                      await swapTx.wait();
+                      swapped = true;
+                      walletWei += acquireAmount;
+                      console.log(`${label} Micro-swap confirmed: ${acquireAmount} wei ${debtSymbol} via Uni V3 fee=${fee}`);
+                      break;
+                    } catch {
+                      // try next fee tier
+                    }
+                  }
+                  if (!swapped) {
+                    console.warn(`${label} Micro-swap failed for all fee tiers, falling through to flash loan`);
+                  }
+                }
               }
             }
           }
