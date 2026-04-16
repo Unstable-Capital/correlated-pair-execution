@@ -2802,8 +2802,12 @@ Examples:
           const sign = bpsDiff >= 0 ? '+' : '';
           const info = pair.executor.injectSignal(bpsDiff, { armOnly: true });
           if (!info) {
-            if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-            return { index: i, command, pair: pairIndex, success: false, error: 'DC injectSignal arm failed (insufficient data or mean not available)' };
+            print(`[CommandFile] [${i + 1}/${totalCount}] [${ts()}] pair=${pairIndex} DC inject ${sign}${bpsDiff} BPS — insufficient data, skipping`);
+            return {
+              index: i, command, pair: pairIndex, label: pair.label,
+              success: true, action: null,
+              error: 'Insufficient data for DC signal injection',
+            };
           }
           print(`[CommandFile] [${i + 1}/${totalCount}] [${ts()}] pair=${pairIndex} Armed DC inject ${sign}${bpsDiff} BPS — expected: ${info.expectedSignal}, waiting for block trigger...`);
           const pairChainDC = pair.chain ?? '';
@@ -2817,14 +2821,20 @@ Examples:
         }
 
         // Trade pairs: arm + wait for injectedSignalComplete (existing flow)
+        const tradeInfo = pair.executor.injectSignal(bpsDiff);
+        if (!tradeInfo) {
+          const sign = bpsDiff >= 0 ? '+' : '';
+          print(`[CommandFile] [${ts()}] pair=${pairIndex} inject ${sign}${bpsDiff} BPS — insufficient data, skipping`);
+          return {
+            index: i, command, pair: pairIndex, label: pair.label,
+            success: true, action: null, position: null,
+            error: 'Insufficient data for signal injection',
+          };
+        }
         eventName = 'injectedSignalComplete';
         startFn = () => {
-          const info = pair.executor.injectSignal(bpsDiff);
-          if (!info) {
-            return new Error('injectSignal failed (insufficient data or mean not available)');
-          }
           const sign = bpsDiff >= 0 ? '+' : '';
-          print(`[CommandFile] [${ts()}] Injected ${sign}${bpsDiff} BPS — expected signal: ${info.expectedSignal}, waiting for next block...`);
+          print(`[CommandFile] [${ts()}] Injected ${sign}${bpsDiff} BPS — expected signal: ${tradeInfo.expectedSignal}, waiting for next block...`);
           return null;
         };
       }

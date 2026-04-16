@@ -357,7 +357,12 @@ export class Executor extends EventEmitter {
     }
 
     // Compute current thresholds to get mu
-    this.cleanDataManager.updateClean();
+    try {
+      this.cleanDataManager.updateClean();
+    } catch (err) {
+      console.warn(`[Executor] injectSignal: clean data not available (pool may have no swaps): ${err.message}`);
+      return null;
+    }
     const cleanData = this.cleanDataManager.getCleanData();
     if (!cleanData || cleanData.length < 2) {
       console.error('[Executor] injectSignal: insufficient clean data');
