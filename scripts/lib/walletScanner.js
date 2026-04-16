@@ -265,6 +265,7 @@ function loadEulerVaults(chain) {
         collateralVault: m.raw.collateralVault,
         collateral: { address: m.collateral.address, symbol: m.collateral.symbol, decimals: m.collateral.decimals },
         loan: { address: m.loan.address, symbol: m.loan.symbol, decimals: m.loan.decimals },
+        ltv: m.ltv || 0,
       }));
   } catch {
     return [];
@@ -272,18 +273,39 @@ function loadEulerVaults(chain) {
 }
 
 /**
- * Filter Euler vaults to those whose collateral or loan matches a pair token.
+ * Filter Euler vaults to those whose collateral AND loan BOTH match tokens
+ * from the same pair, capped at MAX_EULER_VAULTS_PER_PAIR (sorted by LTV desc).
+ * Without this, mainnet's 1612 markets would cause payload-too-large errors.
  */
+const MAX_EULER_VAULTS_PER_PAIR = 5;
+
 function filterEulerVaults(vaults, pairs) {
   if (!pairs || pairs.length === 0) return vaults;
-  const pairAddrs = new Set();
+  const pairSet = new Set();
   for (const p of pairs) {
-    pairAddrs.add(p.token0.toLowerCase());
-    pairAddrs.add(p.token1.toLowerCase());
+    const t0 = p.token0.toLowerCase();
+    const t1 = p.token1.toLowerCase();
+    pairSet.add(`${t0}:${t1}`);
+    pairSet.add(`${t1}:${t0}`);
   }
-  return vaults.filter(v =>
-    pairAddrs.has(v.collateral.address.toLowerCase()) || pairAddrs.has(v.loan.address.toLowerCase())
-  );
+
+  // Group matching vaults by normalized pair key, keep top N by LTV
+  const byPair = new Map();
+  for (const v of vaults) {
+    const c = v.collateral.address.toLowerCase();
+    const l = v.loan.address.toLowerCase();
+    if (!pairSet.has(`${c}:${l}`) && !pairSet.has(`${l}:${c}`)) continue;
+    const key = [c, l].sort().join(':');
+    if (!byPair.has(key)) byPair.set(key, []);
+    byPair.get(key).push(v);
+  }
+
+  const result = [];
+  for (const group of byPair.values()) {
+    group.sort((a, b) => (b.ltv || 0) - (a.ltv || 0));
+    result.push(...group.slice(0, MAX_EULER_VAULTS_PER_PAIR));
+  }
+  return result;
 }
 
 // ---- Fluid discovery loading ----
@@ -457,8 +479,6 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
       }
     }
 
-    // Fluid positions
-    mc.add(`${addr}:fluidPositions`, FLUID_POSITIONS_RESOLVER_ADDRESS, FLUID_POSITIONS_RESOLVER_ABI, 'getPositionsForAddress', [addr]);
   }
 
   // Market data is per-market, not per-wallet; add once
@@ -475,14 +495,22 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
     }
   }
 
+  // Fluid positions — separate multicall with logErrors:false because
+  // PositionsResolver returns 0x for wallets with no NFT positions
+  const fluidMc = createMulticaller(provider, { context: `WalletScanner:fluid:${chain}` });
+  for (const w of wallets) {
+    fluidMc.add(`${w.address}:fluidPositions`, FLUID_POSITIONS_RESOLVER_ADDRESS, FLUID_POSITIONS_RESOLVER_ABI, 'getPositionsForAddress', [w.address]);
+  }
+
   // Fetch ETH/USD price for USD estimates (use provided value if available)
-  const [mcResult, fetchedEthPrice] = await Promise.all([
+  const [mcResult, fluidResult, fetchedEthPrice] = await Promise.all([
     mc.execute(),
+    fluidMc.execute({ logErrors: false }),
     ethPriceUsdOpt ? Promise.resolve(null) : fetchChainlinkEthUsd(provider, chain),
   ]);
   const ethPriceUsd = ethPriceUsdOpt || fetchedEthPrice;
 
-  const { values } = mcResult;
+  const values = { ...mcResult.values, ...fluidResult.values };
 
   // ---- Pre-parse morpho market data (shared across wallets) ----
 

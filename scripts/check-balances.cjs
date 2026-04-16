@@ -228,17 +228,35 @@ function loadEulerVaults(chain) {
         collateralVault: m.raw.collateralVault,
         collateral: { address: m.collateral.address, symbol: m.collateral.symbol, decimals: m.collateral.decimals },
         loan: { address: m.loan.address, symbol: m.loan.symbol, decimals: m.loan.decimals },
+        ltv: m.ltv || 0,
       }));
   } catch {
     return [];
   }
 }
 
+const MAX_EULER_VAULTS_PER_PAIR = 5;
+
 function filterEulerVaultsByTokens(vaults, chain) {
   const tokenAddrs = new Set((TOKENS[chain] || []).map(function(t) { return t[1].toLowerCase(); }));
-  return vaults.filter(function(v) {
-    return tokenAddrs.has(v.collateral.address.toLowerCase()) || tokenAddrs.has(v.loan.address.toLowerCase());
-  });
+
+  // Require BOTH collateral and loan to be known tokens, then cap per pair
+  const byPair = new Map();
+  for (const v of vaults) {
+    const c = v.collateral.address.toLowerCase();
+    const l = v.loan.address.toLowerCase();
+    if (!tokenAddrs.has(c) || !tokenAddrs.has(l)) continue;
+    const key = [c, l].sort().join(':');
+    if (!byPair.has(key)) byPair.set(key, []);
+    byPair.get(key).push(v);
+  }
+
+  const result = [];
+  for (const group of byPair.values()) {
+    group.sort(function(a, b) { return (b.ltv || 0) - (a.ltv || 0); });
+    result.push(...group.slice(0, MAX_EULER_VAULTS_PER_PAIR));
+  }
+  return result;
 }
 
 function loadFluidVaults(chain) {
