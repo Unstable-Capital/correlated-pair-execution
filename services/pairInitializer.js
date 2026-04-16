@@ -761,8 +761,8 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
           });
         }
       } catch (err) {
-        console.error('[Main] Flash loan pre-approval failed:', err);
-        process.exit(1);
+        console.error(`${pairPrefix} [Main] Flash loan pre-approval failed:`, err);
+        throw err;
       }
     }
     // ========== End Pre-Approvals ==========
