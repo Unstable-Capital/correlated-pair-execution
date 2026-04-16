@@ -19,8 +19,8 @@ import { EulerEarningProvider } from "./providers/eulerEarningProvider.js";
 
 const EULER_CONTRACTS = {
   mainnet: {
-    perspective: '0xC40a3109B1070DEca29e45f5c55B47e36Aa3a3B0',
-    utilsLens: '0xB0f73a651A09A93A2a27fda14E9bFB4e62E81550',
+    perspective: '0xB30f23bc5F93F097B3A699f71B0b1718Fc82e182',
+    utilsLens: '0x1B6E0b25Fef3131f5F461B000cC69d2611Af2D95',
   },
 };
 
