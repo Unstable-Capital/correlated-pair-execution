@@ -2751,7 +2751,7 @@ Examples:
     // Skip signal commands for pairs that have already had a failure
     if ((isSignalArm || isSignalInject) && csvPairIndex != null && failedPairs.has(csvPairIndex)) {
       print(`[CommandFile] [${i + 1}/${totalCount}] [${ts()}] SKIPPED: pair ${csvPairIndex} had a prior failure — "${command}" (${entry._comment ?? ''})`);
-      return { index: i, command, pair: pairIndex, skipped: true, reason: `pair ${csvPairIndex} aborted after earlier failure` };
+      return { index: i, command, pair: pairIndex, csvPairIndex, skipped: true, reason: `pair ${csvPairIndex} aborted after earlier failure` };
     }
 
     print(`\n[CommandFile] [${i + 1}/${totalCount}] [${ts()}] pair=${pairIndex} cmd="${command}"`);
@@ -2760,7 +2760,7 @@ Examples:
       // Common validation
       if (!pair.executor.isPaused()) {
         if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-        return { index: i, command, pair: pairIndex, success: false, error: 'Executor not paused (manualSignal must be true)' };
+        return { index: i, command, pair: pairIndex, csvPairIndex, success: false, error: 'Executor not paused (manualSignal must be true)' };
       }
 
       let eventName, startFn;
@@ -2771,11 +2771,11 @@ Examples:
         const signalToArm = signalArg && VALID_SIGNALS.includes(signalArg) ? signalArg : null;
         if (signalArg && !signalToArm) {
           if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-          return { index: i, command, pair: pairIndex, success: false, error: `Invalid signal: ${signalArg}` };
+          return { index: i, command, pair: pairIndex, csvPairIndex, success: false, error: `Invalid signal: ${signalArg}` };
         }
         if (!pair.executor?.armSignal) {
           if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-          return { index: i, command, pair: pairIndex, success: false, error: 'Executor does not support armSignal' };
+          return { index: i, command, pair: pairIndex, csvPairIndex, success: false, error: 'Executor does not support armSignal' };
         }
         eventName = 'armedSignalComplete';
         startFn = () => {
@@ -2789,11 +2789,11 @@ Examples:
         const bpsDiff = Number(bpsArg);
         if (!Number.isFinite(bpsDiff)) {
           if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-          return { index: i, command, pair: pairIndex, success: false, error: `Invalid BPS value: ${bpsArg}` };
+          return { index: i, command, pair: pairIndex, csvPairIndex, success: false, error: `Invalid BPS value: ${bpsArg}` };
         }
         if (!pair.executor?.injectSignal) {
           if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-          return { index: i, command, pair: pairIndex, success: false, error: 'Executor does not support injectSignal' };
+          return { index: i, command, pair: pairIndex, csvPairIndex, success: false, error: 'Executor does not support injectSignal' };
         }
 
         // DC pairs: arm + wait for block trigger (two-phase)
@@ -2805,7 +2805,8 @@ Examples:
             print(`[CommandFile] [${i + 1}/${totalCount}] [${ts()}] pair=${pairIndex} DC inject ${sign}${bpsDiff} BPS — insufficient data, skipping`);
             return {
               index: i, command, pair: pairIndex, label: pair.label,
-              success: true, action: null,
+              csvPairIndex,
+              success: false, action: null,
               error: 'Insufficient data for DC signal injection',
             };
           }
@@ -2816,6 +2817,7 @@ Examples:
           await _waitForBlocks(pair.executor, blocksToWait, dcTimeoutMs);
           return {
             index: i, command, pair: pairIndex, label: pair.label,
+            csvPairIndex,
             success: true, action: info.expectedSignal, error: null,
           };
         }
@@ -2825,9 +2827,11 @@ Examples:
         if (!tradeInfo) {
           const sign = bpsDiff >= 0 ? '+' : '';
           print(`[CommandFile] [${ts()}] pair=${pairIndex} inject ${sign}${bpsDiff} BPS — insufficient data, skipping`);
+          if (csvPairIndex != null) failedPairs.add(csvPairIndex);
           return {
             index: i, command, pair: pairIndex, label: pair.label,
-            success: true, action: null, position: null,
+            csvPairIndex,
+            success: false, action: null, position: null,
             error: 'Insufficient data for signal injection',
           };
         }
@@ -2867,11 +2871,15 @@ Examples:
         if (result == null) {
           print(`[CommandFile] [${ts()}] Command ${i} pipeline completed with no result (quote rejection or no signal)`);
         }
+        const txConfirmed = result != null && result.successfulTxHashes.length > 0;
         return {
           index: i, command, pair: pairIndex, label: pair.label,
-          success: true,
+          csvPairIndex,
+          success: result != null,
           action: result?.action ?? null,
           position: result?.position ?? null,
+          txConfirmed,
+          txHashes: result?.successfulTxHashes ?? [],
           error: result == null ? 'Pipeline returned no result' : null,
         };
       } catch (err) {
@@ -2879,7 +2887,9 @@ Examples:
         console.error(`[CommandFile] [${ts()}] Command ${i} failed: ${err.message}`);
         return {
           index: i, command, pair: pairIndex, label: pair.label,
+          csvPairIndex,
           success: false, error: err.message,
+          txConfirmed: false, txFailed: true,
         };
       }
     } else {
@@ -2893,24 +2903,24 @@ Examples:
         const modeLabel = pair.mode === 'dataCollection' ? 'DC ' : '';
         print(`[CommandFile] [${ts()}] Paused ${modeLabel}pair ${pairIndex} (${pair.label})`);
         if (pair.logStream) writeToStream(pair.logStream, `[Pair ${pairIndex}]`, '[REPL] Paused');
-        return { index: i, command, pair: pairIndex, success: true };
+        return { index: i, command, pair: pairIndex, csvPairIndex, success: true };
       }
       if (cmdName === 'resume' || cmdName === 'r') {
         if (pair.executor?.resume) pair.executor.resume();
         const modeLabel = pair.mode === 'dataCollection' ? 'DC ' : '';
         print(`[CommandFile] [${ts()}] Resumed ${modeLabel}pair ${pairIndex} (${pair.label})`);
         if (pair.logStream) writeToStream(pair.logStream, `[Pair ${pairIndex}]`, '[REPL] Resumed');
-        return { index: i, command, pair: pairIndex, success: true };
+        return { index: i, command, pair: pairIndex, csvPairIndex, success: true };
       }
 
       // Safe non-pair commands (don't read this.activePairIndex)
       if (SAFE_COMMANDS.has(cmdName)) {
         try {
           await this.handleCommand(command);
-          return { index: i, command, pair: pairIndex, success: true };
+          return { index: i, command, pair: pairIndex, csvPairIndex, success: true };
         } catch (err) {
           console.error(`[CommandFile] [${ts()}] Command ${i} failed: ${err.message}`);
-          return { index: i, command, pair: pairIndex, success: false, error: err.message };
+          return { index: i, command, pair: pairIndex, csvPairIndex, success: false, error: err.message };
         }
       }
 
@@ -2920,16 +2930,16 @@ Examples:
         if (!ipSub || ipSub === 'stats') {
           try {
             await this.handleCommand(command);
-            return { index: i, command, pair: pairIndex, success: true };
+            return { index: i, command, pair: pairIndex, csvPairIndex, success: true };
           } catch (err) {
             console.error(`[CommandFile] [${ts()}] Command ${i} failed: ${err.message}`);
-            return { index: i, command, pair: pairIndex, success: false, error: err.message };
+            return { index: i, command, pair: pairIndex, csvPairIndex, success: false, error: err.message };
           }
         }
       }
 
       // All other commands rejected in parallel mode
-      return { index: i, command, pair: pairIndex, success: false, error: 'Command not supported in parallel command-file mode' };
+      return { index: i, command, pair: pairIndex, csvPairIndex, success: false, error: 'Command not supported in parallel command-file mode' };
     }
   }
 
@@ -2966,6 +2976,17 @@ Examples:
     print(`\n[CommandFile] Executing ${commands.length} command(s) from ${path.basename(filePath)}`);
 
     const startedAt = new Date().toISOString();
+
+    // Count expected signal inject commands per CSV pair (excluding skip=true)
+    const expectedInjects = new Map();
+    for (const entry of commands) {
+      const cmd = typeof entry.command === 'string' ? entry.command.toLowerCase() : '';
+      if (entry.pair != null && cmd.startsWith('signal inject') && !entry.skip) {
+        expectedInjects.set(entry.pair, (expectedInjects.get(entry.pair) ?? 0) + 1);
+      }
+    }
+    const pairModeMap = new Map();
+    const pairLabelMap = new Map();
 
     // --- Pre-processing phase: resolve pairs and group by (chain, walletIndex) ---
     const results = new Array(commands.length); // pre-allocated, indexed by original position
@@ -3040,6 +3061,11 @@ Examples:
         continue;
       }
 
+      if (csvPairIndex != null && !pairModeMap.has(csvPairIndex)) {
+        pairModeMap.set(csvPairIndex, pair.mode ?? 'trade');
+        pairLabelMap.set(csvPairIndex, pair.label ?? `pair_${csvPairIndex}`);
+      }
+
       // Compute group key and add to group
       const groupKey = `${pair.chain}|${pair.walletIndex}`;
       if (!groupMap.has(groupKey)) groupMap.set(groupKey, []);
@@ -3079,9 +3105,53 @@ Examples:
       for (const p of gfp) failedPairs.add(p);
     }
 
-    // --- Write test report ---
+    // --- Build per-pair stats ---
     const denseResults = results.filter(r => r != null);
     const pairAborted = denseResults.filter(r => r.skipped && r.reason?.includes('aborted after earlier failure')).length;
+
+    const pairStats = {};
+    for (const [csvPairIdx, count] of expectedInjects) {
+      pairStats[csvPairIdx] = {
+        label: pairLabelMap.get(csvPairIdx) ?? `pair_${csvPairIdx}`,
+        mode: pairModeMap.get(csvPairIdx) ?? 'trade',
+        commands: count,
+        succeeded: 0,
+        failed: 0,
+        txConfirmed: 0,
+        txFailed: 0,
+      };
+    }
+
+    for (const r of denseResults) {
+      const rCmd = typeof r.command === 'string' ? r.command.toLowerCase() : '';
+      if (!rCmd.startsWith('signal inject')) continue;
+      if (r.skipped) continue;
+      const pid = r.csvPairIndex ?? r.pair;
+      if (pid == null || !pairStats[pid]) continue;
+      const ps = pairStats[pid];
+      if (r.success) ps.succeeded++;
+      else ps.failed++;
+      if (r.txConfirmed) ps.txConfirmed++;
+      if (r.txFailed) ps.txFailed++;
+    }
+
+    const pairsWithIncompleteTrading = [];
+    for (const [pidStr, ps] of Object.entries(pairStats)) {
+      const pid = Number(pidStr);
+      if (ps.mode === 'dataCollection') {
+        ps.pairResult = 'exempt';
+      } else if (ps.txConfirmed >= ps.commands) {
+        ps.pairResult = 'complete';
+      } else {
+        ps.pairResult = 'incomplete';
+        pairsWithIncompleteTrading.push(pid);
+      }
+    }
+
+    const totalTxConfirmed = Object.values(pairStats).reduce((s, ps) => s + ps.txConfirmed, 0);
+    const totalTxFailed = Object.values(pairStats).reduce((s, ps) => s + ps.txFailed, 0);
+
+    // --- Write test report ---
     const report = {
       commandFile: path.basename(filePath),
       startedAt,
@@ -3092,6 +3162,12 @@ Examples:
       succeeded: denseResults.filter(r => !r.skipped && r.success).length,
       failed: denseResults.filter(r => !r.skipped && !r.success).length,
       failedPairs: [...failedPairs],
+      pairStats,
+      summary: {
+        totalTxConfirmed,
+        totalTxFailed,
+        pairsWithIncompleteTrading,
+      },
       results: denseResults,
     };
 
@@ -3107,7 +3183,14 @@ Examples:
     // Summary
     const abortedMsg = pairAborted > 0 ? `, ${pairAborted} pair-aborted` : '';
     print(`\n[CommandFile] Done: ${report.succeeded}/${report.totalCommands} succeeded, ${report.failed} failed${abortedMsg}`);
+    print(`[CommandFile] TX summary: ${totalTxConfirmed} confirmed, ${totalTxFailed} failed`);
 
+    if (pairsWithIncompleteTrading.length > 0) {
+      print(`[CommandFile] Pairs with incomplete trading: ${pairsWithIncompleteTrading.join(', ')}`);
+    }
+    if (report.failed > 0 && pairsWithIncompleteTrading.length === 0) {
+      console.warn(`[CommandFile] WARNING: ${report.failed} command(s) failed, but all trade pairs completed`);
+    }
     if (report.failed > 0) {
       print('[CommandFile] Failed commands:');
       for (const r of denseResults.filter(r => !r.skipped && !r.success)) {
@@ -3119,7 +3202,7 @@ Examples:
     }
 
     // Exit with appropriate code via shutdown (flushes loggers, stops WS, then exits)
-    const exitCode = report.failed > 0 ? 1 : 0;
+    const exitCode = pairsWithIncompleteTrading.length > 0 ? 1 : 0;
     this.onStop(exitCode);
   }
 

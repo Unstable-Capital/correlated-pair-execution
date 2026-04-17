@@ -181,10 +181,11 @@ export class SignalExecutor {
 
       return {
         position: result.position,
-        positionData: resultPositionData, // Return for REPL display
+        positionData: resultPositionData,
         action,
         signal,
-        thresholds: dryRun ? thresholds : undefined, // Include thresholds in dry-run for debugging
+        successfulTxHashes,
+        thresholds: dryRun ? thresholds : undefined,
       };
     } catch (err) {
       // Check if any transaction succeeded before the error
