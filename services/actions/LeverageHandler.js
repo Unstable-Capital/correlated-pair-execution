@@ -214,8 +214,19 @@ export class LeverageHandler extends ActionHandler {
     // flashLoan config is keyed by debt (borrow) slot after auto-correction, so check against debtSlot
     const debtSlot = collateralSlot === 'token0' ? 'token1' : 'token0';
     if (combined || (cfg && useFlashLoan(cfg.flashLoan, debtSlot) && cfg.flashLoanExecutor)) {
-      const flashLoanFn = combined ? flashLoanDeleverageAndSupply : flashLoanDeleverage;
-      console.log(`[LeverageHandler] Using flash loan for ${collateralSlot} ${combined ? 'deleverage+supply' : 'deleverage'}`);
+      let useCombined = combined;
+
+      if (combined) {
+        const supplySlot = debtSlot;
+        const hasEarning = !!lendingProviderManager.bestMarkets.bestEarning?.[supplySlot];
+        if (!hasEarning) {
+          console.warn(`[LeverageHandler] No earning provider for ${supplySlot} — falling back to plain deleverage (skipping supply step)`);
+          useCombined = false;
+        }
+      }
+
+      const flashLoanFn = useCombined ? flashLoanDeleverageAndSupply : flashLoanDeleverage;
+      console.log(`[LeverageHandler] Using flash loan for ${collateralSlot} ${useCombined ? 'deleverage+supply' : 'deleverage'}`);
 
       txResult = await flashLoanFn({
         collateralSlot,
