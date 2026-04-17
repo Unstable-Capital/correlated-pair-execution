@@ -353,11 +353,15 @@ async function main() {
     for (const { result, index } of failures) {
       console.error(`[Main] Pair ${index} failed to initialize:`, result.reason);
     }
-    if (failures.length === pairCount) {
-      console.error('[Main] All pairs failed to initialize, exiting');
+    if (config.runType === 'live') {
+      console.error(`[Main] Live run: ${failures.length}/${pairCount} pair(s) failed to initialize, exiting`);
       process.exit(1);
     }
-    console.warn(`[Main] ${failures.length}/${pairCount} pairs failed, continuing with successful pairs`);
+    if (failures.length === pairCount) {
+      console.warn(`[Main] All ${pairCount} pairs failed to initialize, continuing with 0 active pairs`);
+    } else {
+      console.warn(`[Main] ${failures.length}/${pairCount} pairs failed, continuing with successful pairs`);
+    }
   }
 
   // Periodic memory logging (every 5 minutes)
