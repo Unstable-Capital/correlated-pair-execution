@@ -369,7 +369,7 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
     console.log(`[Pair ${i}] [Main] TokenService initialized: ${cfg.tokenService}`);
   } catch (error) {
     console.error(`[Pair ${i}] [Main] Failed to initialize TokenService:`, error);
-    process.exit(1);
+    throw error;
   }
 
   // Ensure configured token addresses match pool's token0/token1 ordering
@@ -380,7 +380,7 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
       console.log(`[Pair ${i}] [Main] Uniswap pool token addresses match config.`);
     } catch (error) {
       console.error(`[Pair ${i}] [Main] Uniswap pool token addresses verification failed:`, error?.message || error);
-      process.exit(1);
+      throw error;
     }
   } else {
     console.log(`[Pair ${i}] [Main] Skipping pool token ordering check for ${cfg.dex} pool`);
@@ -395,15 +395,15 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
     console.log(`[Pair ${i}] [Main] Slippage config validated for ${sym0}↔${sym1}`);
   } catch (error) {
     console.error(`[Pair ${i}] [Main] Slippage config validation failed:`, error.message);
-    process.exit(1);
+    throw error;
   }
 
   // Create per-pair data directory under run root (timestamp/chain_token0_token1/data)
   const pairFolder = `${cfg.chain}_${cfg.tokenService.getSymbol('token0')}_${cfg.tokenService.getSymbol('token1')}`;
   const dataDir = path.join(runRootDir, pairFolder, 'data');
-  try { fs.mkdirSync(dataDir, { recursive: true }); } catch {
+  try { fs.mkdirSync(dataDir, { recursive: true }); } catch (error) {
     console.error(`[Pair ${i}] [Main] Failed to create data directory: ${dataDir}`);
-    process.exit(1);
+    throw error;
   }
 
   // Resolve log directory and create streams only if logging is enabled
@@ -556,7 +556,7 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
       });
     } catch (error) {
       console.error('[Main] Failed to fetch initial position:', error);
-      process.exit(1);
+      throw error;
     }
 
     const tradingLtvs = cfg.lendingProviderManager.getActiveMarketTradingLtv();
@@ -594,7 +594,7 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
           console.log(`[Pair ${i}] [Main] Nonce cache refreshed after deploy`);
         } catch (err) {
           console.error(`[Pair ${i}] [Main] FlashLoanExecutor deployment failed for ${cfg.chain} wallet ${walletIndex}: ${err.message}`);
-          process.exit(1);
+          throw err;
         }
       }
 
@@ -696,8 +696,7 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
           const totalNetUsd = tokenNetUsd + otherNetUsd;
 
           if (totalNetUsd <= 0) {
-            console.error(`[Main] ${slot}: Total net position value is ${totalNetUsd.toFixed(2)} USD (unhealthy position)`);
-            process.exit(1);
+            throw new Error(`${slot}: Total net position value is ${totalNetUsd.toFixed(2)} USD (unhealthy position)`);
           }
 
           const maxTradeSizeUsd = maxLeverage * totalNetUsd;
@@ -705,8 +704,7 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
           // Convert to debt token (the other slot) for flash loan
           const debtPriceUsd = Number(otherPos.usdPrice);
           if (debtPriceUsd <= 0) {
-            console.error(`[Main] Invalid debt price for ${otherSlot}: ${debtPriceUsd}`);
-            process.exit(1);
+            throw new Error(`Invalid debt price for ${otherSlot}: ${debtPriceUsd}`);
           }
           const maxTradeSize = maxTradeSizeUsd / debtPriceUsd;
 
@@ -726,8 +724,7 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
           );
 
           if (!liquidityResult.available) {
-            console.error(`[Main] Insufficient flash loan liquidity for ${slot}: ${liquidityResult.error}`);
-            process.exit(1);
+            throw new Error(`Insufficient flash loan liquidity for ${slot}: ${liquidityResult.error}`);
           }
 
           console.log(`[Main] ${slot}: ${liquidityResult.provider} has sufficient liquidity (${ethers.formatUnits(liquidityResult.liquidity, otherDecimals)} ${otherSlot})`);
@@ -751,7 +748,7 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
         await preApproveTokens({ cfg, pairPrefix });
       } catch (err) {
         console.error('[Main] Token pre-approval failed:', err);
-        process.exit(1);
+        throw err;
       }
     }
 
