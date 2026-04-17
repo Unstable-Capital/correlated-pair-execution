@@ -147,10 +147,10 @@ const EVAULT_ABI = [
 ];
 
 const FLUID_POSITIONS_RESOLVER_ABI = [
-  'function getPositionsForAddress(address user) view returns (tuple(uint256 nftId, address vault, uint256 supply, uint256 borrow)[])',
+  'function getAllVaultPositions(address vault_) view returns (tuple(uint256 nftId, address owner, uint256 supply, uint256 borrow)[])',
 ];
 
-const FLUID_POSITIONS_RESOLVER_ADDRESS = '0x7a215c21aeC1FF43FA5318ed843AAdf5A6A5fbf7';
+const FLUID_POSITIONS_RESOLVER_ADDRESS = '0xaA21a86030EAa16546A759d2d10fd3bF9D053Bc7';
 
 const mc3Iface = new ethers.Interface(MC3_ABI);
 const erc20Iface = new ethers.Interface(ERC20_ABI);
@@ -418,9 +418,11 @@ async function checkChain(chain) {
     }
   }
 
-  // Fluid positions
-  calls.push({ target: FLUID_POSITIONS_RESOLVER_ADDRESS, allowFailure: true, callData: fluidPosIface.encodeFunctionData('getPositionsForAddress', [walletAddress]) });
-  callMeta.push({ type: 'fluidPositions' });
+  // Fluid positions — one call per known vault
+  for (const [vaultAddr] of fluidVaultMeta) {
+    calls.push({ target: FLUID_POSITIONS_RESOLVER_ADDRESS, allowFailure: true, callData: fluidPosIface.encodeFunctionData('getAllVaultPositions', [vaultAddr]) });
+    callMeta.push({ type: 'fluidPositions', vaultAddr });
+  }
 
   const results = await mc3.aggregate3(calls);
 
@@ -435,7 +437,7 @@ async function checkChain(chain) {
   const eulerCollMap = new Map();    // collateralVault -> { shares, symbol, decimals }
   const eulerShareRatioMap = new Map(); // collateralVault -> shareRatio (BigInt)
   const eulerDebtMap = new Map();    // borrowVault -> { debt, symbol, decimals }
-  let fluidPositionsRaw = null;
+  const fluidVaultResults = new Map();
 
   // Known decimals from our token list
   const knownDecimals = new Map();
@@ -495,7 +497,8 @@ async function checkChain(chain) {
         const debt = evaultIface.decodeFunctionResult('debtOf', returnData)[0];
         eulerDebtMap.set(meta.borrowVault, { debt: BigInt(debt), symbol: meta.symbol, decimals: meta.decimals });
       } else if (meta.type === 'fluidPositions') {
-        fluidPositionsRaw = fluidPosIface.decodeFunctionResult('getPositionsForAddress', returnData)[0];
+        const allPositions = fluidPosIface.decodeFunctionResult('getAllVaultPositions', returnData)[0];
+        fluidVaultResults.set(meta.vaultAddr, allPositions);
       }
     } catch {
       // Decode failure — skip
@@ -635,28 +638,27 @@ async function checkChain(chain) {
     console.log(`\n  Euler V2: no positions (checked ${eulerVaults.length} vaults)`);
   }
 
-  // Fluid positions
+  // Fluid positions — filter per-vault results by wallet address
   const activeFluid = [];
-  if (fluidPositionsRaw != null) {
-    try {
-      for (const pos of fluidPositionsRaw) {
-        const vaultAddr = pos[1];
-        const supply = BigInt(pos[2]);
-        const borrow = BigInt(pos[3]);
-        if (supply === 0n && borrow === 0n) continue;
-        const meta = fluidVaultMeta.get(vaultAddr.toLowerCase());
-        activeFluid.push({
-          vaultId: meta ? meta.vaultId : 0,
-          collSymbol: meta ? meta.collateral.symbol : 'unknown',
-          collDecimals: meta ? meta.collateral.decimals : 18,
-          loanSymbol: meta ? meta.loan.symbol : 'unknown',
-          loanDecimals: meta ? meta.loan.decimals : 18,
-          supply,
-          borrow,
-        });
-      }
-    } catch {
-      // PositionsResolver may return unexpected data for T4 vaults
+  const walletLower = walletAddress.toLowerCase();
+  for (const [vaultAddr, positions] of fluidVaultResults) {
+    if (!Array.isArray(positions)) continue;
+    const meta = fluidVaultMeta.get(vaultAddr.toLowerCase());
+    for (const pos of positions) {
+      const owner = (pos.owner ?? pos[1])?.toLowerCase?.();
+      if (owner !== walletLower) continue;
+      const supply = BigInt(pos.supply ?? pos[2] ?? 0);
+      const borrow = BigInt(pos.borrow ?? pos[3] ?? 0);
+      if (supply === 0n && borrow === 0n) continue;
+      activeFluid.push({
+        vaultId: meta ? meta.vaultId : 0,
+        collSymbol: meta ? meta.collateral.symbol : 'unknown',
+        collDecimals: meta ? meta.collateral.decimals : 18,
+        loanSymbol: meta ? meta.loan.symbol : 'unknown',
+        loanDecimals: meta ? meta.loan.decimals : 18,
+        supply,
+        borrow,
+      });
     }
   }
 

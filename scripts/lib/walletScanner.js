@@ -103,10 +103,10 @@ const EVAULT_ABI = [
 ];
 
 const FLUID_POSITIONS_RESOLVER_ABI = [
-  'function getPositionsForAddress(address user) view returns (tuple(uint256 nftId, address vault, uint256 supply, uint256 borrow)[])',
+  'function getAllVaultPositions(address vault_) view returns (tuple(uint256 nftId, address owner, uint256 supply, uint256 borrow)[])',
 ];
 
-const FLUID_POSITIONS_RESOLVER_ADDRESS = '0x7a215c21aeC1FF43FA5318ed843AAdf5A6A5fbf7';
+const FLUID_POSITIONS_RESOLVER_ADDRESS = '0xaA21a86030EAa16546A759d2d10fd3bF9D053Bc7';
 
 // Stablecoin symbols (always ~$1)
 const STABLECOIN_SYMBOLS = new Set([
@@ -495,11 +495,14 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
     }
   }
 
-  // Fluid positions — separate multicall with logErrors:false because
-  // PositionsResolver returns 0x for wallets with no NFT positions
+  // Fluid positions — query per-vault, then filter by wallet owner
   const fluidMc = createMulticaller(provider, { context: `WalletScanner:fluid:${chain}` });
-  for (const w of wallets) {
-    fluidMc.add(`${w.address}:fluidPositions`, FLUID_POSITIONS_RESOLVER_ADDRESS, FLUID_POSITIONS_RESOLVER_ABI, 'getPositionsForAddress', [w.address]);
+  if (fluidVaultMeta.size > 0) {
+    for (const [vaultAddr] of fluidVaultMeta) {
+      fluidMc.add(`vault:${vaultAddr}`, FLUID_POSITIONS_RESOLVER_ADDRESS, FLUID_POSITIONS_RESOLVER_ABI, 'getAllVaultPositions', [vaultAddr]);
+    }
+  } else {
+    console.log(`[WalletScanner:fluid:${chain}] No Fluid vault snapshots — skipping position scan`);
   }
 
   // Fetch ETH/USD price for USD estimates (use provided value if available)
@@ -510,7 +513,32 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
   ]);
   const ethPriceUsd = ethPriceUsdOpt || fetchedEthPrice;
 
-  const values = { ...mcResult.values, ...fluidResult.values };
+  const values = { ...mcResult.values };
+
+  // Build wallet → fluid positions lookup from per-vault results
+  const walletSet = new Set(wallets.map(w => w.address.toLowerCase()));
+  const fluidByWallet = new Map();
+  for (const [vaultAddr, meta] of fluidVaultMeta) {
+    const positions = fluidResult.values[`vault:${vaultAddr}`];
+    if (!positions || !Array.isArray(positions)) continue;
+    for (const pos of positions) {
+      const owner = (pos.owner ?? pos[1])?.toLowerCase?.();
+      const supply = BigInt(pos.supply ?? pos[2] ?? 0);
+      const borrow = BigInt(pos.borrow ?? pos[3] ?? 0);
+      if (supply === 0n && borrow === 0n) continue;
+      if (!walletSet.has(owner)) continue;
+      if (!fluidByWallet.has(owner)) fluidByWallet.set(owner, []);
+      fluidByWallet.get(owner).push({
+        vaultAddress: vaultAddr,
+        vaultId: meta.vaultId ?? 0,
+        collSymbol: meta.collateral?.symbol ?? 'unknown',
+        collDecimals: meta.collateral?.decimals ?? 18,
+        loanSymbol: meta.loan?.symbol ?? 'unknown',
+        loanDecimals: meta.loan?.decimals ?? 18,
+        supply, borrow,
+      });
+    }
+  }
 
   // ---- Pre-parse morpho market data (shared across wallets) ----
 
@@ -673,33 +701,8 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
       }
     }
 
-    // Fluid positions
-    const fluidPositions = [];
-    const fluidPosRaw = values[`${addr}:fluidPositions`];
-    if (fluidPosRaw != null) {
-      try {
-        for (const pos of fluidPosRaw) {
-          const vaultAddr = pos[1];
-          const supply = BigInt(pos[2]);
-          const borrow = BigInt(pos[3]);
-          if (supply === 0n && borrow === 0n) continue;
-
-          const meta = fluidVaultMeta.get(vaultAddr.toLowerCase());
-          fluidPositions.push({
-            vaultAddress: vaultAddr,
-            vaultId: meta?.vaultId ?? 0,
-            collSymbol: meta?.collateral?.symbol ?? 'unknown',
-            collDecimals: meta?.collateral?.decimals ?? 18,
-            loanSymbol: meta?.loan?.symbol ?? 'unknown',
-            loanDecimals: meta?.loan?.decimals ?? 18,
-            supply,
-            borrow,
-          });
-        }
-      } catch {
-        // Fluid PositionsResolver may return unexpected data for T4 vaults
-      }
-    }
+    // Fluid positions (pre-built from per-vault queries)
+    const fluidPositions = fluidByWallet.get(addr.toLowerCase()) || [];
 
     // Detect isLeveraged
     const isLeveraged = detectLeveraged(aavePositions, morphoPositions, morphoMktData, pairs, compoundV3Positions, eulerPositions, fluidPositions);

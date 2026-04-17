@@ -617,9 +617,9 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
       cfg.lendingProviderManager.setExecutorAddress(flashLoanExecutorAddress);
 
       // Re-fetch positions including executor-owned Fluid NFTs.
-      // The initial fetchPosition() at line 550 ran BEFORE the executor was known,
-      // so Fluid providers only queried getPositionsForAddress(userAddress).
-      // After setExecutorAddress(), their getMulticallSpecs() will include the executor query.
+      // The initial fetchPosition() ran BEFORE the executor was known,
+      // so Fluid providers couldn't filter getAllVaultPositions() by executor owner.
+      // After setExecutorAddress(), readPosition() will match executor-owned positions.
       await fetchPosition({
         tokenService: cfg.tokenService,
         userAddress: cfg.signer.address,

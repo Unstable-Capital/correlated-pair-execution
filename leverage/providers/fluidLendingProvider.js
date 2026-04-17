@@ -124,13 +124,13 @@ const FLUID_VAULT_RESOLVER_ABI = [
   ))`,
 ];
 
-// PositionsResolver — user position data per vault (NFT-based)
+// VaultPositionsResolver — all positions in a specific vault (NFT-based)
 const FLUID_POSITIONS_RESOLVER_ABI = [
-  'function getPositionsForAddress(address user) view returns (tuple(uint256 nftId, address vault, uint256 supply, uint256 borrow)[])',
+  'function getAllVaultPositions(address vault_) view returns (tuple(uint256 nftId, address owner, uint256 supply, uint256 borrow)[])',
 ];
 
 const FLUID_VAULT_RESOLVER_ADDRESS = '0xA5C3E16523eeeDDcC34706b0E6bE88b4c6EA95cC';
-const FLUID_POSITIONS_RESOLVER_ADDRESS = '0x7a215c21aeC1FF43FA5318ed843AAdf5A6A5fbf7';
+const FLUID_POSITIONS_RESOLVER_ADDRESS = '0xaA21a86030EAa16546A759d2d10fd3bF9D053Bc7';
 
 // Collateral factor precision: uint16 where value / 10000 = 0-1 ratio
 const CF_PRECISION = 10000;
@@ -205,14 +205,13 @@ export class FluidLendingProvider extends BaseProvider {
     this.executorAddress = addr;
     console.log(`[FluidLendingProvider ${this.id}] Executor address set: ${addr}`);
     const keys = this._cacheKeys();
-    this.cache.invalidate(keys.executorPositions);
+    this.cache.invalidate(keys.allVaultPositions);
   }
 
   /** @private */
   _cacheKeys() {
     return {
-      positions: `${this.id}:positions`,
-      executorPositions: `${this.id}:executorPositions`,
+      allVaultPositions: `${this.id}:allVaultPositions`,
       vaultData: `${this.id}:vaultData`,
     };
   }
@@ -227,23 +226,13 @@ export class FluidLendingProvider extends BaseProvider {
     const specs = [];
     const keys = this._cacheKeys();
 
-    if (!this.cache.isValid(keys.positions)) {
+    if (!this.cache.isValid(keys.allVaultPositions)) {
       specs.push({
-        name: keys.positions,
+        name: keys.allVaultPositions,
         target: FLUID_POSITIONS_RESOLVER_ADDRESS,
         abi: FLUID_POSITIONS_RESOLVER_ABI,
-        method: 'getPositionsForAddress',
-        args: [userAddress],
-      });
-    }
-
-    if (this.executorAddress && !this.cache.isValid(keys.executorPositions)) {
-      specs.push({
-        name: keys.executorPositions,
-        target: FLUID_POSITIONS_RESOLVER_ADDRESS,
-        abi: FLUID_POSITIONS_RESOLVER_ABI,
-        method: 'getPositionsForAddress',
-        args: [this.executorAddress],
+        method: 'getAllVaultPositions',
+        args: [this.vaultAddress],
       });
     }
 
@@ -271,11 +260,8 @@ export class FluidLendingProvider extends BaseProvider {
       this._lastUserAddress = context.userAddress;
     }
 
-    if (values[keys.positions] !== undefined) {
-      this.cache.set(keys.positions, values[keys.positions]);
-    }
-    if (values[keys.executorPositions] !== undefined) {
-      this.cache.set(keys.executorPositions, values[keys.executorPositions]);
+    if (values[keys.allVaultPositions] !== undefined) {
+      this.cache.set(keys.allVaultPositions, values[keys.allVaultPositions]);
     }
     if (values[keys.vaultData] !== undefined) {
       this.cache.set(keys.vaultData, values[keys.vaultData]);
@@ -290,7 +276,6 @@ export class FluidLendingProvider extends BaseProvider {
   readPosition() {
     const keys = this._cacheKeys();
 
-    const positionsEntry = this.cache.get(keys.positions);
     const vaultDataEntry = this.cache.get(keys.vaultData);
 
     if (!vaultDataEntry.valid) {
@@ -304,32 +289,26 @@ export class FluidLendingProvider extends BaseProvider {
     // operate() to target a non-existent NFT on the next leverage.
     this.nftId = 0;
 
-    // Merge positions from user wallet AND executor contract
-    const positionSources = [positionsEntry.valid ? positionsEntry.value : []];
+    const allPosEntry = this.cache.get(keys.allVaultPositions);
+    const allPositions = allPosEntry.valid ? allPosEntry.value : [];
 
-    const executorEntry = this.cache.get(keys.executorPositions);
-    if (executorEntry.valid) {
-      positionSources.push(executorEntry.value);
-    }
+    // Filter positions owned by user wallet or executor contract
+    const userLower = this._lastUserAddress?.toLowerCase?.();
+    const execLower = this.executorAddress?.toLowerCase?.();
 
-    // Find all positions matching this vault address
-    // User can have multiple NFT positions per vault — aggregate supply and borrow
-    const vaultAddressLower = this.vaultAddress.toLowerCase();
     let totalSupplyWei = 0n;
     let totalBorrowWei = 0n;
 
-    for (const positions of positionSources) {
-      if (!Array.isArray(positions)) continue;
-      for (const pos of positions) {
-        const posVault = (pos.vault ?? pos[1])?.toLowerCase?.();
-        if (posVault === vaultAddressLower) {
-          totalSupplyWei += BigInt(pos.supply ?? pos[2] ?? 0);
-          totalBorrowWei += BigInt(pos.borrow ?? pos[3] ?? 0);
-          // Store matching nftId for flash loan operations
-          const posNftId = Number(pos.nftId ?? pos[0] ?? 0);
-          if (posNftId > 0) {
-            this.nftId = posNftId;
-          }
+    if (Array.isArray(allPositions)) {
+      for (const pos of allPositions) {
+        const ownerLower = (pos.owner ?? pos[1])?.toLowerCase?.();
+        if (ownerLower !== userLower && ownerLower !== execLower) continue;
+
+        totalSupplyWei += BigInt(pos.supply ?? pos[2] ?? 0);
+        totalBorrowWei += BigInt(pos.borrow ?? pos[3] ?? 0);
+        const posNftId = Number(pos.nftId ?? pos[0] ?? 0);
+        if (posNftId > 0) {
+          this.nftId = posNftId;
         }
       }
     }
@@ -425,9 +404,8 @@ export class FluidLendingProvider extends BaseProvider {
   hasCachedPosition() {
     const keys = this._cacheKeys();
     // Only require vault data — readPosition() handles missing position arrays
-    // gracefully (returns zeros). This allows the USD price fallback in
-    // readAggregatedPosition() to collect oracle-derived prices even when
-    // the PositionsResolver fails (e.g., for T4 vaults returning 0x).
+    // gracefully (returns zeros). Vault data provides oracle prices even before
+    // position data arrives.
     return this.cache.isValid(keys.vaultData);
   }
 
