@@ -34,7 +34,7 @@ import fs from 'fs';
 // ── Constants ──
 
 const GAS_ETH = {                 // Gas ETH funding amount per wallet, by chain
-  mainnet: 0.005,
+  mainnet: 0.01,
   base: 0.0005,
   arbitrum: 0.0005,
 };

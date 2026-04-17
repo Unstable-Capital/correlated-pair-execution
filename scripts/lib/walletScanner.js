@@ -508,7 +508,10 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
   // Fetch ETH/USD price for USD estimates (use provided value if available)
   const [mcResult, fluidResult, fetchedEthPrice] = await Promise.all([
     mc.execute(),
-    fluidMc.execute({ logErrors: false }),
+    fluidMc.execute({ logErrors: false }).catch(err => {
+      console.warn(`[WalletScanner:fluid:${chain}] Fluid scan failed, proceeding without: ${err.message?.slice(0, 120)}`);
+      return { values: {}, errors: {}, failedNames: [], allSucceeded: false, results: [], blockNumber: 0 };
+    }),
     ethPriceUsdOpt ? Promise.resolve(null) : fetchChainlinkEthUsd(provider, chain),
   ]);
   const ethPriceUsd = ethPriceUsdOpt || fetchedEthPrice;
