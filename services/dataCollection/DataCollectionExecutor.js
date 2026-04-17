@@ -521,8 +521,36 @@ export class DataCollectionExecutor extends EventEmitter {
         const windowResults = multiWindowResults[w];
         for (let i = 0; i < this.dcBpsValues.length; i++) {
           try {
+            const flat = windowResults[i];
+            if (!flat || flat.mu === null || typeof flat.currentValue !== 'number') continue;
+
+            const computedSignal = this.signalExecutor.stateMachine.determineSignal(
+              flat.thresholdHigh, flat.thresholdLow, flat.mu, flat.currentValue
+            );
+
+            const distanceFromMean = flat.currentValue - flat.mu;
+            const rangeHigh = flat.thresholdHigh - flat.mu;
+            const rangeLow = flat.mu - flat.thresholdLow;
+            const relativePosition = distanceFromMean >= 0
+              ? (rangeHigh > 0 ? (distanceFromMean / rangeHigh) * 100 : 0)
+              : (rangeLow > 0 ? (distanceFromMean / rangeLow) * 100 : 0);
+
+            const wrapped = {
+              thresholds: {
+                mu: flat.mu,
+                sigma: flat.sigma,
+                thresholdHigh: flat.thresholdHigh,
+                thresholdLow: flat.thresholdLow,
+                lastMidPrice: flat.lastMidPrice,
+              },
+              currentValue: flat.currentValue,
+              currentValuePercentile: flat.currentValuePercentile,
+              computedSignal,
+              relativePosition,
+            };
+
             const result = this._processComboResult(
-              this.dcWindowBlocks[w], this.dcBpsValues[i], windowResults[i], latestBlock, batchStart
+              this.dcWindowBlocks[w], this.dcBpsValues[i], wrapped, latestBlock, batchStart
             );
             if (result) {
               allCombos.push(result.record);

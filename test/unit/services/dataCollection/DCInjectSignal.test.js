@@ -662,6 +662,125 @@ await testAsync('injectSignal uses reference window mean, not full unwindowed me
   executor.stop();
 });
 
+console.log('\n--- _sweepCombos: multi-window wrapping ---');
+
+await testAsync('multi-window flat results are wrapped correctly for _processComboResult', async () => {
+  const mu = 1.00050;
+  const sigma = 0.0003;
+  const thresholdHigh = mu * 1.0001;
+  const thresholdLow = mu * 0.9999;
+  const currentValue = 1.00099;
+
+  const flatResult = {
+    mu, sigma, thresholdHigh, thresholdLow,
+    currentValue, currentValuePercentile: 95,
+    lastMidPrice: 1.00099,
+  };
+
+  const strategy = createMockStrategy();
+  const cleanData = [];
+  for (let i = 0; i < 100; i++) {
+    cleanData.push({ blockNumber: 1000 + i, lastMidPrice: 1.0 + (i * 0.00001), lidoPrice: 1.0 });
+  }
+
+  const outputFile = path.join(tempDir, `multiwin-wrap-${Date.now()}.ndjson`);
+  const executor = new DataCollectionExecutor({
+    dataStore: createMockDataStore(),
+    cleanDataManager: createMockCleanDataManager(strategy, cleanData),
+    signalExecutor: {
+      meanStrategy: {
+        computeThresholdsBatchMultiWindow: (_data, _config, windowBlocks, bpsValues) =>
+          windowBlocks.map(() => bpsValues.map(() => ({ ...flatResult }))),
+      },
+      stateMachine: {
+        determineSignal: (high, low, mean, cv) =>
+          cv >= high ? Signal.TOKEN1_BUY : cv <= low ? Signal.TOKEN0_BUY : 'NO_ACTION',
+      },
+      getThresholdInfo: () => null,
+      getThresholdInfoBatch: () => null,
+    },
+    virtualPositionTracker: new VirtualPositionTracker(),
+    ndjsonLogger: new NdjsonLogger(outputFile),
+    dcBpsValues: [1, 2],
+    dcWindowBlocks: [500],
+    dcFetchQuotes: false,
+    chain: 'base',
+    poolAddress: '0xtest',
+    pairConfig: { thresholdMethod: 'bps', signalBps: 1 },
+    queueName: `dc-multiwin-wrap-${Date.now()}`,
+  });
+
+  const result = await executor._sweepCombos({ logger: null });
+  assert.strictEqual(result.totalCombos, 2, 'should have 2 combos (1 window × 2 bps)');
+  assert.ok(result.allCombos.length > 0, 'should produce combo records');
+
+  for (const combo of result.allCombos) {
+    assert.ok(combo.mu, 'combo should have mu from wrapped thresholds');
+    assert.ok(combo.sigma, 'combo should have sigma');
+    assert.ok(combo.thresholdHigh, 'combo should have thresholdHigh');
+    assert.ok(combo.thresholdLow, 'combo should have thresholdLow');
+    assert.ok(combo.signal, 'combo should have signal from determineSignal');
+    assert.ok(typeof combo.relativePosition === 'number', 'combo should have relativePosition');
+    assert.ok(typeof combo.bpsFromMean === 'number', 'combo should have bpsFromMean');
+  }
+
+  executor.stop();
+});
+
+await testAsync('multi-window null-mu entries are skipped without errors', async () => {
+  const strategy = createMockStrategy();
+  const cleanData = [];
+  for (let i = 0; i < 100; i++) {
+    cleanData.push({ blockNumber: 1000 + i, lastMidPrice: 1.0, lidoPrice: 1.0 });
+  }
+
+  const outputFile = path.join(tempDir, `multiwin-null-${Date.now()}.ndjson`);
+  const errors = [];
+  const origError = console.error;
+  console.error = (...args) => { errors.push(args.join(' ')); };
+
+  try {
+    const executor = new DataCollectionExecutor({
+      dataStore: createMockDataStore(),
+      cleanDataManager: createMockCleanDataManager(strategy, cleanData),
+      signalExecutor: {
+        meanStrategy: {
+          computeThresholdsBatchMultiWindow: (_data, _config, windowBlocks, bpsValues) =>
+            windowBlocks.map(() => bpsValues.map(() => ({
+              mu: null, sigma: null,
+              thresholdHigh: null, thresholdLow: null,
+              currentValue: null, currentValuePercentile: null,
+              lastMidPrice: null,
+            }))),
+        },
+        stateMachine: { determineSignal: () => 'NO_ACTION' },
+        getThresholdInfo: () => null,
+        getThresholdInfoBatch: () => null,
+      },
+      virtualPositionTracker: new VirtualPositionTracker(),
+      ndjsonLogger: new NdjsonLogger(outputFile),
+      dcBpsValues: [1, 2],
+      dcWindowBlocks: [500],
+      dcFetchQuotes: false,
+      chain: 'base',
+      poolAddress: '0xtest',
+      pairConfig: { thresholdMethod: 'bps', signalBps: 1 },
+      queueName: `dc-multiwin-null-${Date.now()}`,
+    });
+
+    const result = await executor._sweepCombos({ logger: null });
+
+    assert.strictEqual(result.allCombos.length, 0, 'null-mu combos should be skipped');
+    assert.strictEqual(result.triggeredCombos.length, 0, 'no triggered combos for null-mu');
+    const dcErrors = errors.filter(e => e.includes('[DCExecutor]') && e.includes('failed:'));
+    assert.strictEqual(dcErrors.length, 0, 'should not produce error messages for null-mu skips');
+
+    executor.stop();
+  } finally {
+    console.error = origError;
+  }
+});
+
 // ========== Summary ==========
 console.log(`\nDCInjectSignal tests completed: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
