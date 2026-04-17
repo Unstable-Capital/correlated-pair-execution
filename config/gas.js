@@ -49,13 +49,13 @@ export const gasLimits = {
  *
  * On mainnet, builders prioritize txs by effective tip. A zero tip means the tx
  * has no economic value to the builder, so it gets deprioritized or dropped when
- * blocks are full. A 0.2 gwei floor ensures inclusion within 1-2 blocks via MEV Blocker.
+ * blocks are full. A small floor (0.05 gwei) ensures inclusion within 1-2 blocks.
  *
  * On L2s (Base, Arbitrum), the sequencer processes txs in FIFO order and priority
  * fee has no material effect on inclusion. Set to 0 (no floor) for L2s.
  */
 export const minPriorityFeeWei = {
-  [chainId.mainnet]:  200_000_000n,  // 0.2 gwei — increased from 0.05 for MEV Blocker inclusion
+  [chainId.mainnet]:  50_000_000n,  // 0.05 gwei
   [chainId.base]:     0n,
   [chainId.arbitrum]: 0n,
 };

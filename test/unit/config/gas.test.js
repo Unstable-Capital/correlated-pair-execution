@@ -49,10 +49,10 @@ await asyncTest('mainnet: priority fee below floor → floor applied', async () 
 
 await asyncTest('mainnet: priority fee already above floor → unchanged', async () => {
   const result = await applyPriorityFeeFloor(
-    Promise.resolve({ maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 500_000_000n }),
+    Promise.resolve({ maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 100_000_000n }),
     'mainnet'
   );
-  assert.strictEqual(result.maxPriorityFeePerGas, 500_000_000n);
+  assert.strictEqual(result.maxPriorityFeePerGas, 100_000_000n);
 });
 
 await asyncTest('mainnet: null priority fee → floor applied', async () => {
@@ -64,7 +64,7 @@ await asyncTest('mainnet: null priority fee → floor applied', async () => {
 });
 
 await asyncTest('mainnet: floor clamped to maxFeePerGas when maxFee < floor', async () => {
-  const tinyMaxFee = 10_000_000n; // less than 0.2 gwei floor
+  const tinyMaxFee = 10_000_000n; // less than 0.05 gwei floor
   const result = await applyPriorityFeeFloor(
     Promise.resolve({ maxFeePerGas: tinyMaxFee, maxPriorityFeePerGas: 0n }),
     'mainnet'
