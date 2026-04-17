@@ -146,7 +146,9 @@ export class LeverageHandler extends ActionHandler {
     let txResult;
 
     // Flash loan path (required for combined, optional for regular)
-    if (combined || (cfg && useFlashLoan(cfg.flashLoan, targetSlot) && cfg.flashLoanExecutor)) {
+    // flashLoan config is keyed by debt (borrow) slot after auto-correction, so check against debtSlot
+    const debtSlot = targetSlot === 'token0' ? 'token1' : 'token0';
+    if (combined || (cfg && useFlashLoan(cfg.flashLoan, debtSlot) && cfg.flashLoanExecutor)) {
       const flashLoanFn = combined ? flashLoanWithdrawAndLeverage : flashLoanLeverage;
       console.log(`[LeverageHandler] Using flash loan for ${targetSlot} ${combined ? 'withdraw+leverage' : 'leverage'}`);
 
@@ -209,7 +211,9 @@ export class LeverageHandler extends ActionHandler {
     let txResult;
 
     // Flash loan path (required for combined, optional for regular)
-    if (combined || (cfg && useFlashLoan(cfg.flashLoan, collateralSlot) && cfg.flashLoanExecutor)) {
+    // flashLoan config is keyed by debt (borrow) slot after auto-correction, so check against debtSlot
+    const debtSlot = collateralSlot === 'token0' ? 'token1' : 'token0';
+    if (combined || (cfg && useFlashLoan(cfg.flashLoan, debtSlot) && cfg.flashLoanExecutor)) {
       const flashLoanFn = combined ? flashLoanDeleverageAndSupply : flashLoanDeleverage;
       console.log(`[LeverageHandler] Using flash loan for ${collateralSlot} ${combined ? 'deleverage+supply' : 'deleverage'}`);
 
