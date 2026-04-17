@@ -373,12 +373,6 @@ async function main() {
 
       if (!hasAaveSupply && !hasMorphoSupply && !hasCompV3Supply && !hasEulerSupply && !hasFluidSupply) continue;
 
-      if (hasCompV3Supply || hasEulerSupply || hasFluidSupply) {
-        const protos = [hasCompV3Supply && 'CompoundV3', hasEulerSupply && 'Euler', hasFluidSupply && 'Fluid'].filter(Boolean);
-        console.log(`  Wallet ${w.index}: detected supply on ${protos.join(', ')} — withdrawal not yet implemented, skipping`);
-      }
-
-      if (!hasAaveSupply && !hasMorphoSupply) continue;
 
       console.log(`  Withdrawing supply positions for wallet ${w.index}...`);
       try {

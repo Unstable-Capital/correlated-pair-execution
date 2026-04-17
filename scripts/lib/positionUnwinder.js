@@ -247,6 +247,53 @@ export async function unwindLeveragedPositions({ chain, wallet, token0, token1, 
           }
         }
 
+        // Per-provider pre-approval for CompoundV3/Euler/Fluid before flash loan deleverage
+        if (_prov.protocol === 'compoundV3' && _prov.cometAddress) {
+          const COMET_ALLOW_ABI = [
+            'function isAllowed(address owner, address manager) view returns (bool)',
+            'function allow(address manager, bool isAllowed_) external',
+          ];
+          const cometContract = new ethers.Contract(_prov.cometAddress, COMET_ALLOW_ABI, wallet);
+          const isAllowed = await cometContract.isAllowed(wallet.address, flashLoanExecutorAddr);
+          if (!isAllowed) {
+            console.log(`${label} Allowing executor on Compound V3 comet ${_prov.cometAddress}...`);
+            const tx = await cometContract.allow(flashLoanExecutorAddr, true);
+            await tx.wait();
+            console.log(`${label} Compound V3 executor allowed`);
+          }
+        } else if (_prov.protocol === 'euler') {
+          const EVC_ABI = [
+            'function isAccountOperatorAuthorized(address account, address operator) view returns (bool)',
+            'function setAccountOperator(address account, address operator, bool authorized) external',
+          ];
+          const EVC_ADDRESS = '0x0C9a3dd6b8F28529d72d7f9cE918D493519EE383';
+          const evc = new ethers.Contract(EVC_ADDRESS, EVC_ABI, wallet);
+          const isAuthorized = await evc.isAccountOperatorAuthorized(wallet.address, flashLoanExecutorAddr);
+          if (!isAuthorized) {
+            console.log(`${label} Setting executor as EVC account operator...`);
+            const tx = await evc.setAccountOperator(wallet.address, flashLoanExecutorAddr, true);
+            await tx.wait();
+            console.log(`${label} Euler EVC account operator set`);
+          }
+        } else if (_prov.protocol === 'fluid' && _prov.vaultAddress) {
+          const FLUID_VAULT_AUTH_ABI = [
+            'function isAuth(address user) view returns (bool)',
+            'function updateAuth(address auth_, bool isAuth_) external',
+          ];
+          const fluidVault = new ethers.Contract(_prov.vaultAddress, FLUID_VAULT_AUTH_ABI, wallet);
+          try {
+            const isAuth = await fluidVault.isAuth(flashLoanExecutorAddr);
+            if (!isAuth) {
+              console.log(`${label} Authorizing executor on Fluid vault ${_prov.vaultAddress}...`);
+              const tx = await fluidVault.updateAuth(flashLoanExecutorAddr, true);
+              await tx.wait();
+              console.log(`${label} Fluid vault executor authorized`);
+            }
+          } catch (err) {
+            console.warn(`${label} Fluid vault auth check failed (${err.message}). Skipping — verify ABI.`);
+          }
+        }
+
         // Override bestBorrow to match the actual provider holding the position,
         // so detectLendingProtocol in flashLoanDeleverage targets the correct protocol.
         const origBestBorrow = manager.bestMarkets.bestBorrow[debtSlot];
@@ -510,6 +557,128 @@ export async function withdrawSupplyPositions({ chain, provider, signer, result,
         withdrawn++;
       } catch (err) {
         const msg = `Vault redeem ${vp.symbol} (${vp.address.slice(0, 10)}) failed: ${err.message}`;
+        console.error(`${label} ${msg}`);
+        errors.push(msg);
+      }
+    }
+  }
+
+  // ── CompoundV3 supply-only positions ──
+
+  const compV3SupplyPositions = (result.compoundV3Positions || []).filter(
+    pos => pos.borrow === 0n && pos.collaterals && pos.collaterals.length > 0
+  );
+
+  if (compV3SupplyPositions.length > 0) {
+    const cometWithdrawAbi = ['function withdraw(address asset, uint256 amount) external'];
+
+    for (const pos of compV3SupplyPositions) {
+      for (const coll of pos.collaterals) {
+        if (coll.balance <= 0n) continue;
+
+        const collFormatted = ethers.formatUnits(coll.balance, coll.decimals ?? 18);
+        console.log(`${label} CompoundV3 supply: ${coll.symbol ?? 'unknown'} balance=${collFormatted} comet=${pos.cometAddress.slice(0, 10)}`);
+
+        if (dryRun) {
+          console.log(`${label} [DRY RUN] Would withdraw ${collFormatted} ${coll.symbol ?? ''} from CompoundV3`);
+          withdrawn++;
+          continue;
+        }
+
+        try {
+          const comet = new ethers.Contract(pos.cometAddress, cometWithdrawAbi, signer);
+          const tx = await comet.withdraw(coll.address, coll.balance);
+          console.log(`${label} CompoundV3 withdraw tx sent: ${tx.hash}`);
+          const receipt = await tx.wait();
+          console.log(`${label} CompoundV3 withdraw confirmed block=${receipt.blockNumber} ${coll.symbol ?? ''}`);
+          withdrawn++;
+        } catch (err) {
+          const msg = `CompoundV3 withdraw ${coll.symbol ?? coll.address?.slice(0, 10)} failed: ${err.message}`;
+          console.error(`${label} ${msg}`);
+          errors.push(msg);
+        }
+      }
+    }
+  }
+
+  // ── Euler V2 supply-only positions ──
+
+  const eulerSupplyPositions = (result.eulerPositions || []).filter(
+    pos => pos.debt === 0n && pos.collateral > 0n
+  );
+
+  if (eulerSupplyPositions.length > 0) {
+    const eVaultAbi = [
+      'function balanceOf(address) view returns (uint256)',
+      'function redeem(uint256 shares, address receiver, address owner) returns (uint256)',
+    ];
+
+    for (const pos of eulerSupplyPositions) {
+      const collFormatted = ethers.formatUnits(pos.collateral, pos.collDecimals ?? 18);
+      console.log(`${label} Euler supply: ${pos.collSymbol ?? 'unknown'} collateral=${collFormatted} vault=${pos.collateralVault?.slice(0, 10)}`);
+
+      if (dryRun) {
+        console.log(`${label} [DRY RUN] Would redeem Euler vault shares for ${collFormatted} ${pos.collSymbol ?? ''}`);
+        withdrawn++;
+        continue;
+      }
+
+      try {
+        const eVault = new ethers.Contract(pos.collateralVault, eVaultAbi, signer);
+        const shares = await eVault.balanceOf(signer.address);
+        if (shares > 0n) {
+          const tx = await eVault.redeem(shares, signer.address, signer.address);
+          console.log(`${label} Euler redeem tx sent: ${tx.hash}`);
+          const receipt = await tx.wait();
+          console.log(`${label} Euler redeem confirmed block=${receipt.blockNumber} ${pos.collSymbol ?? ''}`);
+          withdrawn++;
+        } else {
+          console.log(`${label} Euler vault shares already 0, skipping`);
+        }
+      } catch (err) {
+        const msg = `Euler redeem ${pos.collSymbol ?? pos.collateralVault?.slice(0, 10)} failed: ${err.message}`;
+        console.error(`${label} ${msg}`);
+        errors.push(msg);
+      }
+    }
+  }
+
+  // ── Fluid supply-only positions ──
+
+  const fluidSupplyPositions = (result.fluidPositions || []).filter(
+    pos => pos.borrow === 0n && pos.supply > 0n
+  );
+
+  if (fluidSupplyPositions.length > 0) {
+    const fluidVaultAbi = [
+      'function operate(uint256 nftId_, int256 newCol_, int256 newDebt_, address to_) external payable returns (uint256, int256, int256)',
+    ];
+
+    for (const pos of fluidSupplyPositions) {
+      if (!pos.nftId || pos.nftId === 0n) {
+        console.warn(`${label} Fluid position at ${pos.vaultAddress?.slice(0, 10)} has no nftId, skipping`);
+        continue;
+      }
+
+      const supplyFormatted = ethers.formatUnits(pos.supply, pos.collDecimals ?? 18);
+      console.log(`${label} Fluid supply: ${pos.collSymbol ?? 'unknown'} supply=${supplyFormatted} vault=${pos.vaultAddress?.slice(0, 10)} nftId=${pos.nftId}`);
+
+      if (dryRun) {
+        console.log(`${label} [DRY RUN] Would withdraw ${supplyFormatted} ${pos.collSymbol ?? ''} from Fluid vault`);
+        withdrawn++;
+        continue;
+      }
+
+      try {
+        const vault = new ethers.Contract(pos.vaultAddress, fluidVaultAbi, signer);
+        const negSupply = -pos.supply;
+        const tx = await vault.operate(pos.nftId, negSupply, 0n, signer.address);
+        console.log(`${label} Fluid withdraw tx sent: ${tx.hash}`);
+        const receipt = await tx.wait();
+        console.log(`${label} Fluid withdraw confirmed block=${receipt.blockNumber} ${pos.collSymbol ?? ''}`);
+        withdrawn++;
+      } catch (err) {
+        const msg = `Fluid withdraw ${pos.collSymbol ?? pos.vaultAddress?.slice(0, 10)} failed: ${err.message}`;
         console.error(`${label} ${msg}`);
         errors.push(msg);
       }

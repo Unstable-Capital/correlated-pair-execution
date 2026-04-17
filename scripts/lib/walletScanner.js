@@ -531,6 +531,7 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
       fluidByWallet.get(owner).push({
         vaultAddress: vaultAddr,
         vaultId: meta.vaultId ?? 0,
+        nftId: BigInt(pos.nftId ?? pos[0] ?? 0),
         collSymbol: meta.collateral?.symbol ?? 'unknown',
         collDecimals: meta.collateral?.decimals ?? 18,
         loanSymbol: meta.loan?.symbol ?? 'unknown',
