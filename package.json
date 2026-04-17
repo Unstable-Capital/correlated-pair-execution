@@ -4,8 +4,8 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node --experimental-test-module-mocks --test test/unit/**/*.test.js test/unit/**/**/*.test.js",
-    "test:unit": "node --experimental-test-module-mocks --test test/unit/**/*.test.js test/unit/**/**/*.test.js",
+    "test": "node --test test/unit/**/*.test.js test/unit/**/**/*.test.js",
+    "test:unit": "node --test test/unit/**/*.test.js test/unit/**/**/*.test.js",
     "test:integration": "node --test test/integration/**/*.test.js",
     "test:fork": "node --test test/fork/**/*.test.js",
     "test:all": "node --test test/**/*.test.js",
