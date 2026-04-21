@@ -130,6 +130,7 @@ export async function multicall(provider, calls, options = {}) {
     logErrors = true,
     multicallAddress = MULTICALL3_ADDRESS,
     blockTag,
+    maxBatchSize = 200,
   } = options;
 
   if (!calls || calls.length === 0) {
@@ -163,20 +164,36 @@ export async function multicall(provider, calls, options = {}) {
     };
   });
 
-  // Execute multicall
+  // Execute multicall — split into batches if exceeding maxBatchSize
   const multicallContract = new Contract(multicallAddress, MULTICALL3_ABI, provider);
+  const callOverrides = blockTag != null ? { blockTag } : {};
 
   let rawResults;
   let blockNumber = 0;
   try {
-    // When blockTag is provided (e.g., after tx confirmation), read at that specific block
-    // to avoid stale "latest" reads on L2s where the RPC may lag behind the sequencer.
-    const callOverrides = blockTag != null ? { blockTag } : {};
-    // Get block number along with results for consistency info
-    [rawResults, blockNumber] = await Promise.all([
-      multicallContract.aggregate3(encodedCalls, callOverrides),
-      blockTag != null ? Promise.resolve(Number(blockTag)) : multicallContract.getBlockNumber(),
-    ]);
+    if (encodedCalls.length <= maxBatchSize) {
+      [rawResults, blockNumber] = await Promise.all([
+        multicallContract.aggregate3(encodedCalls, callOverrides),
+        blockTag != null ? Promise.resolve(Number(blockTag)) : multicallContract.getBlockNumber(),
+      ]);
+    } else {
+      const batches = [];
+      for (let i = 0; i < encodedCalls.length; i += maxBatchSize) {
+        batches.push(encodedCalls.slice(i, i + maxBatchSize));
+      }
+      const batchResults = await Promise.all(
+        batches.map(async (batch, idx) => {
+          try {
+            return await multicallContract.aggregate3(batch, callOverrides);
+          } catch (batchErr) {
+            if (logErrors) console.error(`[${context}] Batch ${idx + 1}/${batches.length} failed: ${batchErr.message}`);
+            return batch.map(() => ({ success: false, returnData: '0x' }));
+          }
+        })
+      );
+      rawResults = batchResults.flat();
+      blockNumber = blockTag != null ? Number(blockTag) : await multicallContract.getBlockNumber();
+    }
   } catch (err) {
     // Multicall itself failed (e.g., contract not deployed, network error)
     console.error(`[${context}] Multicall RPC failed: ${err.message}`);

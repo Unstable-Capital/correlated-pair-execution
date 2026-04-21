@@ -2,8 +2,7 @@
  * Batch-scan wallet balances and lending protocol positions using Multicall3.
  *
  * One RPC call per chain for all wallets (plus a prefetch for Aave DataProvider).
- * Uses the same multicall helper and patterns as services/multicall.js and
- * scripts/check-balances.cjs.
+ * Used by scripts/check-balances.js and scripts/prepare-wallets.js.
  */
 
 import fs from 'fs';
@@ -108,6 +107,15 @@ const FLUID_POSITIONS_RESOLVER_ABI = [
 
 const FLUID_POSITIONS_RESOLVER_ADDRESS = '0xaA21a86030EAa16546A759d2d10fd3bF9D053Bc7';
 
+const ERC4626_ABI = [
+  'function balanceOf(address) view returns (uint256)',
+  'function convertToAssets(uint256 shares) view returns (uint256)',
+  'function asset() view returns (address)',
+  'function name() view returns (string)',
+  'function symbol() view returns (string)',
+  'function decimals() view returns (uint8)',
+];
+
 // Stablecoin symbols (always ~$1)
 const STABLECOIN_SYMBOLS = new Set([
   'USDC', 'USDT', 'USDe', 'USDS', 'DAI', 'FRAX', 'LUSD', 'GHO', 'crvUSD', 'sDAI',
@@ -119,6 +127,52 @@ const BTC_SYMBOLS = new Set(['WBTC', 'cbBTC', 'LBTC', 'tBTC']);
 
 // ETH-denominated token symbols (including LSTs)
 const ETH_SYMBOLS = new Set(['WETH', 'wstETH', 'cbETH', 'weETH', 'ezETH', 'rsETH', 'rETH', 'stETH', 'osETH']);
+
+// ---- MetaMorpho earning vault loading ----
+
+const BLUE_API_URL = 'https://blue-api.morpho.org/graphql';
+const CHAIN_IDS = { mainnet: 1, base: 8453, arbitrum: 42161 };
+
+/**
+ * Load MetaMorpho earning vaults from Morpho Blue API for given asset addresses.
+ * @param {string} chain
+ * @param {Array<string>} assetAddresses - token addresses to find earning vaults for
+ * @returns {Promise<Array<{address: string, name: string, symbol: string, assetAddress: string, assetSymbol: string, assetDecimals: number}>>}
+ */
+async function loadMetaMorphoVaults(chain, assetAddresses) {
+  const numericChainId = CHAIN_IDS[chain];
+  if (!numericChainId || !assetAddresses || assetAddresses.length === 0) return [];
+
+  const query = `query VaultsByAsset($asset: [String!], $chainIds: [Int!]) {
+    vaults(where: { assetAddress_in: $asset, chainId_in: $chainIds, totalSupply_gte: "1" }, first: 500) {
+      items { address name symbol asset { address symbol decimals } state { totalAssets } }
+    }
+  }`;
+
+  try {
+    const resp = await fetch(BLUE_API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, variables: { asset: assetAddresses, chainIds: [numericChainId] } }),
+    });
+    const json = await resp.json();
+    const items = json?.data?.vaults?.items || [];
+    const result = items
+      .filter(v => BigInt(v.state?.totalAssets || '0') > 0n)
+      .map(v => ({
+        address: v.address,
+        name: v.name,
+        symbol: v.symbol,
+        assetAddress: v.asset.address,
+        assetSymbol: v.asset.symbol,
+        assetDecimals: v.asset.decimals,
+      }));
+    return result;
+  } catch (err) {
+    console.warn(`[WalletScanner:earning:${chain}] Morpho API failed: ${err.message}`);
+    return [];
+  }
+}
 
 // ---- Morpho market loading ----
 
@@ -377,6 +431,10 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
   const compoundV3Comets = filterCompoundV3Comets(loadCompoundV3Comets(chain), pairs);
   const eulerVaults = filterEulerVaults(loadEulerVaults(chain), pairs);
   const fluidVaultMeta = loadFluidVaults(chain);
+
+  // MetaMorpho earning vaults — query API for vaults matching pair tokens
+  const tokenAddrs = tokens.map(([, addr]) => addr);
+  const earningVaults = await loadMetaMorphoVaults(chain, tokenAddrs);
   const aaveAP = AAVE_ADDRESSES_PROVIDERS[chain];
 
   // Build a known-decimals map for fast lookup
@@ -505,10 +563,22 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
     console.log(`[WalletScanner:fluid:${chain}] No Fluid vault snapshots — skipping position scan`);
   }
 
+  // MetaMorpho earning vaults — separate multicall to avoid bloating main batch
+  const earningMc = createMulticaller(provider, { context: `WalletScanner:earning:${chain}` });
+  for (const w of wallets) {
+    for (const ev of earningVaults) {
+      earningMc.add(`${w.address}:earning:${ev.address}`, ev.address, ERC4626_ABI, 'balanceOf', [w.address]);
+    }
+  }
+  for (const ev of earningVaults) {
+    earningMc.add(`earningRatio:${ev.address}`, ev.address, ERC4626_ABI, 'convertToAssets', [ethers.parseEther('1')]);
+  }
+
   // Fetch ETH/USD price for USD estimates (use provided value if available)
-  const [mcResult, fluidResult, fetchedEthPrice] = await Promise.all([
+  const [mcResult, fluidResult, earningResult, fetchedEthPrice] = await Promise.all([
     mc.execute(),
-    fluidMc.execute({ logErrors: false }),
+    fluidMc.execute({ logErrors: false, maxBatchSize: 5 }),
+    earningMc.count > 0 ? earningMc.execute({ logErrors: false, maxBatchSize: 50 }) : Promise.resolve({ values: {} }),
     ethPriceUsdOpt ? Promise.resolve(null) : fetchChainlinkEthUsd(provider, chain),
   ]);
   const ethPriceUsd = ethPriceUsdOpt || fetchedEthPrice;
@@ -559,6 +629,17 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
     const ratio = values[`eulerShareRatio:${vault.collateralVault}`];
     if (ratio != null) {
       eulerShareRatios.set(vault.collateralVault, BigInt(ratio));
+    }
+  }
+
+  // ---- Pre-parse MetaMorpho earning vault ratios ----
+
+  const earningValues = earningResult.values || {};
+  const earningRatios = new Map();
+  for (const ev of earningVaults) {
+    const ratio = earningValues[`earningRatio:${ev.address}`];
+    if (ratio != null) {
+      earningRatios.set(ev.address.toLowerCase(), BigInt(ratio));
     }
   }
 
@@ -615,9 +696,11 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
       const collateral = BigInt(data[0]);
       const variableDebt = BigInt(data[2]);
       if (collateral > 0n || variableDebt > 0n) {
+        const decimals = aaveDecimalsMap.get(reserve.address.toLowerCase()) ?? knownDecimals.get(reserve.address.toLowerCase()) ?? 18;
         aavePositions.push({
           reserve: reserve.address,
           symbol: reserve.symbol,
+          decimals,
           collateral,
           debt: variableDebt,
         });
@@ -636,11 +719,23 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
       const hasPosition = supplyShares > 0n || borrowShares > 0n || collateral > 0n;
       if (!hasPosition) continue;
 
+      const mkt = morphoMktData.get(m.marketId);
+      let borrowAssets = 0n;
+      if (borrowShares > 0n && mkt && BigInt(mkt[3]) > 0n) {
+        borrowAssets = (borrowShares * BigInt(mkt[2])) / BigInt(mkt[3]);
+      }
+      let supplyAssets = 0n;
+      if (supplyShares > 0n && mkt && BigInt(mkt[1]) > 0n) {
+        supplyAssets = (supplyShares * BigInt(mkt[0])) / BigInt(mkt[1]);
+      }
+
       morphoPositions.push({
         marketId: m.marketId,
         collateral,
         borrowShares,
+        borrowAssets,
         supplyShares,
+        supplyAssets,
         collSymbol: m.collateral?.symbol,
         collDecimals: m.collateral?.decimals ?? 18,
         loanSymbol: m.loan?.symbol,
@@ -705,6 +800,26 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
     // Fluid positions (pre-built from per-vault queries)
     const fluidPositions = fluidByWallet.get(addr.toLowerCase()) || [];
 
+    // MetaMorpho earning vault positions
+    const earningPositions = [];
+    for (const ev of earningVaults) {
+      const shares = earningValues[`${addr}:earning:${ev.address}`];
+      if (shares == null || BigInt(shares) === 0n) continue;
+      const sharesBig = BigInt(shares);
+      const ratio = earningRatios.get(ev.address.toLowerCase());
+      const assets = ratio != null ? (sharesBig * ratio) / (10n ** 18n) : 0n;
+      earningPositions.push({
+        vaultAddress: ev.address,
+        vaultName: ev.name,
+        vaultSymbol: ev.symbol,
+        assetAddress: ev.assetAddress,
+        assetSymbol: ev.assetSymbol,
+        assetDecimals: ev.assetDecimals,
+        shares: sharesBig,
+        assets,
+      });
+    }
+
     // Detect isLeveraged
     const isLeveraged = detectLeveraged(aavePositions, morphoPositions, morphoMktData, pairs, compoundV3Positions, eulerPositions, fluidPositions);
 
@@ -732,6 +847,7 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
       compoundV3Positions,
       eulerPositions,
       fluidPositions,
+      earningPositions,
       isLeveraged,
       totalUsdEstimate,
     });
