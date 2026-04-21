@@ -3,6 +3,12 @@
  *
  * One RPC call per chain for all wallets (plus a prefetch for Aave DataProvider).
  * Used by scripts/check-balances.js and scripts/prepare-wallets.js.
+ *
+ * NOTE: Morpho markets and Fluid vaults are loaded from static discovery snapshots
+ * in discovery/snapshots/raw/, NOT from live API queries. If the trading pipeline
+ * opens positions on markets discovered at runtime, this scanner won't detect them
+ * until the snapshot is refreshed:
+ *   node discovery/run-pipeline.js --chain <chain> --protocol morpho
  */
 
 import fs from 'fs';

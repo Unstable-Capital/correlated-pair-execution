@@ -449,18 +449,21 @@ export async function flashLoanLeverage({
   // Get provider-specific position data for Morpho oracle price
   // readLendingPosition uses bestBorrow[slot], so pass debtSlot to get the right market
   const providerPositionData = lendingProviderManager.readLendingPosition(debtSlot);
-  const morphoOracle = providerPositionData?.morphoOracle;
+  const providerPos = providerPositionData?.position;
+  const morphoOracle = providerPos?.morphoOracle;
 
-  // USD prices are always needed for swap metadata (aggregator slippage calculation)
-  // even when using ratio-based leverage calculation for Morpho
-  if (collateralPos?.usdPrice == null) {
+  // USD prices: prefer the borrow provider's own oracle prices over the merged aggregate,
+  // which can mix USD and relative prices from different protocols
+  const providerCollUsd = Number(providerPos?.[targetSlot]?.usdPrice ?? 0);
+  const providerDebtUsd = Number(providerPos?.[debtSlot]?.usdPrice ?? 0);
+  const collateralPriceUsd = providerCollUsd > 0 ? providerCollUsd : Number(collateralPos?.usdPrice ?? 0);
+  const debtPriceUsd = providerDebtUsd > 0 ? providerDebtUsd : Number(debtPos?.usdPrice ?? 0);
+  if (!Number.isFinite(collateralPriceUsd) || collateralPriceUsd <= 0) {
     throw new Error(`[FlashLoan Leverage] Missing USD price for collateral (${targetSlot})`);
   }
-  if (debtPos?.usdPrice == null) {
+  if (!Number.isFinite(debtPriceUsd) || debtPriceUsd <= 0) {
     throw new Error(`[FlashLoan Leverage] Missing USD price for debt (${debtSlot})`);
   }
-  const collateralPriceUsd = Number(collateralPos.usdPrice);
-  const debtPriceUsd = Number(debtPos.usdPrice);
 
   // Oracle-DEX spread adjustment for tradingLtv
   const adjustedTradingLtv = computeSpreadAdjustedLtv({
@@ -702,6 +705,11 @@ export async function flashLoanDeleverage({
   const collateralPos = position[collateralSlot];
   const debtPos = position[debtSlot];
 
+  // Provider-specific position for oracle prices
+  const providerPositionData = lendingProviderManager.readLendingPosition(debtSlot);
+  const providerPos = providerPositionData?.position;
+  const morphoOracle = providerPos?.morphoOracle;
+
   // Validate position data exists
   if (debtPos?.debt == null) {
     throw new Error(`[FlashLoan Deleverage] Missing debt data for ${debtSlot}`);
@@ -727,7 +735,8 @@ export async function flashLoanDeleverage({
 
     const collateralTokenContract = tokenService.getContract(collateralSlot);
     const collateralTokenInfo = tokenService.get(collateralSlot);
-    const collateralPriceUsd = Number(collateralPos.usdPrice);
+    const providerCollPrice = Number(providerPos?.[collateralSlot]?.usdPrice ?? 0);
+    const collateralPriceUsd = providerCollPrice > 0 ? providerCollPrice : Number(collateralPos?.usdPrice ?? 0);
 
     const txHash = await lendingProviderManager.withdrawCollateral(
       debtSlot, // lending market is keyed by debt slot
@@ -785,14 +794,16 @@ export async function flashLoanDeleverage({
   const collateralInfo = tokenService.get(collateralSlot);
   const debtInfo = tokenService.get(debtSlot);
 
-  if (collateralPos?.usdPrice == null) {
+  const provCollUsd = Number(providerPos?.[collateralSlot]?.usdPrice ?? 0);
+  const provDebtUsd = Number(providerPos?.[debtSlot]?.usdPrice ?? 0);
+  const collateralPriceUsd = provCollUsd > 0 ? provCollUsd : Number(collateralPos?.usdPrice ?? 0);
+  const debtPriceUsd = provDebtUsd > 0 ? provDebtUsd : Number(debtPos?.usdPrice ?? 0);
+  if (!Number.isFinite(collateralPriceUsd) || collateralPriceUsd <= 0) {
     throw new Error(`[FlashLoan Deleverage] Missing USD price for collateral (${collateralSlot})`);
   }
-  if (debtPos?.usdPrice == null) {
+  if (!Number.isFinite(debtPriceUsd) || debtPriceUsd <= 0) {
     throw new Error(`[FlashLoan Deleverage] Missing USD price for debt (${debtSlot})`);
   }
-  const collateralPriceUsd = Number(collateralPos.usdPrice);
-  const debtPriceUsd = Number(debtPos.usdPrice);
 
   // Build swap metadata (promises are passed through, awaited in getComparedQuotes after quote fetching)
   const swapMeta = buildSwapMeta({
@@ -955,14 +966,19 @@ export async function flashLoanWithdrawAndLeverage({
   // Include supply position value in NAV calculation
   const supplyAssetValue = position[supplySlot]?.asset ?? 0;
 
-  // Get price info
+  // Get price info — prefer borrow provider's own oracle prices
   const collateralPos = position[targetSlot];
   const debtPos = position[debtSlot];
-  if (collateralPos?.usdPrice == null || debtPos?.usdPrice == null) {
+  const providerPositionData = lendingProviderManager.readLendingPosition(debtSlot);
+  const providerPos = providerPositionData?.position;
+  const morphoOracle = providerPos?.morphoOracle;
+  const provCollUsd = Number(providerPos?.[targetSlot]?.usdPrice ?? 0);
+  const provDebtUsd = Number(providerPos?.[debtSlot]?.usdPrice ?? 0);
+  const collateralPriceUsd = provCollUsd > 0 ? provCollUsd : Number(collateralPos?.usdPrice ?? 0);
+  const debtPriceUsd = provDebtUsd > 0 ? provDebtUsd : Number(debtPos?.usdPrice ?? 0);
+  if (!Number.isFinite(collateralPriceUsd) || collateralPriceUsd <= 0 || !Number.isFinite(debtPriceUsd) || debtPriceUsd <= 0) {
     throw new Error('[FlashLoan WithdrawAndLeverage] Missing USD prices');
   }
-  const collateralPriceUsd = Number(collateralPos.usdPrice);
-  const debtPriceUsd = Number(debtPos.usdPrice);
 
   // Oracle-DEX spread adjustment for tradingLtv
   const adjustedTradingLtv = computeSpreadAdjustedLtv({
@@ -983,9 +999,6 @@ export async function flashLoanWithdrawAndLeverage({
   } else {
     adjustedWalletDebt += supplyAssetValue; // supply token = debt
   }
-
-  const providerPositionData = lendingProviderManager.readLendingPosition(debtSlot);
-  const morphoOracle = providerPositionData?.morphoOracle;
 
   let flashLoanAmount;
   if (protocolType === 'morpho' && morphoOracle?.price) {
@@ -1202,6 +1215,11 @@ export async function flashLoanDeleverageAndSupply({
   const collateralPos = position[collateralSlot];
   const debtPos = position[debtSlot];
 
+  // Provider-specific position for oracle prices
+  const providerPositionData = lendingProviderManager.readLendingPosition(debtSlot);
+  const providerPos = providerPositionData?.position;
+  const morphoOracle = providerPos?.morphoOracle;
+
   if (debtPos?.debt == null) {
     throw new Error(`[FlashLoan DeleverageAndSupply] Missing debt data for ${debtSlot}`);
   }
@@ -1256,8 +1274,16 @@ export async function flashLoanDeleverageAndSupply({
   // Build swap metadata (promises are passed through, awaited in getComparedQuotes after quote fetching)
   const collateralInfo = tokenService.get(collateralSlot);
   const debtInfo = tokenService.get(debtSlot);
-  const collateralPriceUsd = Number(collateralPos.usdPrice);
-  const debtPriceUsd = Number(debtPos.usdPrice);
+  const provCollUsd = Number(providerPos?.[collateralSlot]?.usdPrice ?? 0);
+  const provDebtUsd = Number(providerPos?.[debtSlot]?.usdPrice ?? 0);
+  const collateralPriceUsd = provCollUsd > 0 ? provCollUsd : Number(collateralPos?.usdPrice ?? 0);
+  const debtPriceUsd = provDebtUsd > 0 ? provDebtUsd : Number(debtPos?.usdPrice ?? 0);
+  if (!Number.isFinite(collateralPriceUsd) || collateralPriceUsd <= 0) {
+    throw new Error(`[FlashLoan DeleverageAndSupply] Missing USD price for collateral (${collateralSlot})`);
+  }
+  if (!Number.isFinite(debtPriceUsd) || debtPriceUsd <= 0) {
+    throw new Error(`[FlashLoan DeleverageAndSupply] Missing USD price for debt (${debtSlot})`);
+  }
 
   const swapMeta = buildSwapMeta({
     fromDecimals: collateralDecimals,

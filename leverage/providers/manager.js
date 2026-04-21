@@ -25,6 +25,8 @@ import { ILendingProviderManager } from "./ILendingProviderManager.js";
 import { FLASH_LOAN_ADDRESSES } from "../flashLoan/index.js";
 import { PositionCache } from "../../services/PositionCache.js";
 
+const SKIP_AAVE = process.env.SKIP_AAVE === '1';
+
 async function buildProvidersList({
   chain,
   tokenService,
@@ -95,8 +97,10 @@ async function buildProvidersList({
   ]);
 
   // Register all providers
-  if (aaveProvider) {
+  if (aaveProvider && !SKIP_AAVE) {
     providerMap[aaveProvider.id] = aaveProvider;
+  } else if (SKIP_AAVE) {
+    console.warn('[Lending Provider] Aave disabled via SKIP_AAVE env var');
   }
   for (const provider of morphoProviders) {
     providerMap[provider.id] = provider;
@@ -365,6 +369,10 @@ export class LendingProviderManager extends ILendingProviderManager {
       if (providerMap[marketId]) continue; // Already created
 
       if (marketId.startsWith("aave:")) {
+        if (SKIP_AAVE) {
+          console.warn(`[Lending Provider] Skipping Aave provider ${marketId} (SKIP_AAVE)`);
+          continue;
+        }
         // Aave provider
         console.log(`[Lending Provider] Creating Aave provider: ${marketId}`);
         const aaveProvider = await createAaveProvider({

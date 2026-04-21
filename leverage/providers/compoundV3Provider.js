@@ -169,8 +169,12 @@ export class CompoundV3Provider extends BaseProvider {
     const collateralWei = BigInt(collEntry.value.balance ?? collEntry.value[0] ?? 0);
     const borrowWei = BigInt(borrowEntry.value);
 
+    // Compound's getPrice() returns prices relative to the base asset.
+    // basePriceFeed gives base/USD; collateral feeds give collateral/base.
+    // Multiply to get collateral/USD.
     const basePriceUsd = Number(basePriceEntry.value) / 10 ** PRICE_DECIMALS;
-    const collPriceUsd = Number(collPriceEntry.value) / 10 ** PRICE_DECIMALS;
+    const collPriceInBase = Number(collPriceEntry.value) / 10 ** PRICE_DECIMALS;
+    const collPriceUsd = collPriceInBase * basePriceUsd;
 
     const collateralDecimals = this.decimals[this.collateralSlot];
     const loanDecimals = this.decimals[this.loanSlot];

@@ -60,6 +60,7 @@ function print(...args) {
 const CMD_TIMEOUT_BASE_MS = 20_000;
 const CMD_TIMEOUT_MAINNET_MS = 120_000;
 const CMD_TIMEOUT_DC_MS = 20_000;
+const TRADE_CMD_MAX_RETRIES = 2;
 
 // Commands safe for concurrent execution — don't read this.activePairIndex
 const SAFE_COMMANDS = new Set(['help', 'h', '?', 'quiet', 'verbose', 'v', 'rpc']);
@@ -2763,8 +2764,6 @@ Examples:
         return { index: i, command, pair: pairIndex, csvPairIndex, success: false, error: 'Executor not paused (manualSignal must be true)' };
       }
 
-      let eventName, startFn;
-
       if (isSignalArm) {
         const armParts = command.split(/\s+/);
         const signalArg = armParts[2]?.toUpperCase() ?? null;
@@ -2777,52 +2776,79 @@ Examples:
           if (csvPairIndex != null) failedPairs.add(csvPairIndex);
           return { index: i, command, pair: pairIndex, csvPairIndex, success: false, error: 'Executor does not support armSignal' };
         }
-        eventName = 'armedSignalComplete';
-        startFn = () => {
-          pair.executor.armSignal(signalToArm);
-          print(`[CommandFile] [${ts()}] Armed${signalToArm ? ` signal: ${signalToArm}` : ' for computed signal'} — waiting for next block...`);
-        };
-      } else {
-        // signal inject <BPS>
-        const injectParts = command.split(/\s+/);
-        const bpsArg = injectParts[2];
-        const bpsDiff = Number(bpsArg);
-        if (!Number.isFinite(bpsDiff)) {
-          if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-          return { index: i, command, pair: pairIndex, csvPairIndex, success: false, error: `Invalid BPS value: ${bpsArg}` };
-        }
-        if (!pair.executor?.injectSignal) {
-          if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-          return { index: i, command, pair: pairIndex, csvPairIndex, success: false, error: 'Executor does not support injectSignal' };
-        }
 
-        // DC pairs: arm + wait for block trigger (two-phase)
-        const isDCInject = pair.mode === 'dataCollection';
-        if (isDCInject) {
-          const sign = bpsDiff >= 0 ? '+' : '';
-          const info = pair.executor.injectSignal(bpsDiff, { armOnly: true });
-          if (!info) {
-            print(`[CommandFile] [${i + 1}/${totalCount}] [${ts()}] pair=${pairIndex} DC inject ${sign}${bpsDiff} BPS — insufficient data, skipping`);
-            return {
-              index: i, command, pair: pairIndex, label: pair.label,
-              csvPairIndex,
-              success: false, action: null,
-              error: 'Insufficient data for DC signal injection',
-            };
-          }
-          print(`[CommandFile] [${i + 1}/${totalCount}] [${ts()}] pair=${pairIndex} Armed DC inject ${sign}${bpsDiff} BPS — expected: ${info.expectedSignal}, waiting for block trigger...`);
-          const pairChainDC = pair.chain ?? '';
-          const blocksToWait = (pairChainDC === 'base' || pairChainDC === 'arbitrum') ? 3 : 2;
-          const dcTimeoutMs = CMD_TIMEOUT_DC_MS + blocksToWait * 15000;
-          await _waitForBlocks(pair.executor, blocksToWait, dcTimeoutMs);
+        // Signal arm: single attempt, no retry
+        const pairChain = pair.chain ?? '';
+        const timeoutMs = (pairChain === 'base' || pairChain === 'arbitrum') ? CMD_TIMEOUT_BASE_MS : CMD_TIMEOUT_MAINNET_MS;
+        try {
+          const result = await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+              pair.executor.removeListener('armedSignalComplete', onComplete);
+              reject(new Error(`Timed out after ${timeoutMs / 1000}s`));
+            }, timeoutMs);
+            const onComplete = (res) => { clearTimeout(timer); resolve(res); };
+            pair.executor.once('armedSignalComplete', onComplete);
+            pair.executor.armSignal(signalToArm);
+            print(`[CommandFile] [${ts()}] Armed${signalToArm ? ` signal: ${signalToArm}` : ' for computed signal'} — waiting for next block...`);
+          });
+          const txConfirmed = result != null && result.successfulTxHashes?.length > 0;
+          return {
+            index: i, command, pair: pairIndex, label: pair.label, csvPairIndex,
+            success: result != null, action: result?.action ?? null, position: result?.position ?? null,
+            txConfirmed, txHashes: result?.successfulTxHashes ?? [],
+            error: result == null ? 'Pipeline returned no result' : null,
+          };
+        } catch (err) {
+          if (csvPairIndex != null) failedPairs.add(csvPairIndex);
+          console.error(`[CommandFile] [${ts()}] Command ${i} failed: ${err.message}`);
+          return { index: i, command, pair: pairIndex, label: pair.label, csvPairIndex, success: false, error: err.message, txConfirmed: false, txFailed: true };
+        }
+      }
+
+      // signal inject <BPS>
+      const injectParts = command.split(/\s+/);
+      const bpsArg = injectParts[2];
+      const bpsDiff = Number(bpsArg);
+      if (!Number.isFinite(bpsDiff)) {
+        if (csvPairIndex != null) failedPairs.add(csvPairIndex);
+        return { index: i, command, pair: pairIndex, csvPairIndex, success: false, error: `Invalid BPS value: ${bpsArg}` };
+      }
+      if (!pair.executor?.injectSignal) {
+        if (csvPairIndex != null) failedPairs.add(csvPairIndex);
+        return { index: i, command, pair: pairIndex, csvPairIndex, success: false, error: 'Executor does not support injectSignal' };
+      }
+
+      // DC pairs: arm + wait for block trigger (two-phase)
+      if (pair.mode === 'dataCollection') {
+        const sign = bpsDiff >= 0 ? '+' : '';
+        const info = pair.executor.injectSignal(bpsDiff, { armOnly: true });
+        if (!info) {
+          print(`[CommandFile] [${i + 1}/${totalCount}] [${ts()}] pair=${pairIndex} DC inject ${sign}${bpsDiff} BPS — insufficient data, skipping`);
           return {
             index: i, command, pair: pairIndex, label: pair.label,
             csvPairIndex,
-            success: true, action: info.expectedSignal, error: null,
+            success: false, action: null,
+            error: 'Insufficient data for DC signal injection',
           };
         }
+        print(`[CommandFile] [${i + 1}/${totalCount}] [${ts()}] pair=${pairIndex} Armed DC inject ${sign}${bpsDiff} BPS — expected: ${info.expectedSignal}, waiting for block trigger...`);
+        const pairChainDC = pair.chain ?? '';
+        const blocksToWait = (pairChainDC === 'base' || pairChainDC === 'arbitrum') ? 3 : 2;
+        const dcTimeoutMs = CMD_TIMEOUT_DC_MS + blocksToWait * 15000;
+        await _waitForBlocks(pair.executor, blocksToWait, dcTimeoutMs);
+        return {
+          index: i, command, pair: pairIndex, label: pair.label,
+          csvPairIndex,
+          success: true, action: info.expectedSignal, error: null,
+        };
+      }
 
-        // Trade pairs: arm + wait for injectedSignalComplete (existing flow)
+      // Trade inject: retry loop
+      const pairChain = pair.chain ?? '';
+      const timeoutMs = (pairChain === 'base' || pairChain === 'arbitrum') ? CMD_TIMEOUT_BASE_MS : CMD_TIMEOUT_MAINNET_MS;
+      const maxAttempts = 1 + TRADE_CMD_MAX_RETRIES;
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         const tradeInfo = pair.executor.injectSignal(bpsDiff);
         if (!tradeInfo) {
           const sign = bpsDiff >= 0 ? '+' : '';
@@ -2835,62 +2861,57 @@ Examples:
             error: 'Insufficient data for signal injection',
           };
         }
-        eventName = 'injectedSignalComplete';
-        startFn = () => {
-          const sign = bpsDiff >= 0 ? '+' : '';
-          print(`[CommandFile] [${ts()}] Injected ${sign}${bpsDiff} BPS — expected signal: ${tradeInfo.expectedSignal}, waiting for next block...`);
-          return null;
-        };
-      }
+        const retryLabel = attempt > 1 ? ` (retry ${attempt - 1}/${TRADE_CMD_MAX_RETRIES})` : '';
 
-      // Wait for completion event with chain-aware timeout
-      const pairChain = pair.chain ?? '';
-      const timeoutMs = (pairChain === 'base' || pairChain === 'arbitrum') ? CMD_TIMEOUT_BASE_MS : CMD_TIMEOUT_MAINNET_MS;
-      try {
-        const result = await new Promise((resolve, reject) => {
-          const timer = setTimeout(() => {
-            pair.executor.removeListener(eventName, onComplete);
-            reject(new Error(`Timed out after ${timeoutMs / 1000}s`));
-          }, timeoutMs);
+        try {
+          const result = await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+              pair.executor.removeListener('injectedSignalComplete', onComplete);
+              reject(new Error(`Timed out after ${timeoutMs / 1000}s`));
+            }, timeoutMs);
+            const onComplete = (res) => { clearTimeout(timer); resolve(res); };
+            pair.executor.once('injectedSignalComplete', onComplete);
+            const sign = bpsDiff >= 0 ? '+' : '';
+            print(`[CommandFile] [${ts()}] Injected ${sign}${bpsDiff} BPS — expected signal: ${tradeInfo.expectedSignal}, waiting for next block...${retryLabel}`);
+          });
 
-          const onComplete = (res) => {
-            clearTimeout(timer);
-            resolve(res);
-          };
-
-          pair.executor.once(eventName, onComplete);
-
-          const err = startFn();
-          if (err) {
-            clearTimeout(timer);
-            pair.executor.removeListener(eventName, onComplete);
-            reject(err);
+          const txConfirmed = result != null && result.successfulTxHashes.length > 0;
+          if (result == null) {
+            print(`[CommandFile] [${ts()}] Command ${i} pipeline completed with no result (quote rejection or no signal)${retryLabel}`);
+            if (attempt < maxAttempts) {
+              print(`[CommandFile] [${ts()}] Retrying command ${i}...`);
+              continue;
+            }
+          } else if (!txConfirmed && result.action && result.action !== 'NO_ACTION' && attempt < maxAttempts) {
+            print(`[CommandFile] [${ts()}] Action ${result.action} but no TX confirmed for command ${i}, retrying...`);
+            continue;
           }
-        });
-
-        if (result == null) {
-          print(`[CommandFile] [${ts()}] Command ${i} pipeline completed with no result (quote rejection or no signal)`);
+          return {
+            index: i, command, pair: pairIndex, label: pair.label,
+            csvPairIndex,
+            success: result != null,
+            action: result?.action ?? null,
+            position: result?.position ?? null,
+            txConfirmed,
+            txHashes: result?.successfulTxHashes ?? [],
+            error: result == null ? 'Pipeline returned no result' : null,
+            attempts: attempt,
+          };
+        } catch (err) {
+          console.error(`[CommandFile] [${ts()}] Command ${i} failed: ${err.message}${retryLabel}`);
+          if (attempt < maxAttempts) {
+            print(`[CommandFile] [${ts()}] Retrying command ${i}...`);
+            continue;
+          }
+          if (csvPairIndex != null) failedPairs.add(csvPairIndex);
+          return {
+            index: i, command, pair: pairIndex, label: pair.label,
+            csvPairIndex,
+            success: false, error: err.message,
+            txConfirmed: false, txFailed: true,
+            attempts: attempt,
+          };
         }
-        const txConfirmed = result != null && result.successfulTxHashes.length > 0;
-        return {
-          index: i, command, pair: pairIndex, label: pair.label,
-          csvPairIndex,
-          success: result != null,
-          action: result?.action ?? null,
-          position: result?.position ?? null,
-          txConfirmed,
-          txHashes: result?.successfulTxHashes ?? [],
-          error: result == null ? 'Pipeline returned no result' : null,
-        };
-      } catch (err) {
-        if (csvPairIndex != null) failedPairs.add(csvPairIndex);
-        console.error(`[CommandFile] [${ts()}] Command ${i} failed: ${err.message}`);
-        return {
-          index: i, command, pair: pairIndex, label: pair.label,
-          csvPairIndex,
-          success: false, error: err.message,
-          txConfirmed: false, txFailed: true,
-        };
       }
     } else {
       // Non-signal command handling — classify by safety for parallel execution
