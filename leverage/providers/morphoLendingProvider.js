@@ -463,6 +463,11 @@ export class MorphoLendingProvider extends BaseProvider {
         collateralSlot: this.collateralSlot,      // Which token slot is collateral
         loanSlot: loanSlot,                        // Which token slot is loan
       },
+      relativeOraclePrice: {
+        price: oraclePriceScaled.toString(),
+        collateralSlot: this.collateralSlot,
+        loanSlot: loanSlot,
+      },
       // Borrow shares for Morpho repayment (required for max repay)
       borrowShares: borrowShares.toString(),
     };

@@ -91,9 +91,8 @@ export async function leverage({
     console.log(`[Leverage] Current ${targetToken.symbol} collateral: ${currentCollateral} (~$${(currentCollateral * targetPriceUsd).toFixed(2)})`);
     console.log(`[Leverage] Current ${borrowToken.symbol} debt: ${currentDebt} (~$${(currentDebt * borrowPriceUsd).toFixed(2)})`);
 
-    // Check if Morpho with oracle price for ratio-based calculation
-    const morphoOracle = providerData.morphoOracle;
-    const isMorphoRatioBased = morphoOracle?.price && providerData.providerId?.startsWith('morpho:');
+    const relativeOracle = providerData.position?.relativeOraclePrice;
+    const hasOraclePrice = relativeOracle?.price != null;
 
     let additionalBorrowAmount;
     let additionalBorrowValueUsd;
@@ -122,9 +121,8 @@ export async function leverage({
       borrowWalletWei = borrowBal.toString();
     }
 
-    if (isMorphoRatioBased) {
-      // Morpho: Use ratio-based calculation (all in loan token terms)
-      console.log(`[Leverage] Using Morpho ratio-based calculation (oracle price: ${morphoOracle.price})`);
+    if (hasOraclePrice) {
+      console.log(`[Leverage] Using ratio-based calculation (oracle price: ${relativeOracle.price})`);
 
       try {
         const leverageResult = calculateLeverageRatioBased({
@@ -132,7 +130,7 @@ export async function leverage({
           debtAmount: currentDebt,
           walletCollateral: targetWalletNum,
           walletDebt: borrowWalletNum,
-          oraclePrice: morphoOracle.price,
+          oraclePrice: relativeOracle.price,
           tradingLtv: providerTradingLtv,
         });
 
@@ -143,7 +141,6 @@ export async function leverage({
 
         console.log(`[Leverage] Ratio-based: Additional borrow: ${additionalBorrowAmount.toFixed(6)} ${borrowToken.symbol} (in loan tokens)`);
       } catch (calcError) {
-        // Log the error - could be "already at target LTV" or an unexpected calculation error
         console.warn(`[Leverage] Ratio-based calculation error (assuming already at target LTV): ${calcError.message}`);
         additionalBorrowAmount = 0;
         additionalBorrowValueUsd = 0;
@@ -151,7 +148,7 @@ export async function leverage({
         currentDebtValueUsd = currentDebt * borrowPriceUsd;
       }
     } else {
-      // Aave/USD-based calculation
+      // Defensive fallback: USD-based calculation if no oracle price
       collateralValueUsd = currentCollateral * targetPriceUsd;
       currentDebtValueUsd = currentDebt * borrowPriceUsd;
       const maxBorrowValueUsd = collateralValueUsd * providerTradingLtv;
@@ -438,29 +435,24 @@ export async function deleverage({
       return lastHash;
     }
 
-    // Check if Morpho with oracle price for ratio-based calculation
-    const morphoOracle = providerData.morphoOracle;
-    const isMorphoRatioBased = morphoOracle?.price && providerData.providerId?.startsWith('morpho:');
+    const relativeOracle = providerData.position?.relativeOraclePrice;
+    const hasOraclePrice = relativeOracle?.price != null;
 
     let excessCollateralValueUsd;
     let collateralValueUsd;
     let debtValueUsd;
 
-    if (isMorphoRatioBased) {
-      // Morpho: Use ratio-based calculation (all in loan/debt token terms)
-      console.log(`[Deleverage] Using Morpho ratio-based calculation (oracle price: ${morphoOracle.price})`);
+    if (hasOraclePrice) {
+      console.log(`[Deleverage] Using ratio-based calculation (oracle price: ${relativeOracle.price})`);
 
       try {
-        // Full deleverage (targetLtv=0) to get the repay/withdraw amounts
         const deleverageResult = calculateDeleverageRatioBased({
           collateralAmount: currentCollateral,
           debtAmount: currentDebt,
-          oraclePrice: morphoOracle.price,
-          targetLtv: 0, // Full deleverage
+          oraclePrice: relativeOracle.price,
+          targetLtv: 0,
         });
 
-        // Calculate excess in USD terms for display/threshold checks
-        // excessCollateral = collateral needed to withdraw for full repay
         const excessCollateralAmount = deleverageResult.withdrawAmount;
         excessCollateralValueUsd = excessCollateralAmount * collateralPriceUsd;
         collateralValueUsd = currentCollateral * collateralPriceUsd;
@@ -468,18 +460,16 @@ export async function deleverage({
 
         console.log(`[Deleverage] Ratio-based: Current LTV: ${(deleverageResult.currentLtv * 100).toFixed(2)}%`);
       } catch (calcError) {
-        // Log the error - could be "already at target LTV" or an unexpected calculation error
         console.warn(`[Deleverage] Ratio-based calculation error (assuming already at target LTV): ${calcError.message}`);
         excessCollateralValueUsd = 0;
         collateralValueUsd = currentCollateral * collateralPriceUsd;
         debtValueUsd = currentDebt * debtPriceUsd;
       }
     } else {
-      // Aave/USD-based calculation
+      // Defensive fallback: USD-based calculation if no oracle price
       collateralValueUsd = currentCollateral * collateralPriceUsd;
       debtValueUsd = currentDebt * debtPriceUsd;
 
-      // excessCollateral = collateral - (debt / LTV)
       const requiredCollateralUsd = debtValueUsd / providerTradingLtv;
       excessCollateralValueUsd = collateralValueUsd - requiredCollateralUsd;
     }

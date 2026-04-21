@@ -289,10 +289,10 @@ export class AaveProvider extends BaseProvider {
         asset: token0Asset,
         net: token0Net,
         usdNet: token0UsdNet,
-        // Raw wei for contract calls (no precision loss)
         collateralWei: token0CollateralWei,
         debtWei: token0DebtWei.toString(),
         assetWei: token0AssetWei,
+        rawPriceBigInt: token0Price.toString(),
       },
       token1: {
         usdPrice: token1Usd,
@@ -301,10 +301,10 @@ export class AaveProvider extends BaseProvider {
         asset: token1Asset,
         net: token1Net,
         usdNet: token1UsdNet,
-        // Raw wei for contract calls (no precision loss)
         collateralWei: token1CollateralWei,
         debtWei: token1DebtWei.toString(),
         assetWei: token1AssetWei,
+        rawPriceBigInt: token1Price.toString(),
       },
     };
   }

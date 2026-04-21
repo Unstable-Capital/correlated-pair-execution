@@ -394,6 +394,11 @@ export class FluidLendingProvider extends BaseProvider {
         collateralSlot: this.collateralSlot,
         loanSlot: this.loanSlot,
       },
+      relativeOraclePrice: {
+        price: (BigInt(oraclePriceOperate) * (10n ** BigInt(9 + this.supplyDecimals - this.borrowDecimals))).toString(),
+        collateralSlot: this.collateralSlot,
+        loanSlot: this.loanSlot,
+      },
     };
   }
 

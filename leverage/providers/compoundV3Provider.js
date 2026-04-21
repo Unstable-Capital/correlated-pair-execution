@@ -226,6 +226,11 @@ export class CompoundV3Provider extends BaseProvider {
       },
       collateralSlot: this.collateralSlot,
       loanSlot: this.loanSlot,
+      relativeOraclePrice: {
+        price: (BigInt(collPriceEntry.value) * (10n ** 28n)).toString(),
+        collateralSlot: this.collateralSlot,
+        loanSlot: this.loanSlot,
+      },
     };
   }
 

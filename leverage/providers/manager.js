@@ -1408,8 +1408,28 @@ export class LendingProviderManager extends ILendingProviderManager {
       throw new Error(`[Lending Provider] Provider position not cached for: ${bestMarket.id}`);
     }
 
+    const position = provider.readPosition();
+
+    if (!position.relativeOraclePrice) {
+      const loanSlot = key;
+      const collateralSlot = key === 'token0' ? 'token1' : 'token0';
+      const collRaw = position[collateralSlot]?.rawPriceBigInt;
+      const debtRaw = position[loanSlot]?.rawPriceBigInt;
+      if (collRaw && debtRaw) {
+        const collBI = BigInt(collRaw);
+        const debtBI = BigInt(debtRaw);
+        if (debtBI > 0n) {
+          position.relativeOraclePrice = {
+            price: ((collBI * (10n ** 36n)) / debtBI).toString(),
+            collateralSlot,
+            loanSlot,
+          };
+        }
+      }
+    }
+
     return {
-      position: provider.readPosition(),
+      position,
       tradingLtv: bestMarket.tradingLtv,
       targetLtv: bestMarket.targetLtv,
       providerId: bestMarket.id,

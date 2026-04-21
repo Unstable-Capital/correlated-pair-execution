@@ -243,11 +243,24 @@ export class EulerLendingProvider extends BaseProvider {
       throw new Error(`[EulerLendingProvider ${this.id}] Cannot build position: cache incomplete`);
     }
 
-    return this._buildPositionFromRawData(
+    const position = this._buildPositionFromRawData(
       collBalanceEntry.value,
       collShareRatioEntry.value,
       debtEntry.value
     );
+
+    const oraclePriceEntry = this.cache.get(keys.oraclePrice);
+    if (oraclePriceEntry.valid && oraclePriceEntry.value) {
+      const loanDecimals = BigInt(this.decimals[this.loanSlot]);
+      const scaled = BigInt(oraclePriceEntry.value) * (10n ** (36n - loanDecimals));
+      position.relativeOraclePrice = {
+        price: scaled.toString(),
+        collateralSlot: this.collateralSlot,
+        loanSlot: this.loanSlot,
+      };
+    }
+
+    return position;
   }
 
   /**
