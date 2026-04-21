@@ -11,6 +11,7 @@ import { getChainAddresses } from "@morpho-org/blue-sdk";
 import { chainId } from "../config/chains.js";
 import { getGasLimit } from "../config/gas.js";
 import { BLUE_API_URL } from "../config/urls.js";
+import { MORPHO_VAULT_BLACKLIST } from "../config/blacklist.js";
 import { buildGasFeeOverrides } from "../services/utils.js";
 import { request, gql } from "graphql-request";
 
@@ -720,11 +721,16 @@ export async function loadMorphoVaults(assetAddress, chain) {
       return [];
     }
 
-    // Filter vault to at least $5000 TVL
-    const MIN_TVL_USD = 5000;
+    // Filter vault to at least $200k TVL
+    const MIN_TVL_USD = 200_000;
     const filteredVaults = [];
 
     for (const vault of vaults) {
+      const vaultAddrLower = (vault.address || '').toLowerCase();
+      if (MORPHO_VAULT_BLACKLIST.has(vaultAddrLower)) {
+        console.log(`[${context}] Skipping blacklisted vault ${vault.symbol || vault.address}`);
+        continue;
+      }
       const symbol = vault.symbol || vault.address;
       const decimals = Number(vault.asset?.decimals ?? 18);
       const rawTotalAssets = vault.state?.totalAssets ?? "0";

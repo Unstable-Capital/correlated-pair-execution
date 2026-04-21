@@ -11,6 +11,7 @@ import { fileURLToPath } from 'url';
 import { ethers } from 'ethers';
 import { createMulticaller } from '../../services/multicall.js';
 import { fetchChainlinkEthUsd } from '../../services/utils.js';
+import { MORPHO_VAULT_BLACKLIST } from '../../config/blacklist.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -159,6 +160,7 @@ async function loadMetaMorphoVaults(chain, assetAddresses) {
     const items = json?.data?.vaults?.items || [];
     const result = items
       .filter(v => BigInt(v.state?.totalAssets || '0') > 0n)
+      .filter(v => !MORPHO_VAULT_BLACKLIST.has((v.address || '').toLowerCase()))
       .map(v => ({
         address: v.address,
         name: v.name,
