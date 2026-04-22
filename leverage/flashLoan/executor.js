@@ -241,8 +241,13 @@ export class FlashLoanExecutor {
 
       // Skip simulation for:
       // - Odos: has server-side simulation via simulate: true
-      // - Fluid: staticCall can't simulate native ETH msg.value flows in operate()
-      const skipSimulation = quote.protocol === 'Odos' || lendingProtocol === LendingProtocol.FLUID;
+      // - Fluid + native ETH borrow: staticCall can't simulate msg.value flows in operate()
+      //   (ERC20 borrow tokens like USDC work fine with simulation)
+      const isFluidNativeEth = lendingProtocol === LendingProtocol.FLUID &&
+        (debtToken.toLowerCase() === '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2' ||  // mainnet WETH
+         debtToken.toLowerCase() === '0x4200000000000000000000000000000000000006' ||  // Base/OP WETH
+         debtToken.toLowerCase() === '0x82af49447d8a07e3bd95bd0d56f35241523fbab1');   // Arbitrum WETH
+      const skipSimulation = quote.protocol === 'Odos' || isFluidNativeEth;
 
       if (!skipSimulation) {
         try {

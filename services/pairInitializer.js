@@ -468,6 +468,10 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
   // Single logger context with streams if provided
   await runWithLoggerContext({ prefix: pairPrefix, stream: mainLogStream, rpcStream, rpcErrStream, tradeStream, structuredLogger }, async () => {
     try {
+      // Resolve executor address early so Fluid providers detect executor-owned positions
+      const walletIdx = config.walletIndex[i];
+      const preExecAddr = getFlashLoanExecutorAddress(cfg.chain, walletIdx);
+
       // Build LendingProviderManager - fetches wallet + all provider positions in single multicall
       cfg.lendingProviderManager = await LendingProviderManager.build({
         chain: cfg.chain,
@@ -477,6 +481,7 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
         roundingMarginPercent: cfg.roundingMarginPercent,
         targetNumTrades: cfg.targetNumTrades,
         userAddress: cfg.signer.address,
+        executorAddress: preExecAddr || null,
       });
       const availableProviders = Object.values(cfg.lendingProviderManager.providerMap)
         .map((p) => p.id)

@@ -338,15 +338,41 @@ export class LendingProviderManager extends ILendingProviderManager {
       const canonicalPrices = await manager._fetchCanonicalUsdPrices(rpcProvider, chain, tokenService);
       manager._canonicalPrices = canonicalPrices;
 
-      // Prefer canonical Chainlink prices for market selection — provider prices can be
-      // relative (Fluid: debt=1, CompoundV3: collateral-in-base) and contaminate selection
-      const t0Price = canonicalPrices.token0 ?? mergedPosition.token0.usdPrice ?? 0;
-      const t1Price = canonicalPrices.token1 ?? mergedPosition.token1.usdPrice ?? 0;
+      // USD pricing strategy: use canonical (Chainlink/estimate) as the base, then
+      // apply the provider's oracle ratio to derive the other token's price.
+      // This handles yield-bearing tokens (syrupUSDC, wstETH) where the oracle knows
+      // the premium but canonical just returns $1 or ETH/USD.
+      //
+      // Priority for each token: canonical → oracle-derived → provider fallback
+      const providerPrice0 = Number(mergedPosition.token0.usdPrice) || 0;
+      const providerPrice1 = Number(mergedPosition.token1.usdPrice) || 0;
+      const oracleRatio = providerPrice1 > 0 ? providerPrice0 / providerPrice1 : 0;
+
+      let t0Price, t1Price, source0, source1;
+      if (canonicalPrices.token1 && oracleRatio > 0) {
+        // Derive token0 price from token1 canonical + oracle ratio
+        t1Price = canonicalPrices.token1;
+        t0Price = t1Price * oracleRatio;
+        source0 = 'oracle-derived';
+        source1 = 'canonical';
+      } else if (canonicalPrices.token0 && oracleRatio > 0) {
+        // Derive token1 price from token0 canonical + inverse oracle ratio
+        t0Price = canonicalPrices.token0;
+        t1Price = t0Price / oracleRatio;
+        source0 = 'canonical';
+        source1 = 'oracle-derived';
+      } else {
+        // Fallback: use whatever is available
+        t0Price = canonicalPrices.token0 || providerPrice0;
+        t1Price = canonicalPrices.token1 || providerPrice1;
+        source0 = canonicalPrices.token0 ? 'canonical' : 'provider';
+        source1 = canonicalPrices.token1 ? 'canonical' : 'provider';
+      }
       console.log("[Lending Provider] Token prices:", {
         token0Usd: t0Price,
         token1Usd: t1Price,
-        source0: canonicalPrices.token0 ? 'chainlink' : 'provider',
-        source1: canonicalPrices.token1 ? 'chainlink' : 'provider',
+        source0,
+        source1,
       });
       // Include wallet balance in net calculation (mergedPosition only has protocol positions)
       const walletPos = tokenService.readPosition({ userAddress });
