@@ -64,6 +64,13 @@ export const chainlinkEthUsdFeed = {
   bsc: '0x0567F2323251f0Aab15c8dFb1967E4e8A7D42aeE',
 };
 
+export const chainlinkBtcUsdFeed = {
+  ethereum: '0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c',
+  mainnet: '0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c',
+  arbitrum: '0x6ce185860a4963106506C203335A2910413708e9',
+  base: '0x07DA0E54543a844a80ABE69c8A12F22B3aA59f9D',
+};
+
 // Chainlink-compatible asset price feeds for Morpho earning vault USD display.
 // Used by: morphoEarningProvider (position USD value display ONLY)
 // NOT used for execution — earning vaults are passive, no LTV/leverage decisions.

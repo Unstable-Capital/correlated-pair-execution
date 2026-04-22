@@ -304,10 +304,14 @@ export class FluidLendingProvider extends BaseProvider {
         const ownerLower = (pos.owner ?? pos[1])?.toLowerCase?.();
         if (ownerLower !== userLower && ownerLower !== execLower) continue;
 
-        totalSupplyWei += BigInt(pos.supply ?? pos[2] ?? 0);
-        totalBorrowWei += BigInt(pos.borrow ?? pos[3] ?? 0);
+        const posSupply = BigInt(pos.supply ?? pos[2] ?? 0);
+        const posBorrow = BigInt(pos.borrow ?? pos[3] ?? 0);
+        totalSupplyWei += posSupply;
+        totalBorrowWei += posBorrow;
         const posNftId = Number(pos.nftId ?? pos[0] ?? 0);
-        if (posNftId > 0) {
+        // Only reuse NFT if it has an active position (non-zero supply or borrow).
+        // Empty/closed NFTs may have corrupted state that causes operate() to revert.
+        if (posNftId > 0 && (posSupply > 0n || posBorrow > 0n)) {
           this.nftId = posNftId;
         }
       }

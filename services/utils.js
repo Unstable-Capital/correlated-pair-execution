@@ -4,7 +4,7 @@ import { logStructured } from './logger.js';
 import { parseWalletsFromEnv } from './wallets.js';
 import { multicall } from './multicall.js';
 import { chainlinkAggregatorV3Abi } from '../config/abis/index.js';
-import { chainlinkEthUsdFeed } from '../config/addresses.js';
+import { chainlinkEthUsdFeed, chainlinkBtcUsdFeed } from '../config/addresses.js';
 
 /**
  * Fetch position data via a single multicall.
@@ -271,6 +271,18 @@ export function buildProvider(chain) {
  */
 export async function fetchChainlinkEthUsd(provider, chain) {
   const feedAddress = chainlinkEthUsdFeed[chain];
+  if (!feedAddress || !provider) return null;
+  try {
+    const priceFeed = new ethers.Contract(feedAddress, chainlinkAggregatorV3Abi, provider);
+    const roundData = await priceFeed.latestRoundData();
+    return Number(roundData.answer) / 1e8;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchChainlinkBtcUsd(provider, chain) {
+  const feedAddress = chainlinkBtcUsdFeed[chain];
   if (!feedAddress || !provider) return null;
   try {
     const priceFeed = new ethers.Contract(feedAddress, chainlinkAggregatorV3Abi, provider);

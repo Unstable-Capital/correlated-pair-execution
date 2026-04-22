@@ -53,12 +53,13 @@ export async function unwindLeveragedPositions({ chain, wallet, token0, token1, 
     console.log(`${label} TokenService created: ${tokenService.toString()}`);
 
     // 3. Build LendingProviderManager (discovers all providers, fetches positions)
+    // Pass executorAddress so Fluid providers detect executor-owned positions during initial fetch
     const manager = await LendingProviderManager.build({
       chain,
       tokenService,
       signingWallet: wallet,
       userAddress: wallet.address,
-      // Use conservative defaults for safety margins
+      executorAddress: flashLoanExecutorAddr,
       safetyMarginPercent: 5,
       roundingMarginPercent: 1,
       targetNumTrades: 1,

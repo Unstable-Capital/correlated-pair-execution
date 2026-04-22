@@ -123,17 +123,7 @@ const ERC4626_ABI = [
   'function decimals() view returns (uint8)',
 ];
 
-// Stablecoin symbols (always ~$1)
-const STABLECOIN_SYMBOLS = new Set([
-  'USDC', 'USDT', 'USDe', 'USDS', 'DAI', 'FRAX', 'LUSD', 'GHO', 'crvUSD', 'sDAI',
-  'PYUSD', 'RLUSD', 'USDtb', 'savUSD', 'syrupUSDC',
-]);
-
-// BTC-denominated token symbols
-const BTC_SYMBOLS = new Set(['WBTC', 'cbBTC', 'LBTC', 'tBTC']);
-
-// ETH-denominated token symbols (including LSTs)
-const ETH_SYMBOLS = new Set(['WETH', 'wstETH', 'cbETH', 'weETH', 'ezETH', 'rsETH', 'rETH', 'stETH', 'osETH']);
+import { STABLECOIN_SYMBOLS, BTC_SYMBOLS, ETH_SYMBOLS } from '../../config/tokenCategories.js';
 
 // ---- MetaMorpho earning vault loading ----
 
@@ -370,6 +360,32 @@ function filterEulerVaults(vaults, pairs) {
   return result;
 }
 
+/**
+ * Filter Fluid vaults to only those relevant to the configured pairs.
+ * @param {Map} fluidVaultMeta - All Fluid vaults from snapshot
+ * @param {Array} pairs - Configured trading pairs with token0/token1 addresses
+ * @returns {Map} Filtered vault metadata
+ */
+function filterFluidVaults(fluidVaultMeta, pairs) {
+  if (!pairs || pairs.length === 0) return fluidVaultMeta;
+  const pairSet = new Set();
+  for (const p of pairs) {
+    const t0 = p.token0.toLowerCase();
+    const t1 = p.token1.toLowerCase();
+    pairSet.add(`${t0}:${t1}`);
+    pairSet.add(`${t1}:${t0}`);
+  }
+  const filtered = new Map();
+  for (const [vaultAddr, meta] of fluidVaultMeta) {
+    const c = meta.collateral.address.toLowerCase();
+    const l = meta.loan.address.toLowerCase();
+    if (pairSet.has(`${c}:${l}`) || pairSet.has(`${l}:${c}`)) {
+      filtered.set(vaultAddr, meta);
+    }
+  }
+  return filtered;
+}
+
 // ---- Fluid discovery loading ----
 
 /**
@@ -428,7 +444,7 @@ function approxUsdPrice(symbol, ethPriceUsd) {
  * @param {Array<{token0: string, token1: string}>} opts.pairs - unique token pairs from config
  * @returns {Promise<Map<string, WalletScanResult>>} address -> result
  */
-export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd: ethPriceUsdOpt }) {
+export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd: ethPriceUsdOpt, executorAddresses = [] }) {
   if (!wallets || wallets.length === 0) {
     return new Map();
   }
@@ -438,7 +454,7 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
   const morphoMarkets = filterMorphoMarkets(morphoMarketsAll, pairs);
   const compoundV3Comets = filterCompoundV3Comets(loadCompoundV3Comets(chain), pairs);
   const eulerVaults = filterEulerVaults(loadEulerVaults(chain), pairs);
-  const fluidVaultMeta = loadFluidVaults(chain);
+  const fluidVaultMeta = filterFluidVaults(loadFluidVaults(chain), pairs);
 
   // MetaMorpho earning vaults — query API for vaults matching pair tokens
   const tokenAddrs = tokens.map(([, addr]) => addr);
@@ -594,7 +610,14 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
   const values = { ...mcResult.values };
 
   // Build wallet → fluid positions lookup from per-vault results
+  // Include executor addresses so executor-owned positions are attributed to their wallet
   const walletSet = new Set(wallets.map(w => w.address.toLowerCase()));
+  const executorToWallet = new Map();
+  for (const ea of executorAddresses) {
+    if (ea.executorAddress && ea.walletAddress) {
+      executorToWallet.set(ea.executorAddress.toLowerCase(), ea.walletAddress.toLowerCase());
+    }
+  }
   const fluidByWallet = new Map();
   for (const [vaultAddr, meta] of fluidVaultMeta) {
     const positions = fluidResult.values[`vault:${vaultAddr}`];
@@ -604,12 +627,15 @@ export async function scanWallets({ chain, provider, wallets, pairs, ethPriceUsd
       const supply = BigInt(pos.supply ?? pos[2] ?? 0);
       const borrow = BigInt(pos.borrow ?? pos[3] ?? 0);
       if (supply === 0n && borrow === 0n) continue;
-      if (!walletSet.has(owner)) continue;
-      if (!fluidByWallet.has(owner)) fluidByWallet.set(owner, []);
-      fluidByWallet.get(owner).push({
+      // Map executor-owned positions to their wallet
+      const walletOwner = walletSet.has(owner) ? owner : executorToWallet.get(owner);
+      if (!walletOwner) continue;
+      if (!fluidByWallet.has(walletOwner)) fluidByWallet.set(walletOwner, []);
+      fluidByWallet.get(walletOwner).push({
         vaultAddress: vaultAddr,
         vaultId: meta.vaultId ?? 0,
         nftId: BigInt(pos.nftId ?? pos[0] ?? 0),
+        ownedByExecutor: owner !== walletOwner,
         collSymbol: meta.collateral?.symbol ?? 'unknown',
         collDecimals: meta.collateral?.decimals ?? 18,
         loanSymbol: meta.loan?.symbol ?? 'unknown',

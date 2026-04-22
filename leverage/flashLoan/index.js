@@ -416,42 +416,9 @@ export async function preApproveFlashLoan({
     }
   }
 
-  // Pre-approve Fluid: authorize executor on Fluid vaults
-  // TODO: Verify the exact Fluid vault delegation ABI. Fluid uses NFT-based positions,
-  // so the authorization pattern may differ from the standard approve/allow model.
-  // The vault may require calling updateDelegates or a similar function.
-  if (lendingProviderManager) {
-    const FLUID_VAULT_AUTH_ABI = [
-      'function isAuth(address user) view returns (bool)',
-      'function updateAuth(address auth_, bool isAuth_) external',
-    ];
-    const bestBorrow = lendingProviderManager.bestMarkets?.bestBorrow;
-    if (bestBorrow) {
-      for (const slot of ['token0', 'token1']) {
-        const market = bestBorrow[slot];
-        if (!market?.id) continue;
-        const provider = lendingProviderManager.providerMap[market.id];
-        if (provider?.protocol === 'fluid' && provider.vaultAddress) {
-          const fluidVault = new ethers.Contract(provider.vaultAddress, FLUID_VAULT_AUTH_ABI, wallet);
-          try {
-            const isAuth = await retry(
-              () => fluidVault.isAuth(executorAddress),
-              { label: `[FlashLoan Pre-Approval] fluid isAuth ${slot}` }
-            );
-            if (!isAuth) {
-              console.log(`[FlashLoan Pre-Approval] Authorizing executor on Fluid vault ${provider.vaultAddress}...`);
-              const tx = await fluidVault.updateAuth(executorAddress, true);
-              await tx.wait();
-              console.log(`[FlashLoan Pre-Approval] Fluid vault executor authorized`);
-            }
-          } catch (err) {
-            // TODO: Verify Fluid vault authorization ABI — this may need adjustment
-            console.warn(`[FlashLoan Pre-Approval] Fluid vault auth check failed (${err.message}). Skipping — verify ABI.`);
-          }
-        }
-      }
-    }
-  }
+  // Fluid vaults use NFT-based positions — no vault-level auth needed.
+  // operate(nftId=0, ...) creates a new position owned by the caller (executor).
+  // The executor already owns its NFTs and can modify them without separate authorization.
 
   console.log(`[FlashLoan Pre-Approval] Complete`);
 }

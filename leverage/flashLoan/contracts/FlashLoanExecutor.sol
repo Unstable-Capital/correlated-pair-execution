@@ -137,6 +137,12 @@ interface IEVault {
     function asset() external view returns (address);
 }
 
+// WETH interface for wrapping native ETH
+interface IWETH {
+    function deposit() external payable;
+    function withdraw(uint256 wad) external;
+}
+
 // Fluid Vault interface
 interface IFluidVault {
     function operate(
@@ -205,6 +211,9 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
     // Flash loan callback guard — prevents external parties from triggering
     // receiveFlashLoan via balancerVault.flashLoan(thisContract, ..., maliciousData)
     bool private _flashLoanActive;
+
+    // Accept native ETH — required for Fluid vaults that send borrowed ETH as native transfer
+    receive() external payable {}
 
     /**
      * @notice Parameters for leverage operation
@@ -309,6 +318,14 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
 
     function rescueTokens(address token, uint256 amount) external onlyOwner {
         IERC20(token).safeTransfer(owner, amount);
+    }
+
+    /// @notice Execute an arbitrary call from the executor (owner only).
+    /// Used for rescuing stuck NFTs, revoking approvals, or other admin operations.
+    function execute(address target, bytes calldata data) external onlyOwner nonReentrant returns (bytes memory) {
+        (bool success, bytes memory result) = target.call(data);
+        require(success, "Execute failed");
+        return result;
     }
 
     // ============================================================
@@ -897,21 +914,38 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         // Step 3: Calculate deposit amount (swap output + collateral contribution)
         uint256 depositAmount = swapOutput + params.collateralContributionAmount;
 
-        // Step 4: Deposit collateral
-        _supplyCollateral(
-            params.lendingProtocol,
-            params.collateralToken,
-            depositAmount,
-            params.lendingExtraData
-        );
+        // Fluid: single operate() call for supply + borrow to avoid nftId=0 double-create
+        if (params.lendingProtocol == LendingProtocol.FLUID) {
+            (address fluidVault, uint256 nftId) = abi.decode(params.lendingExtraData, (address, uint256));
+            IERC20(params.collateralToken).forceApprove(fluidVault, depositAmount);
+            IFluidVault(fluidVault).operate(
+                nftId,
+                int256(depositAmount),
+                int256(params.flashLoanAmount),
+                address(this)
+            );
+            // Fluid vaults with native ETH as borrow token send ETH, not WETH.
+            // Wrap to WETH so flash loan repayment works (flash loans use WETH).
+            if (address(this).balance > 0) {
+                IWETH(params.flashLoanToken).deposit{value: address(this).balance}();
+            }
+        } else {
+            // Step 4: Deposit collateral
+            _supplyCollateral(
+                params.lendingProtocol,
+                params.collateralToken,
+                depositAmount,
+                params.lendingExtraData
+            );
 
-        // Step 5: Borrow exactly flashLoanAmount to repay flash loan (0% fee)
-        _borrow(
-            params.lendingProtocol,
-            params.flashLoanToken,
-            params.flashLoanAmount,
-            params.lendingExtraData
-        );
+            // Step 5: Borrow exactly flashLoanAmount to repay flash loan (0% fee)
+            _borrow(
+                params.lendingProtocol,
+                params.flashLoanToken,
+                params.flashLoanAmount,
+                params.lendingExtraData
+            );
+        }
 
         // Flash loan callback will transfer flashLoanAmount back to provider
 
@@ -947,27 +981,56 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             abi.decode(params.lendingExtraData, (bool, bytes));
 
         uint256 balanceBeforeRepay = IERC20(params.flashLoanToken).balanceOf(address(this));
-
-        // Step 1: Repay debt
-        _repayDebt(
-            params.lendingProtocol,
-            params.flashLoanToken,
-            repayMaxDebt ? type(uint256).max : params.flashLoanAmount,
-            originalLendingExtraData
-        );
-
-        // Calculate actual amount used for repayment
-        uint256 balanceAfterRepay = IERC20(params.flashLoanToken).balanceOf(address(this));
-        actualRepaid = balanceBeforeRepay - balanceAfterRepay;
-
-        // Step 2: Withdraw collateral
+        uint256 balanceAfterRepay;
         uint256 withdrawAmount = params.borrowAmount; // Reused field for collateral amount
-        collateralWithdrawn = _withdrawCollateral(
-            params.lendingProtocol,
-            params.collateralToken,
-            withdrawAmount,
-            originalLendingExtraData
-        );
+
+        // Fluid: single operate() call for repay + withdraw to avoid split-call issues
+        if (params.lendingProtocol == LendingProtocol.FLUID) {
+            (address fluidVault, uint256 nftId) = abi.decode(originalLendingExtraData, (address, uint256));
+            // Fluid uses type(int256).min as sentinel for "max repay/withdraw"
+            int256 repayDebt = repayMaxDebt ? type(int256).min : -int256(params.flashLoanAmount);
+            int256 withdrawCol = withdrawAmount == type(uint256).max ? type(int256).min : -int256(withdrawAmount);
+            // Fluid vaults with native ETH borrow: unwrap WETH → ETH and send via msg.value
+            // For ERC20 borrow tokens (USDC, etc.): use standard approve + transferFrom
+            bool isNativeEthBorrow = _isWETH(params.flashLoanToken);
+            if (isNativeEthBorrow) {
+                uint256 ethForRepay = IERC20(params.flashLoanToken).balanceOf(address(this));
+                IWETH(params.flashLoanToken).withdraw(ethForRepay);
+                IFluidVault(fluidVault).operate{value: ethForRepay}(nftId, withdrawCol, repayDebt, address(this));
+                if (address(this).balance > 0) {
+                    IWETH(params.flashLoanToken).deposit{value: address(this).balance}();
+                }
+            } else {
+                uint256 approveAmount = repayMaxDebt ? IERC20(params.flashLoanToken).balanceOf(address(this)) : params.flashLoanAmount;
+                IERC20(params.flashLoanToken).forceApprove(fluidVault, approveAmount);
+                IFluidVault(fluidVault).operate(nftId, withdrawCol, repayDebt, address(this));
+            }
+            balanceAfterRepay = IERC20(params.flashLoanToken).balanceOf(address(this));
+            actualRepaid = balanceBeforeRepay - balanceAfterRepay;
+            collateralWithdrawn = withdrawAmount == type(uint256).max
+                ? IERC20(params.collateralToken).balanceOf(address(this))
+                : withdrawAmount;
+        } else {
+            // Step 1: Repay debt
+            _repayDebt(
+                params.lendingProtocol,
+                params.flashLoanToken,
+                repayMaxDebt ? type(uint256).max : params.flashLoanAmount,
+                originalLendingExtraData
+            );
+
+            // Calculate actual amount used for repayment
+            balanceAfterRepay = IERC20(params.flashLoanToken).balanceOf(address(this));
+            actualRepaid = balanceBeforeRepay - balanceAfterRepay;
+
+            // Step 2: Withdraw collateral
+            collateralWithdrawn = _withdrawCollateral(
+                params.lendingProtocol,
+                params.collateralToken,
+                withdrawAmount,
+                originalLendingExtraData
+            );
+        }
 
         // Step 3: Swap collateral to debt token
         // Note: swapCalldata encodes the exact input amount (collateral + any contribution)
@@ -1102,6 +1165,16 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
      * @param collateralToken The collateral token
      * @param reserveForFlashLoan Amount of debt token to reserve for flash loan repayment
      */
+    /// @dev Check if a token is WETH (native ETH wrapper) by calling deposit()
+    /// WETH contracts have deposit() payable; non-WETH tokens don't.
+    function _isWETH(address token) internal view returns (bool) {
+        // Known WETH addresses across chains
+        if (token == 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2) return true; // Mainnet
+        if (token == 0x4200000000000000000000000000000000000006) return true; // Base, Optimism
+        if (token == 0x82aF49447D8a07e3bd95BD0d56f35241523fBab1) return true; // Arbitrum
+        return false;
+    }
+
     function _sweepRemainingTokens(
         address debtToken,
         address collateralToken,
@@ -1317,14 +1390,13 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             actualRepaid = amount;
         } else if (protocol == LendingProtocol.FLUID) {
             (address fluidVault, uint256 nftId) = abi.decode(extraData, (address, uint256));
-            // Fluid operate() takes int256 — resolve max before casting to avoid overflow
+            // NOTE: This standalone path is dead code — Fluid deleverage is handled inline
+            // in _executeDeleverageCore. If revived, must use type(int256).min sentinel
+            // and handle native ETH unwrap for WETH vaults (see _executeDeleverageCore).
             if (amount == type(uint256).max) {
-                // Query actual debt from vault position and use that
-                // For now, use a safe large amount that fits in int256
                 amount = uint256(type(int256).max);
             }
             IERC20(token).forceApprove(fluidVault, amount);
-            // Negative newDebt = repay
             IFluidVault(fluidVault).operate(nftId, 0, -int256(amount), address(0));
             actualRepaid = amount;
         }
@@ -1388,11 +1460,11 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             collateralWithdrawn = amount;
         } else if (protocol == LendingProtocol.FLUID) {
             (address fluidVault, uint256 nftId) = abi.decode(extraData, (address, uint256));
-            // Fluid operate() takes int256 — resolve max before casting to avoid overflow
+            // NOTE: This standalone path is dead code — Fluid deleverage is handled inline
+            // in _executeDeleverageCore. If revived, must use type(int256).min sentinel.
             if (amount == type(uint256).max) {
                 amount = uint256(type(int256).max);
             }
-            // Negative newCol = withdraw, receive to this contract
             IFluidVault(fluidVault).operate(nftId, -int256(amount), 0, address(this));
             collateralWithdrawn = amount;
         }

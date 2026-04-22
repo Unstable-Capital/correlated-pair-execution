@@ -208,11 +208,18 @@ export class LeverageHandler extends ActionHandler {
       throw new Error('[LeverageHandler] Combined actions require flashLoanExecutor to be configured');
     }
 
+    // Fall back to plain deleverage if combined but no earning provider available
+    const debtSlot = collateralSlot === 'token0' ? 'token1' : 'token0';
+    const supplySlot = debtSlot;
+    if (combined && !lendingProviderManager.bestMarkets?.bestEarning?.[supplySlot]) {
+      console.warn(`[LeverageHandler] No earning provider for ${supplySlot} — falling back to plain deleverage`);
+      combined = false;
+    }
+
     let txResult;
 
     // Flash loan path (required for combined, optional for regular)
     // flashLoan config is keyed by debt (borrow) slot after auto-correction, so check against debtSlot
-    const debtSlot = collateralSlot === 'token0' ? 'token1' : 'token0';
     if (combined || (cfg && useFlashLoan(cfg.flashLoan, debtSlot) && cfg.flashLoanExecutor)) {
       const flashLoanFn = combined ? flashLoanDeleverageAndSupply : flashLoanDeleverage;
       console.log(`[LeverageHandler] Using flash loan for ${collateralSlot} ${combined ? 'deleverage+supply' : 'deleverage'}`);

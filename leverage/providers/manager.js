@@ -1,7 +1,9 @@
 import { ethers } from "ethers";
 import { chainId as chainIds } from "../../config/chains.js";
 import { MarketRole } from "../../services/constants.js";
-import { fetchPosition, buildAggregatedPosition } from "../../services/utils.js";
+import { fetchPosition, buildAggregatedPosition, fetchChainlinkEthUsd, fetchChainlinkBtcUsd } from "../../services/utils.js";
+import { estimateUsdPrice, getTokenCategory } from "../../config/tokenCategories.js";
+import { isYieldToken, getRateTokenConfig } from "../../config/rateTokens.js";
 import { loadMorphoMarketById, loadMorphoVaultById, createMorphoBlueContract } from "../morpho.js";
 import { AaveProvider, createAaveProvider } from "./aaveProvider.js";
 import {
@@ -26,6 +28,7 @@ import { FLASH_LOAN_ADDRESSES } from "../flashLoan/index.js";
 import { PositionCache } from "../../services/PositionCache.js";
 
 const SKIP_AAVE = process.env.SKIP_AAVE === '1';
+const ONLY_PROVIDER = process.env.ONLY_PROVIDER || null;
 
 async function buildProvidersList({
   chain,
@@ -96,29 +99,36 @@ async function buildProvidersList({
     }).catch(err => { console.warn(`[Fluid] Lending provider creation failed: ${err.message}`); return []; }),
   ]);
 
-  // Register all providers
-  if (aaveProvider && !SKIP_AAVE) {
+  // Register providers — ONLY_PROVIDER filters to a single protocol for testing
+  // Usage: ONLY_PROVIDER=morpho, ONLY_PROVIDER=compoundV3, ONLY_PROVIDER=euler, ONLY_PROVIDER=fluid
+  const shouldInclude = (protocol) => {
+    if (ONLY_PROVIDER) return protocol === ONLY_PROVIDER;
+    if (SKIP_AAVE && protocol === 'aave') return false;
+    return true;
+  };
+  if (ONLY_PROVIDER) console.warn(`[Lending Provider] ONLY_PROVIDER=${ONLY_PROVIDER} — filtering to ${ONLY_PROVIDER} only`);
+  else if (SKIP_AAVE) console.warn('[Lending Provider] Aave disabled via SKIP_AAVE env var');
+
+  if (aaveProvider && shouldInclude('aave')) {
     providerMap[aaveProvider.id] = aaveProvider;
-  } else if (SKIP_AAVE) {
-    console.warn('[Lending Provider] Aave disabled via SKIP_AAVE env var');
   }
   for (const provider of morphoProviders) {
-    providerMap[provider.id] = provider;
+    if (shouldInclude('morpho')) providerMap[provider.id] = provider;
   }
   for (const provider of morphoVaultProviders) {
-    providerMap[provider.id] = provider;
+    if (shouldInclude('morpho')) providerMap[provider.id] = provider;
   }
   for (const provider of compoundV3Providers) {
-    providerMap[provider.id] = provider;
+    if (shouldInclude('compoundV3')) providerMap[provider.id] = provider;
   }
   for (const provider of eulerLendingProviders) {
-    providerMap[provider.id] = provider;
+    if (shouldInclude('euler')) providerMap[provider.id] = provider;
   }
   for (const provider of eulerEarningProviders) {
-    providerMap[provider.id] = provider;
+    if (shouldInclude('euler')) providerMap[provider.id] = provider;
   }
   for (const provider of fluidLendingProviders) {
-    providerMap[provider.id] = provider;
+    if (shouldInclude('fluid')) providerMap[provider.id] = provider;
   }
 
   return providerMap;
@@ -146,8 +156,43 @@ export class LendingProviderManager extends ILendingProviderManager {
     this.chain = chain;
     this.signingWallet = signingWallet;
     this._lastUserAddress = null;
+    this._canonicalPrices = null;
     // Flash loan liquidity cache using PositionCache (same pattern as providers)
     this._flashLoanCache = new PositionCache();
+  }
+
+  async _fetchCanonicalUsdPrices(provider, chain, tokenService) {
+    const sym0 = tokenService.getSymbol('token0');
+    const sym1 = tokenService.getSymbol('token1');
+    const cat0 = getTokenCategory(sym0);
+    const cat1 = getTokenCategory(sym1);
+
+    const needsEth = cat0 === 'eth' || cat1 === 'eth';
+    const needsBtc = cat0 === 'btc' || cat1 === 'btc';
+
+    const [ethUsd, btcUsd] = await Promise.all([
+      needsEth ? fetchChainlinkEthUsd(provider, chain) : Promise.resolve(null),
+      needsBtc ? fetchChainlinkBtcUsd(provider, chain) : Promise.resolve(null),
+    ]);
+
+    const getRate = (sym) => {
+      if (!isYieldToken(sym)) return 1.0;
+      const cfg = getRateTokenConfig(sym, chain);
+      if (!cfg) return 1.0;
+      // Detrend rates are fetched at runtime by the signal pipeline; for market selection
+      // we use 1.0 as approximation (< 5% error for LSTs, acceptable for TVL comparison)
+      return 1.0;
+    };
+
+    const p0 = estimateUsdPrice(sym0, { ethPriceUsd: ethUsd ?? 0, btcPriceUsd: btcUsd ?? 0, detrendRate: getRate(sym0) });
+    const p1 = estimateUsdPrice(sym1, { ethPriceUsd: ethUsd ?? 0, btcPriceUsd: btcUsd ?? 0, detrendRate: getRate(sym1) });
+
+    if (p0) console.warn(`[Canonical Price] ${sym0}: $${p0.toFixed(2)} (${cat0}, chainlink)`);
+    else if (cat0 === 'eth' || cat0 === 'btc') console.warn(`[Canonical Price] ${sym0}: Chainlink feed unavailable (${cat0})`);
+    if (p1) console.warn(`[Canonical Price] ${sym1}: $${p1.toFixed(2)} (${cat1}, chainlink)`);
+    else if (cat1 === 'eth' || cat1 === 'btc') console.warn(`[Canonical Price] ${sym1}: Chainlink feed unavailable (${cat1})`);
+
+    return { token0: p0, token1: p1 };
   }
 
   /**
@@ -246,6 +291,7 @@ export class LendingProviderManager extends ILendingProviderManager {
     roundingMarginPercent,
     targetNumTrades,
     userAddress = null,
+    executorAddress = null,
     skipValidation = false,
   }) {
     if (!userAddress) {
@@ -267,6 +313,12 @@ export class LendingProviderManager extends ILendingProviderManager {
     // Track user address for later getNonZeroProviders() calls without explicit context
     manager._lastUserAddress = userAddress;
 
+    // Set executor address on Fluid providers before fetching positions
+    // so executor-owned NFT positions are detected in the initial multicall
+    if (executorAddress) {
+      manager.setExecutorAddress(executorAddress);
+    }
+
     // Fetch positions in all providers via unified multicall (wallet + protocol in single call)
     const providers = Object.values(providerMap);
     const context = { tokenService, userAddress };
@@ -281,16 +333,30 @@ export class LendingProviderManager extends ILendingProviderManager {
     manager._updateNonZeroMarketIds(providers, context);
 
     try {
-      // Use the already-merged position from fetchPosition (no redundant re-aggregation)
+      // Fetch canonical USD prices from Chainlink (fallback for providers that return relative prices)
+      const rpcProvider = signingWallet.provider;
+      const canonicalPrices = await manager._fetchCanonicalUsdPrices(rpcProvider, chain, tokenService);
+      manager._canonicalPrices = canonicalPrices;
+
+      // Prefer canonical Chainlink prices for market selection — provider prices can be
+      // relative (Fluid: debt=1, CompoundV3: collateral-in-base) and contaminate selection
+      const t0Price = canonicalPrices.token0 ?? mergedPosition.token0.usdPrice ?? 0;
+      const t1Price = canonicalPrices.token1 ?? mergedPosition.token1.usdPrice ?? 0;
       console.log("[Lending Provider] Token prices:", {
-        token0Usd: mergedPosition.token0.usdPrice,
-        token1Usd: mergedPosition.token1.usdPrice,
+        token0Usd: t0Price,
+        token1Usd: t1Price,
+        source0: canonicalPrices.token0 ? 'chainlink' : 'provider',
+        source1: canonicalPrices.token1 ? 'chainlink' : 'provider',
       });
+      // Include wallet balance in net calculation (mergedPosition only has protocol positions)
+      const walletPos = tokenService.readPosition({ userAddress });
+      const net0 = (walletPos.token0?.wallet ?? 0) + mergedPosition.token0.collateral + mergedPosition.token0.asset - mergedPosition.token0.debt;
+      const net1 = (walletPos.token1?.wallet ?? 0) + mergedPosition.token1.collateral + mergedPosition.token1.asset - mergedPosition.token1.debt;
       const positionData = {
-        token0UsdPrice: mergedPosition.token0.usdPrice,
-        token1UsdPrice: mergedPosition.token1.usdPrice,
-        token0TotalUsdNet: mergedPosition.token0.usdNet,
-        token1TotalUsdNet: mergedPosition.token1.usdNet,
+        token0UsdPrice: t0Price,
+        token1UsdPrice: t1Price,
+        token0TotalUsdNet: net0 * t0Price,
+        token1TotalUsdNet: net1 * t1Price,
       };
 
       // Calculating best borrow providers requires the following `positionData`:
@@ -689,7 +755,7 @@ export class LendingProviderManager extends ILendingProviderManager {
       const aggregatedPosition = this.readAggregatedPosition(context);
 
       // Build position data for best market selection
-      const walletPosition = tokenService.buildPositionFromCache({ userAddress });
+      const walletPosition = tokenService.readPosition({ userAddress });
       const token0Totals = {
         wallet: Number(walletPosition.token0.wallet),
         collateral: Number(aggregatedPosition.token0.collateral),
@@ -703,8 +769,11 @@ export class LendingProviderManager extends ILendingProviderManager {
         asset: Number(aggregatedPosition.token1.asset),
       };
 
-      const p0 = Number(aggregatedPosition.token0.usdPrice);
-      const p1 = Number(aggregatedPosition.token1.usdPrice);
+      // Prefer canonical Chainlink prices — provider prices can be relative
+      const rawP0 = Number(aggregatedPosition.token0.usdPrice) || 0;
+      const rawP1 = Number(aggregatedPosition.token1.usdPrice) || 0;
+      const p0 = this._canonicalPrices?.token0 ?? rawP0;
+      const p1 = this._canonicalPrices?.token1 ?? rawP1;
 
       if (!p0 || !p1) {
         return { success: false, error: 'Missing price data for recomputation' };

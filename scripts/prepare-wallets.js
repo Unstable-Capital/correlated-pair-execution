@@ -275,12 +275,21 @@ async function main() {
       }
     }
 
+    // Collect executor addresses for this chain to detect executor-owned Fluid positions
+    const executorAddresses = [];
+    for (const w of wallets) {
+      const envKey = `FLASH_LOAN_EXECUTOR_ADDRESS_${chain.toUpperCase()}_WALLET${w.index}`;
+      const execAddr = process.env[envKey];
+      if (execAddr) executorAddresses.push({ executorAddress: execAddr, walletAddress: w.address });
+    }
+
     const scanResults = await scanWallets({
       chain,
       provider,
       wallets: wallets.map(w => ({ index: w.index, address: w.address })),
       pairs: uniquePairs,
       ethPriceUsd,
+      executorAddresses,
     });
 
     // Display scan results
@@ -474,6 +483,7 @@ async function main() {
       wallets: wallets.map(w => ({ index: w.index, address: w.address })),
       pairs: uniquePairs,
       ethPriceUsd,
+      executorAddresses,
     });
 
     // Step 6: Determine funding tokens using post-unwind scan data
