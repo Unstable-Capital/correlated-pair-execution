@@ -76,71 +76,72 @@ export const chainlinkBtcUsdFeed = {
 // NOT used for execution — earning vaults are passive, no LTV/leverage decisions.
 // Price = feed1 * feed2 (if feed2 exists, else just feed1)
 // Token addresses are lowercase for lookup.
+// Chainlink feed decimals: USD feeds are 8, cross-asset ratio feeds are 18
 export const chainlinkAssetFeeds = {
   base: {
-    // WETH: ETH/USD direct
+    // WETH: ETH/USD direct (8 dec)
     '0x4200000000000000000000000000000000000006': {
-      feed1: '0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70', // ETH/USD
+      feed1: '0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70', decimals1: 8,
     },
-    // wstETH: wstETH/ETH * ETH/USD
+    // wstETH: wstETH/ETH (18 dec) * ETH/USD (8 dec)
     '0xc1cba3fcea344f92d9239c08c0568f6f2f0ee452': {
-      feed1: '0xB88BAc61a4Ca37C43a3725912B1f472c9A5bc061', // wstETH/ETH
-      feed2: '0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70', // ETH/USD
+      feed1: '0xB88BAc61a4Ca37C43a3725912B1f472c9A5bc061', decimals1: 18,
+      feed2: '0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70', decimals2: 8,
     },
-    // cbETH: cbETH/ETH * ETH/USD
+    // cbETH: cbETH/ETH (18 dec) * ETH/USD (8 dec)
     '0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22': {
-      feed1: '0xd7818272B9e248357d13057AAb0B417aF31E817d', // cbETH/ETH
-      feed2: '0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70', // ETH/USD
+      feed1: '0xd7818272B9e248357d13057AAb0B417aF31E817d', decimals1: 18,
+      feed2: '0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70', decimals2: 8,
     },
-    // USDC: USDC/USD direct
+    // USDC: USDC/USD direct (8 dec)
     '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913': {
-      feed1: '0x7e860098F58bBFC8648a4311b374B1D669a2bc6B', // USDC/USD
+      feed1: '0x7e860098F58bBFC8648a4311b374B1D669a2bc6B', decimals1: 8,
     },
-    // cbBTC: BTC/USD direct
+    // cbBTC: BTC/USD direct (8 dec)
     '0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf': {
-      feed1: '0x07DA0E54543a844a80ABE69c8A12F22B3aA59f9D', // BTC/USD
+      feed1: '0x07DA0E54543a844a80ABE69c8A12F22B3aA59f9D', decimals1: 8,
     },
-    // LBTC: BTC/USD direct (same feed — LBTC is pegged to BTC)
+    // LBTC: BTC/USD direct (8 dec)
     '0xecac9c5f704e954931349da37f60e39f515c11c1': {
-      feed1: '0x07DA0E54543a844a80ABE69c8A12F22B3aA59f9D', // BTC/USD
+      feed1: '0x07DA0E54543a844a80ABE69c8A12F22B3aA59f9D', decimals1: 8,
     },
   },
   mainnet: {
-    // WETH: ETH/USD direct
+    // WETH: ETH/USD direct (8 dec)
     '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2': {
-      feed1: '0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419', // ETH/USD
+      feed1: '0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419', decimals1: 8,
     },
-    // wstETH: wstETH/ETH * ETH/USD (no official Chainlink feed on mainnet — custom feed)
+    // wstETH: wstETH/ETH (18 dec) * ETH/USD (8 dec)
     '0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0': {
-      feed1: '0x4F67e4d9BD67eFa28236013288737D39AeF48e79', // wstETH/ETH (custom, 8 dec)
-      feed2: '0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419', // ETH/USD
+      feed1: '0x4F67e4d9BD67eFa28236013288737D39AeF48e79', decimals1: 18,
+      feed2: '0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419', decimals2: 8,
     },
-    // USDC: USDC/USD direct
+    // USDC: USDC/USD direct (8 dec)
     '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48': {
-      feed1: '0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6', // USDC/USD
+      feed1: '0x8fFfFfd4AfB6115b954Bd326cbe7B4BA576818f6', decimals1: 8,
     },
-    // WBTC: BTC/USD direct
+    // WBTC: BTC/USD direct (8 dec)
     '0x2260fac5e5542a773aa44fbcfedf7c193bc2c599': {
-      feed1: '0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c', // BTC/USD
+      feed1: '0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c', decimals1: 8,
     },
-    // LBTC: BTC/USD direct
+    // LBTC: BTC/USD direct (8 dec)
     '0x8236a87084f8b84306f72007f36f2618a5634494': {
-      feed1: '0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c', // BTC/USD
+      feed1: '0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c', decimals1: 8,
     },
   },
   arbitrum: {
-    // WETH: ETH/USD direct
+    // WETH: ETH/USD direct (8 dec)
     '0x82af49447d8a07e3bd95bd0d56f35241523fbab1': {
-      feed1: '0x639Fe6ab55C921f74e7fac1ee960C0B6293ba612', // ETH/USD
+      feed1: '0x639Fe6ab55C921f74e7fac1ee960C0B6293ba612', decimals1: 8,
     },
-    // wstETH: wstETH/ETH * ETH/USD
+    // wstETH: wstETH/ETH (18 dec) * ETH/USD (8 dec)
     '0x5979d7b546e38e414f7e9822514be443a4800529': {
-      feed1: '0xB1552C5e96B312d0Bf8b554186F846C40614a540', // wstETH/ETH
-      feed2: '0x639Fe6ab55C921f74e7fac1ee960C0B6293ba612', // ETH/USD
+      feed1: '0xB1552C5e96B312d0Bf8b554186F846C40614a540', decimals1: 18,
+      feed2: '0x639Fe6ab55C921f74e7fac1ee960C0B6293ba612', decimals2: 8,
     },
-    // USDC: USDC/USD direct
+    // USDC: USDC/USD direct (8 dec)
     '0xaf88d065e77c8cc2239327c5edb3a432268e5831': {
-      feed1: '0x50834F3163758fcC1Df9973b6e91f0F0F0434aD3', // USDC/USD
+      feed1: '0x50834F3163758fcC1Df9973b6e91f0F0F0434aD3', decimals1: 8,
     },
   },
 };

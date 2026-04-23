@@ -1,9 +1,7 @@
 import { ethers } from "ethers";
 import { chainId as chainIds } from "../../config/chains.js";
 import { MarketRole } from "../../services/constants.js";
-import { fetchPosition, buildAggregatedPosition, fetchChainlinkEthUsd, fetchChainlinkBtcUsd } from "../../services/utils.js";
-import { estimateUsdPrice, getTokenCategory } from "../../config/tokenCategories.js";
-import { isYieldToken, getRateTokenConfig } from "../../config/rateTokens.js";
+import { fetchPosition, buildAggregatedPosition } from "../../services/utils.js";
 import { loadMorphoMarketById, loadMorphoVaultById, createMorphoBlueContract } from "../morpho.js";
 import { AaveProvider, createAaveProvider } from "./aaveProvider.js";
 import {
@@ -156,43 +154,8 @@ export class LendingProviderManager extends ILendingProviderManager {
     this.chain = chain;
     this.signingWallet = signingWallet;
     this._lastUserAddress = null;
-    this._canonicalPrices = null;
     // Flash loan liquidity cache using PositionCache (same pattern as providers)
     this._flashLoanCache = new PositionCache();
-  }
-
-  async _fetchCanonicalUsdPrices(provider, chain, tokenService) {
-    const sym0 = tokenService.getSymbol('token0');
-    const sym1 = tokenService.getSymbol('token1');
-    const cat0 = getTokenCategory(sym0);
-    const cat1 = getTokenCategory(sym1);
-
-    const needsEth = cat0 === 'eth' || cat1 === 'eth';
-    const needsBtc = cat0 === 'btc' || cat1 === 'btc';
-
-    const [ethUsd, btcUsd] = await Promise.all([
-      needsEth ? fetchChainlinkEthUsd(provider, chain) : Promise.resolve(null),
-      needsBtc ? fetchChainlinkBtcUsd(provider, chain) : Promise.resolve(null),
-    ]);
-
-    const getRate = (sym) => {
-      if (!isYieldToken(sym)) return 1.0;
-      const cfg = getRateTokenConfig(sym, chain);
-      if (!cfg) return 1.0;
-      // Detrend rates are fetched at runtime by the signal pipeline; for market selection
-      // we use 1.0 as approximation (< 5% error for LSTs, acceptable for TVL comparison)
-      return 1.0;
-    };
-
-    const p0 = estimateUsdPrice(sym0, { ethPriceUsd: ethUsd ?? 0, btcPriceUsd: btcUsd ?? 0, detrendRate: getRate(sym0) });
-    const p1 = estimateUsdPrice(sym1, { ethPriceUsd: ethUsd ?? 0, btcPriceUsd: btcUsd ?? 0, detrendRate: getRate(sym1) });
-
-    if (p0) console.warn(`[Canonical Price] ${sym0}: $${p0.toFixed(2)} (${cat0}, chainlink)`);
-    else if (cat0 === 'eth' || cat0 === 'btc') console.warn(`[Canonical Price] ${sym0}: Chainlink feed unavailable (${cat0})`);
-    if (p1) console.warn(`[Canonical Price] ${sym1}: $${p1.toFixed(2)} (${cat1}, chainlink)`);
-    else if (cat1 === 'eth' || cat1 === 'btc') console.warn(`[Canonical Price] ${sym1}: Chainlink feed unavailable (${cat1})`);
-
-    return { token0: p0, token1: p1 };
   }
 
   /**
@@ -333,46 +296,13 @@ export class LendingProviderManager extends ILendingProviderManager {
     manager._updateNonZeroMarketIds(providers, context);
 
     try {
-      // Fetch canonical USD prices from Chainlink (fallback for providers that return relative prices)
-      const rpcProvider = signingWallet.provider;
-      const canonicalPrices = await manager._fetchCanonicalUsdPrices(rpcProvider, chain, tokenService);
-      manager._canonicalPrices = canonicalPrices;
-
-      // USD pricing strategy: use canonical (Chainlink/estimate) as the base, then
-      // apply the provider's oracle ratio to derive the other token's price.
-      // This handles yield-bearing tokens (syrupUSDC, wstETH) where the oracle knows
-      // the premium but canonical just returns $1 or ETH/USD.
-      //
-      // Priority for each token: canonical → oracle-derived → provider fallback
-      const providerPrice0 = Number(mergedPosition.token0.usdPrice) || 0;
-      const providerPrice1 = Number(mergedPosition.token1.usdPrice) || 0;
-      const oracleRatio = providerPrice1 > 0 ? providerPrice0 / providerPrice1 : 0;
-
-      let t0Price, t1Price, source0, source1;
-      if (canonicalPrices.token1 && oracleRatio > 0) {
-        // Derive token0 price from token1 canonical + oracle ratio
-        t1Price = canonicalPrices.token1;
-        t0Price = t1Price * oracleRatio;
-        source0 = 'oracle-derived';
-        source1 = 'canonical';
-      } else if (canonicalPrices.token0 && oracleRatio > 0) {
-        // Derive token1 price from token0 canonical + inverse oracle ratio
-        t0Price = canonicalPrices.token0;
-        t1Price = t0Price / oracleRatio;
-        source0 = 'canonical';
-        source1 = 'oracle-derived';
-      } else {
-        // Fallback: use whatever is available
-        t0Price = canonicalPrices.token0 || providerPrice0;
-        t1Price = canonicalPrices.token1 || providerPrice1;
-        source0 = canonicalPrices.token0 ? 'canonical' : 'provider';
-        source1 = canonicalPrices.token1 ? 'canonical' : 'provider';
-      }
+      // All providers now return real USD prices via Chainlink feeds (Euler/Fluid)
+      // or their own oracles (Aave/Morpho/CompoundV3). No canonical fallback needed.
+      const t0Price = Number(mergedPosition.token0.usdPrice) || 0;
+      const t1Price = Number(mergedPosition.token1.usdPrice) || 0;
       console.log("[Lending Provider] Token prices:", {
         token0Usd: t0Price,
         token1Usd: t1Price,
-        source0,
-        source1,
       });
       // Include wallet balance in net calculation (mergedPosition only has protocol positions)
       const walletPos = tokenService.readPosition({ userAddress });
@@ -795,11 +725,8 @@ export class LendingProviderManager extends ILendingProviderManager {
         asset: Number(aggregatedPosition.token1.asset),
       };
 
-      // Prefer canonical Chainlink prices — provider prices can be relative
-      const rawP0 = Number(aggregatedPosition.token0.usdPrice) || 0;
-      const rawP1 = Number(aggregatedPosition.token1.usdPrice) || 0;
-      const p0 = this._canonicalPrices?.token0 ?? rawP0;
-      const p1 = this._canonicalPrices?.token1 ?? rawP1;
+      const p0 = Number(aggregatedPosition.token0.usdPrice) || 0;
+      const p1 = Number(aggregatedPosition.token1.usdPrice) || 0;
 
       if (!p0 || !p1) {
         return { success: false, error: 'Missing price data for recomputation' };

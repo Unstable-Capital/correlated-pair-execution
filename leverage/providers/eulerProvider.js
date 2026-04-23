@@ -8,6 +8,7 @@ import {
   logProviderTokenPosition,
   createProviderId,
 } from "./base.js";
+import { getChainlinkPriceSpecs, computeUsdPrices } from "./chainlinkPriceHelper.js";
 
 // Euler V2 eVault ABI (isolated lending vaults)
 const EVAULT_ABI = [
@@ -57,6 +58,8 @@ export class EulerLendingProvider extends BaseProvider {
     collateralVaultAddress,
     borrowVaultContract,
     collateralSlot,
+    collateralTokenAddress,
+    borrowTokenAddress,
     borrowSymbol,
     collateralSymbol,
     borrowDecimals,
@@ -87,6 +90,8 @@ export class EulerLendingProvider extends BaseProvider {
     this.tokenTradingLTV = tradingLtv;
     this.tokenTargetLTV = targetLtv;
     this.oracleAddress = oracleAddress ?? null;
+    this.collateralTokenAddress = collateralTokenAddress ?? null;
+    this.borrowTokenAddress = borrowTokenAddress ?? null;
     this.tokenData = tokenData ?? {};
 
     // Store token decimals for position formatting (immutable after construction)
@@ -180,6 +185,14 @@ export class EulerLendingProvider extends BaseProvider {
       });
     }
 
+    // Chainlink USD price feeds
+    if (this.collateralTokenAddress && this.borrowTokenAddress) {
+      const { specs: chainlinkSpecs } = getChainlinkPriceSpecs(
+        this.id, this.chain, this.collateralTokenAddress, this.borrowTokenAddress, this.cache
+      );
+      specs.push(...chainlinkSpecs);
+    }
+
     // Oracle price query: get quote for 1 unit of collateral asset in borrow asset terms
     if (this.oracleAddress && !this.cache.isValid(keys.oraclePrice)) {
       // Get the underlying asset addresses from the vault contracts
@@ -224,6 +237,16 @@ export class EulerLendingProvider extends BaseProvider {
     if (values[keys.oraclePrice] !== undefined) {
       this.cache.set(keys.oraclePrice, values[keys.oraclePrice]);
     }
+
+    // Cache Chainlink feed results
+    if (this.collateralTokenAddress && this.borrowTokenAddress) {
+      const { keys: clKeys } = getChainlinkPriceSpecs(
+        this.id, this.chain, this.collateralTokenAddress, this.borrowTokenAddress, this.cache
+      );
+      for (const key of Object.values(clKeys)) {
+        if (values[key] !== undefined) this.cache.set(key, values[key]);
+      }
+    }
   }
 
   /**
@@ -250,6 +273,7 @@ export class EulerLendingProvider extends BaseProvider {
     );
 
     const oraclePriceEntry = this.cache.get(keys.oraclePrice);
+    let oracleRatio = 0;
     if (oraclePriceEntry.valid && oraclePriceEntry.value) {
       const loanDecimals = BigInt(this.decimals[this.loanSlot]);
       const scaled = BigInt(oraclePriceEntry.value) * (10n ** (36n - loanDecimals));
@@ -258,6 +282,25 @@ export class EulerLendingProvider extends BaseProvider {
         collateralSlot: this.collateralSlot,
         loanSlot: this.loanSlot,
       };
+      // Oracle ratio: loan tokens per 1 collateral token (getQuote returns loan-denominated)
+      const ratioNum = Number(oraclePriceEntry.value);
+      if (Number.isFinite(ratioNum) && ratioNum > 0) {
+        oracleRatio = ratioNum / (10 ** this.decimals[this.loanSlot]);
+      }
+    }
+
+    // Compute USD prices from Chainlink feeds + oracle ratio
+    if (this.collateralTokenAddress && this.borrowTokenAddress) {
+      const { keys: clKeys } = getChainlinkPriceSpecs(
+        this.id, this.chain, this.collateralTokenAddress, this.borrowTokenAddress, this.cache
+      );
+      const { collateralUsdPrice, loanUsdPrice } = computeUsdPrices(this.cache, clKeys, oracleRatio, this.chain, this.collateralTokenAddress, this.borrowTokenAddress);
+      if (collateralUsdPrice > 0) {
+        position[this.collateralSlot].usdPrice = collateralUsdPrice.toString();
+      }
+      if (loanUsdPrice > 0) {
+        position[this.loanSlot].usdPrice = loanUsdPrice.toString();
+      }
     }
 
     return position;

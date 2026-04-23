@@ -264,6 +264,8 @@ export async function createEulerLendingProviders({
         collateralVaultAddress: pair.collateralVault,
         borrowVaultContract: null, // No signer needed for read-only
         collateralSlot,
+        collateralTokenAddress: pair.collateralAsset,
+        borrowTokenAddress: pair.borrowAsset,
         borrowSymbol,
         collateralSymbol,
         borrowDecimals,
