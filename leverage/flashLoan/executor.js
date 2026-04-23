@@ -551,6 +551,11 @@ export class FlashLoanExecutor {
     if (collateralAmount === ethers.MaxUint256.toString()) {
       if (expectedCollateralAmount) {
         swapInputEstimate = expectedCollateralAmount;
+        // Fluid vaults round max withdrawal down by 1 wei vs the resolver's reported supply.
+        // Resolver: (rawShares * exchangePrice) / 1e12, vault: same - 1.
+        if (lendingProtocol === LendingProtocol.FLUID) {
+          swapInputEstimate = (BigInt(swapInputEstimate) - 1n).toString();
+        }
       } else {
         console.warn(`[FlashLoan Executor] WARNING: Using flashLoanAmount as swap estimate - provide expectedCollateralAmount for accurate quotes`);
         swapInputEstimate = flashLoanAmount;
@@ -900,6 +905,11 @@ export class FlashLoanExecutor {
     if (collateralAmount === ethers.MaxUint256.toString()) {
       if (expectedCollateralAmount) {
         swapInputEstimate = expectedCollateralAmount;
+        // Fluid vaults round max withdrawal down by 1 wei vs the resolver's reported supply.
+        // Resolver: (rawShares * exchangePrice) / 1e12, vault: same - 1.
+        if (lendingProtocol === LendingProtocol.FLUID) {
+          swapInputEstimate = (BigInt(swapInputEstimate) - 1n).toString();
+        }
       } else {
         console.warn(`[FlashLoan Executor] WARNING: Using flashLoanAmount as swap estimate - provide expectedCollateralAmount for accurate quotes`);
         swapInputEstimate = flashLoanAmount;
