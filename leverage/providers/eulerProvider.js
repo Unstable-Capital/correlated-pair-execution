@@ -68,6 +68,7 @@ export class EulerLendingProvider extends BaseProvider {
     targetLtv,
     decimals,
     oracleAddress,
+    unitOfAccount,
     tokenData,
     marketMetrics,
   }) {
@@ -90,6 +91,7 @@ export class EulerLendingProvider extends BaseProvider {
     this.tokenTradingLTV = tradingLtv;
     this.tokenTargetLTV = targetLtv;
     this.oracleAddress = oracleAddress ?? null;
+    this.unitOfAccount = unitOfAccount ?? null;
     this.collateralTokenAddress = collateralTokenAddress ?? null;
     this.borrowTokenAddress = borrowTokenAddress ?? null;
     this.tokenData = tokenData ?? {};
@@ -119,11 +121,11 @@ export class EulerLendingProvider extends BaseProvider {
    */
   _cacheKeys() {
     return {
-      borrowBalance: `${this.id}:borrowBalance`,
       debt: `${this.id}:debt`,
       collBalance: `${this.id}:collBalance`,
       collShareRatio: `${this.id}:collShareRatio`,
-      oraclePrice: `${this.id}:oraclePrice`,
+      oracleCollPrice: `${this.id}:oracleCollPrice`,
+      oracleLoanPrice: `${this.id}:oracleLoanPrice`,
     };
   }
 
@@ -143,16 +145,6 @@ export class EulerLendingProvider extends BaseProvider {
   getMulticallSpecs({ userAddress }) {
     const specs = [];
     const keys = this._cacheKeys();
-
-    if (!this.cache.isValid(keys.borrowBalance)) {
-      specs.push({
-        name: keys.borrowBalance,
-        target: this.borrowVaultAddress,
-        abi: EVAULT_ABI,
-        method: 'balanceOf',
-        args: [userAddress],
-      });
-    }
 
     if (!this.cache.isValid(keys.debt)) {
       specs.push({
@@ -193,19 +185,28 @@ export class EulerLendingProvider extends BaseProvider {
       specs.push(...chainlinkSpecs);
     }
 
-    // Oracle price query: get quote for 1 unit of collateral asset in borrow asset terms
-    if (this.oracleAddress && !this.cache.isValid(keys.oraclePrice)) {
-      // Get the underlying asset addresses from the vault contracts
-      // We query: how much borrow asset does 1 collateral asset cost?
-      const collateralAssetDecimals = this.decimals[this.collateralSlot];
-      const oneUnit = ethers.parseUnits("1", collateralAssetDecimals);
-      specs.push({
-        name: keys.oraclePrice,
-        target: this.oracleAddress,
-        abi: EULER_ORACLE_ABI,
-        method: 'getQuote',
-        args: [oneUnit, this.collateralVaultAddress, this.borrowVaultAddress],
-      });
+    // Oracle price queries: price each vault in unitOfAccount terms, then derive ratio
+    if (this.oracleAddress && this.unitOfAccount) {
+      if (!this.cache.isValid(keys.oracleCollPrice)) {
+        const oneCollUnit = ethers.parseUnits("1", this.decimals[this.collateralSlot]);
+        specs.push({
+          name: keys.oracleCollPrice,
+          target: this.oracleAddress,
+          abi: EULER_ORACLE_ABI,
+          method: 'getQuote',
+          args: [oneCollUnit, this.collateralVaultAddress, this.unitOfAccount],
+        });
+      }
+      if (!this.cache.isValid(keys.oracleLoanPrice)) {
+        const oneLoanUnit = ethers.parseUnits("1", this.decimals[this.loanSlot]);
+        specs.push({
+          name: keys.oracleLoanPrice,
+          target: this.oracleAddress,
+          abi: EULER_ORACLE_ABI,
+          method: 'getQuote',
+          args: [oneLoanUnit, this.borrowVaultAddress, this.unitOfAccount],
+        });
+      }
     }
 
     return specs;
@@ -222,9 +223,6 @@ export class EulerLendingProvider extends BaseProvider {
       this._lastUserAddress = context.userAddress;
     }
 
-    if (values[keys.borrowBalance] !== undefined) {
-      this.cache.set(keys.borrowBalance, values[keys.borrowBalance]);
-    }
     if (values[keys.debt] !== undefined) {
       this.cache.set(keys.debt, values[keys.debt]);
     }
@@ -234,8 +232,11 @@ export class EulerLendingProvider extends BaseProvider {
     if (values[keys.collShareRatio] !== undefined) {
       this.cache.set(keys.collShareRatio, values[keys.collShareRatio]);
     }
-    if (values[keys.oraclePrice] !== undefined) {
-      this.cache.set(keys.oraclePrice, values[keys.oraclePrice]);
+    if (values[keys.oracleCollPrice] !== undefined) {
+      this.cache.set(keys.oracleCollPrice, values[keys.oracleCollPrice]);
+    }
+    if (values[keys.oracleLoanPrice] !== undefined) {
+      this.cache.set(keys.oracleLoanPrice, values[keys.oracleLoanPrice]);
     }
 
     // Cache Chainlink feed results
@@ -272,20 +273,26 @@ export class EulerLendingProvider extends BaseProvider {
       debtEntry.value
     );
 
-    const oraclePriceEntry = this.cache.get(keys.oraclePrice);
+    // Derive oracle ratio from two unitOfAccount-denominated prices
+    const oracleCollEntry = this.cache.get(keys.oracleCollPrice);
+    const oracleLoanEntry = this.cache.get(keys.oracleLoanPrice);
     let oracleRatio = 0;
-    if (oraclePriceEntry.valid && oraclePriceEntry.value) {
-      const loanDecimals = BigInt(this.decimals[this.loanSlot]);
-      const scaled = BigInt(oraclePriceEntry.value) * (10n ** (36n - loanDecimals));
-      position.relativeOraclePrice = {
-        price: scaled.toString(),
-        collateralSlot: this.collateralSlot,
-        loanSlot: this.loanSlot,
-      };
-      // Oracle ratio: loan tokens per 1 collateral token (getQuote returns loan-denominated)
-      const ratioNum = Number(oraclePriceEntry.value);
-      if (Number.isFinite(ratioNum) && ratioNum > 0) {
-        oracleRatio = ratioNum / (10 ** this.decimals[this.loanSlot]);
+    if (oracleCollEntry.valid && oracleLoanEntry.valid && oracleCollEntry.value && oracleLoanEntry.value) {
+      const collPrice = BigInt(oracleCollEntry.value);
+      const loanPrice = BigInt(oracleLoanEntry.value);
+      if (loanPrice > 0n) {
+        // relativeOraclePrice: collateral value / loan value, scaled to 1e36
+        const scaled = (collPrice * (10n ** 36n)) / loanPrice;
+        position.relativeOraclePrice = {
+          price: scaled.toString(),
+          collateralSlot: this.collateralSlot,
+          loanSlot: this.loanSlot,
+        };
+        // oracleRatio: how many loan tokens per 1 collateral token
+        const ratio = Number(collPrice) / Number(loanPrice);
+        if (Number.isFinite(ratio) && ratio > 0) {
+          oracleRatio = ratio;
+        }
       }
     }
 
@@ -319,8 +326,11 @@ export class EulerLendingProvider extends BaseProvider {
     const debtBI = BigInt(debtRaw);
 
     // Collateral in underlying = shares * shareRatio / 1e18
+    // When no debt, report zero collateral — the earning provider handles it as "asset".
+    // Euler uses the same eVault for both collateral and earning; without this check,
+    // the vault balance gets double-counted (collateral here + asset in earning provider).
     const WAD = 10n ** 18n;
-    const collateralWei = (collSharesBI * shareRatioBI) / WAD;
+    const collateralWei = debtBI > 0n ? (collSharesBI * shareRatioBI) / WAD : 0n;
 
     const collateralDecimals = this.decimals[this.collateralSlot];
     const loanDecimals = this.decimals[this.loanSlot];
