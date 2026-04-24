@@ -154,6 +154,16 @@ export function buildAggregatedPosition(providers, context) {
     }
   }
 
+  // Deduplicate: Euler V2 uses the same eVault for both collateral (lending) and earning.
+  // When collateral > 0 (active borrow), the earning provider also reports the same vault
+  // balance as asset. Zero out asset to avoid double-counting.
+  for (const slot of [aggregated.token0, aggregated.token1]) {
+    if (slot.collateral > 0 && slot.asset > 0) {
+      slot.asset = 0;
+      slot.assetWei = 0n;
+    }
+  }
+
   // Calculate nets
   aggregated.token0.net = aggregated.token0.collateral + aggregated.token0.asset - aggregated.token0.debt;
   aggregated.token1.net = aggregated.token1.collateral + aggregated.token1.asset - aggregated.token1.debt;

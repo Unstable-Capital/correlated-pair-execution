@@ -14,7 +14,6 @@ const EVAULT_ABI = [
   'function totalAssets() view returns (uint256)',
   'function totalSupply() view returns (uint256)',
   'function convertToAssets(uint256 shares) view returns (uint256)',
-  'function maxWithdraw(address owner) view returns (uint256)',
 ];
 
 export class EulerEarningProvider extends BaseProvider {
@@ -67,7 +66,6 @@ export class EulerEarningProvider extends BaseProvider {
       shares: `${this.id}:shares`,
       totalAssets: `${this.id}:totalAssets`,
       totalSupply: `${this.id}:totalSupply`,
-      maxWithdraw: `${this.id}:maxWithdraw`,
     };
   }
 
@@ -115,16 +113,6 @@ export class EulerEarningProvider extends BaseProvider {
       });
     }
 
-    if (!this.cache.isValid(keys.maxWithdraw)) {
-      specs.push({
-        name: keys.maxWithdraw,
-        target: this.vaultAddress,
-        abi: EVAULT_ABI,
-        method: 'maxWithdraw',
-        args: [userAddress],
-      });
-    }
-
     return specs;
   }
 
@@ -149,15 +137,11 @@ export class EulerEarningProvider extends BaseProvider {
     if (values[keys.totalSupply] !== undefined) {
       this.cache.set(keys.totalSupply, values[keys.totalSupply]);
     }
-    if (values[keys.maxWithdraw] !== undefined) {
-      this.cache.set(keys.maxWithdraw, values[keys.maxWithdraw]);
-    }
   }
 
   /**
    * Build position object from cached data.
    * ERC4626: asset = shares * (totalAssets / totalSupply)
-   * Uses maxWithdraw for the actual withdrawable amount (preferred).
    */
   readPosition() {
     const keys = this._cacheKeys();
@@ -180,7 +164,6 @@ export class EulerEarningProvider extends BaseProvider {
   /**
    * Build position from raw contract data.
    * Uses ERC4626 standard: assets = shares * totalAssets / totalSupply
-   * Falls back to maxWithdraw if available (accounts for liquidity constraints).
    * @private
    * @param {BigInt|string} shares - User's vault shares
    * @param {BigInt|string} totalAssets - Vault total assets
@@ -191,19 +174,11 @@ export class EulerEarningProvider extends BaseProvider {
     const totalAssetsBI = BigInt(totalAssets);
     const totalSupplyBI = BigInt(totalSupply);
 
-    // Use on-chain maxWithdraw for assetWei if available (preferred).
-    // Falls back to JS formula if maxWithdraw is not cached.
-    const maxWithdrawEntry = this.cache.get(this._cacheKeys().maxWithdraw);
-    let assetsWei;
-    if (maxWithdrawEntry.valid) {
-      assetsWei = BigInt(maxWithdrawEntry.value);
-    } else {
-      // Fallback: JS formula
-      assetsWei = 0n;
-      if (totalSupplyBI > 0n && sharesBI > 0n) {
-        assetsWei = (sharesBI * totalAssetsBI) / totalSupplyBI;
-      }
-      console.warn(`[EulerEarning ${this.id}] maxWithdraw not cached, using JS formula fallback`);
+    // Euler's maxWithdraw returns 0 when a controller is enabled (conservative ERC4626).
+    // Always use the JS formula for Euler earning providers.
+    let assetsWei = 0n;
+    if (totalSupplyBI > 0n && sharesBI > 0n) {
+      assetsWei = (sharesBI * totalAssetsBI) / totalSupplyBI;
     }
 
     const asset = ethers.formatUnits(assetsWei, this.assetDecimals);
@@ -231,8 +206,7 @@ export class EulerEarningProvider extends BaseProvider {
     const keys = this._cacheKeys();
     return this.cache.isValid(keys.shares) &&
            this.cache.isValid(keys.totalAssets) &&
-           this.cache.isValid(keys.totalSupply) &&
-           this.cache.isValid(keys.maxWithdraw);
+           this.cache.isValid(keys.totalSupply);
   }
 
   // ========== Earning Operations (stubs) ==========

@@ -115,7 +115,32 @@ export class PositionStateMachine {
    */
   determinePosition(providers = [], walletPosition = {}) {
     // Filter to only providers with actual non-zero positions
-    const activeProviders = providers.filter(p => p.hasNonZeroPosition());
+    let activeProviders = providers.filter(p => p.hasNonZeroPosition());
+
+    // Euler dedup: when a lending provider has active debt, its collateral vault shares
+    // also appear in the earning provider for the same vault. Exclude the earning provider
+    // to avoid false MULTI_MARKET detection.
+    // Edge cases that still trigger MULTI_MARKET (all practically impossible via normal pipeline):
+    //   - Both token0 and token1 earning vaults have deposits (no debt) → MULTI_MARKET
+    //   - Leveraged position + earning deposit in the OTHER vault → MULTI_MARKET
+    // These would require manual deposits and are correctly flagged for manual resolution.
+    const eulerCollateralVaults = new Set();
+    for (const p of activeProviders) {
+      if (p.protocol === 'euler' && p.marketType === 'lending') {
+        try {
+          const pos = p.readPosition();
+          const hasDebt = Number(pos.token0?.debt || 0) > 0 || Number(pos.token1?.debt || 0) > 0;
+          if (hasDebt && p.collateralVaultAddress) {
+            eulerCollateralVaults.add(p.collateralVaultAddress);
+          }
+        } catch { /* cache incomplete */ }
+      }
+    }
+    if (eulerCollateralVaults.size > 0) {
+      activeProviders = activeProviders.filter(p =>
+        !(p.protocol === 'euler' && p.marketType === 'earning' && eulerCollateralVaults.has(p.vaultAddress))
+      );
+    }
 
     // MULTI-MARKET ERROR SCENARIO
     if (activeProviders.length > 1) {
