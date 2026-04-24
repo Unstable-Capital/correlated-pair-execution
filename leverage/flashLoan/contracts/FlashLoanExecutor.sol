@@ -131,7 +131,9 @@ interface IEVault {
     function withdraw(uint256 assets, address receiver, address owner) external returns (uint256 shares);
     function borrow(uint256 assets, address receiver) external returns (uint256);
     function repay(uint256 assets, address receiver) external returns (uint256);
+    function skim(uint256 amount, address receiver) external returns (uint256);
     function debtOf(address account) external view returns (uint256);
+    function redeem(uint256 shares, address receiver, address owner) external returns (uint256);
     function balanceOf(address account) external view returns (uint256);
     function maxWithdraw(address owner) external view returns (uint256);
     function asset() external view returns (address);
@@ -1280,9 +1282,11 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         } else if (protocol == LendingProtocol.EULER) {
             // extraData = abi.encode(collateralVault, borrowVault)
             (address collateralVault, ) = abi.decode(extraData, (address, address));
-            IERC20(token).forceApprove(collateralVault, amount);
-            // Deposit into collateral vault on behalf of owner via EVC
-            bytes memory callData = abi.encodeCall(IEVault.deposit, (amount, owner));
+            // Transfer tokens to vault, then skim to mint shares for owner.
+            // skim() accounts for tokens already in the vault but not yet in cash.
+            // This avoids the EVC deposit flow which pulls from onBehalfOfAccount (wallet).
+            IERC20(token).safeTransfer(collateralVault, amount);
+            bytes memory callData = abi.encodeCall(IEVault.skim, (amount, owner));
             IEVC(evc).call(collateralVault, owner, 0, callData);
         } else if (protocol == LendingProtocol.FLUID) {
             (address fluidVault, uint256 nftId) = abi.decode(extraData, (address, uint256));
@@ -1381,11 +1385,17 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
         } else if (protocol == LendingProtocol.EULER) {
             // extraData = abi.encode(collateralVault, borrowVault)
             (, address borrowVault) = abi.decode(extraData, (address, address));
-            if (amount == type(uint256).max) {
+            bool isMaxRepay = (amount == type(uint256).max);
+            if (isMaxRepay) {
                 amount = IEVault(borrowVault).debtOf(owner);
             }
-            IERC20(token).forceApprove(borrowVault, amount);
-            bytes memory callData = abi.encodeCall(IEVault.repay, (amount, owner));
+            // Transfer tokens to wallet — repay() via EVC pulls from onBehalfOfAccount (wallet).
+            // Wallet must have pre-approved the borrow vault for this token.
+            IERC20(token).safeTransfer(owner, amount);
+            // Pass type(uint256).max to repay() for max-repay so the vault resolves exact debt
+            // internally via updateVault(). debtOf() and internal owed can differ by 1 wei.
+            uint256 repayArg = isMaxRepay ? type(uint256).max : amount;
+            bytes memory callData = abi.encodeCall(IEVault.repay, (repayArg, owner));
             IEVC(evc).call(borrowVault, owner, 0, callData);
             actualRepaid = amount;
         } else if (protocol == LendingProtocol.FLUID) {
@@ -1453,11 +1463,18 @@ contract FlashLoanExecutor is IFlashLoanRecipient, IMorphoFlashLoanCallback, Ree
             // extraData = abi.encode(collateralVault, borrowVault)
             (address collateralVault, ) = abi.decode(extraData, (address, address));
             if (amount == type(uint256).max) {
-                amount = IEVault(collateralVault).maxWithdraw(owner);
+                // maxWithdraw returns 0 when a controller is enabled (conservative ERC4626).
+                // Pass type(uint256).max to redeem() — vault resolves balanceOf(owner) internally,
+                // eliminating the view-call/execute gap.
+                uint256 balBefore = IERC20(token).balanceOf(address(this));
+                bytes memory callData = abi.encodeCall(IEVault.redeem, (type(uint256).max, address(this), owner));
+                IEVC(evc).call(collateralVault, owner, 0, callData);
+                collateralWithdrawn = IERC20(token).balanceOf(address(this)) - balBefore;
+            } else {
+                bytes memory callData = abi.encodeCall(IEVault.withdraw, (amount, address(this), owner));
+                IEVC(evc).call(collateralVault, owner, 0, callData);
+                collateralWithdrawn = amount;
             }
-            bytes memory callData = abi.encodeCall(IEVault.withdraw, (amount, address(this), owner));
-            IEVC(evc).call(collateralVault, owner, 0, callData);
-            collateralWithdrawn = amount;
         } else if (protocol == LendingProtocol.FLUID) {
             (address fluidVault, uint256 nftId) = abi.decode(extraData, (address, uint256));
             // NOTE: This standalone path is dead code — Fluid deleverage is handled inline
