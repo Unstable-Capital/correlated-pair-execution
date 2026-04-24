@@ -19,6 +19,7 @@ import {
   logProviderTokenPosition,
   createProviderId,
 } from "./base.js";
+import { isBlacklisted } from "../../config/blacklist.js";
 
 // Minimal ABIs for multicall
 const MORPHO_BLUE_ABI = [
@@ -781,6 +782,16 @@ export async function createMorphoLendingProviders({ chain, tokenService, morpho
       }
 
       for (const market of markets) {
+        if (isBlacklisted('morpho', market.id)) {
+          console.log(`[Lending] Skipping blacklisted Morpho market ${market.id}`);
+          continue;
+        }
+        const totalSupply = BigInt(market.totalSupplyAssets ?? 0);
+        if (totalSupply === 0n) {
+          console.log(`[Lending] Skipping zero-supply Morpho market ${market.id}`);
+          continue;
+        }
+
         const provider = await createMorphoLendingProvider({
           chain,
           chainNumericId,

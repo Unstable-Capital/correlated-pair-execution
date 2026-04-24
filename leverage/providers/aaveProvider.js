@@ -548,6 +548,11 @@ export async function createAaveProvider({
   const t0 = aaveContracts.tokenData.token0;
   const t1 = aaveContracts.tokenData.token1;
 
+  if ((!t0.isActive || t0.isFrozen) && (!t1.isActive || t1.isFrozen)) {
+    console.warn(`[Aave] Skipping — both reserves inactive/frozen on ${chain}`);
+    return null;
+  }
+
   const token0TradingLTV = Math.max(
     0,
     Math.min(

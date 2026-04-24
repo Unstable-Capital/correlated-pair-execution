@@ -3,6 +3,7 @@ import { createMulticaller } from "../services/multicall.js";
 import { calculateTargetLtv } from "./utils.js";
 import { CompoundV3Provider, COMET_ABI } from "./providers/compoundV3Provider.js";
 import { createProviderId } from "./providers/base.js";
+import { isBlacklisted } from "../config/blacklist.js";
 
 const ERC20_ABI = [
   'function symbol() view returns (string)',
@@ -45,19 +46,43 @@ export async function createCompoundV3Providers({ chain, tokenService, signingWa
   };
 
   const mc = createMulticaller(provider, { context: 'CompoundV3Init' });
+  const pauseMc = createMulticaller(provider, { context: 'CompoundV3Pause', logErrors: false });
 
   for (const comet of comets) {
+    if (isBlacklisted('compoundV3', comet.address)) {
+      console.log(`[CompoundV3] Skipping blacklisted comet ${comet.symbol} (${comet.address})`);
+      continue;
+    }
     mc.add(`baseToken_${comet.address}`, comet.address, COMET_ABI, 'baseToken');
     mc.add(`basePriceFeed_${comet.address}`, comet.address, COMET_ABI, 'baseTokenPriceFeed');
     mc.add(`numAssets_${comet.address}`, comet.address, COMET_ABI, 'numAssets');
+    mc.add(`totalSupply_${comet.address}`, comet.address, COMET_ABI, 'totalSupply');
+    mc.add(`totalBorrow_${comet.address}`, comet.address, COMET_ABI, 'totalBorrow');
+    pauseMc.add(`isSupplyPaused_${comet.address}`, comet.address, COMET_ABI, 'isSupplyPaused');
+    pauseMc.add(`isBorrowPaused_${comet.address}`, comet.address, COMET_ABI, 'isBorrowPaused');
+    pauseMc.add(`isWithdrawPaused_${comet.address}`, comet.address, COMET_ABI, 'isWithdrawPaused');
   }
 
-  const { values: initValues } = await mc.execute();
+  const [{ values: initValues }, { values: pauseValues }] = await Promise.all([mc.execute(), pauseMc.execute()]);
 
   const detailMc = createMulticaller(provider, { context: 'CompoundV3Detail' });
   const validComets = [];
 
   for (const comet of comets) {
+    const supplyPaused = pauseValues[`isSupplyPaused_${comet.address}`] === true;
+    const borrowPaused = pauseValues[`isBorrowPaused_${comet.address}`] === true;
+    const withdrawPaused = pauseValues[`isWithdrawPaused_${comet.address}`] === true;
+    if (supplyPaused || borrowPaused || withdrawPaused) {
+      console.log(`[CompoundV3] Skipping ${comet.symbol} (${comet.address}) — paused (supply=${supplyPaused} borrow=${borrowPaused} withdraw=${withdrawPaused})`);
+      continue;
+    }
+
+    const totalSupply = initValues[`totalSupply_${comet.address}`];
+    if (totalSupply != null && BigInt(totalSupply) === 0n) {
+      console.log(`[CompoundV3] Skipping ${comet.symbol} (${comet.address}) — zero total supply`);
+      continue;
+    }
+
     const baseTokenAddr = initValues[`baseToken_${comet.address}`];
     const numAssets = initValues[`numAssets_${comet.address}`];
     const basePriceFeed = initValues[`basePriceFeed_${comet.address}`];

@@ -21,6 +21,9 @@ const COMET_ABI = [
   'function getUtilization() view returns (uint256)',
   'function supply(address asset, uint256 amount) external',
   'function withdraw(address asset, uint256 amount) external',
+  'function isSupplyPaused() view returns (bool)',
+  'function isWithdrawPaused() view returns (bool)',
+  'function isBorrowPaused() view returns (bool)',
 ];
 
 const PRICE_DECIMALS = 8;

@@ -405,6 +405,10 @@ export class LendingProviderManager extends ILendingProviderManager {
           roundingMarginPercent,
           targetNumTrades,
         });
+        if (!aaveProvider) {
+          console.warn(`[Lending Provider] Aave provider creation returned null (reserves inactive/frozen)`);
+          continue;
+        }
         providerMap[aaveProvider.id] = aaveProvider;
       } else if (marketId.startsWith("morpho:") && marketId.includes(":vault:")) {
         // Morpho earning vault - parse vault address from ID
@@ -864,9 +868,13 @@ export class LendingProviderManager extends ILendingProviderManager {
           console.log(`[Borrow Provider] Skipping ${provider.id} - collateral ${provider.collateralSlot} doesn't match required ${collateralToken}`);
           continue;
         }
-        // Skip Aave markets where borrowing is disabled for the borrow token
+        // Skip Aave markets where borrowing is disabled or reserve is inactive/frozen
         if (provider.tokenData?.[borrowToken]?.borrowingEnabled === false) {
           console.log(`[Borrow Provider] Skipping ${provider.id} for borrowing ${borrowToken} — borrowing disabled on Aave`);
+          continue;
+        }
+        if (provider.tokenData?.[borrowToken]?.isFrozen === true || provider.tokenData?.[borrowToken]?.isActive === false) {
+          console.log(`[Borrow Provider] Skipping ${provider.id} for borrowing ${borrowToken} — reserve frozen/inactive`);
           continue;
         }
 

@@ -5,6 +5,7 @@
  */
 
 import { chainlinkAssetFeeds } from '../../config/addresses.js';
+import { multicall } from '../../services/multicall.js';
 
 const CHAINLINK_ABI = [
   'function latestRoundData() view returns (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound)',
@@ -122,4 +123,27 @@ export function computeUsdPrices(cache, keys, oracleRatio, chain, collateralToke
   }
 
   return { collateralUsdPrice, loanUsdPrice };
+}
+
+/**
+ * Fetch USD prices for a token pair via Chainlink at factory creation time.
+ * Returns a map of lowercase token address → USD price (number).
+ * Up to 4 RPC calls (2 per token if two-feed, e.g. wstETH = wstETH/ETH + ETH/USD).
+ */
+export async function fetchTokenUsdPrices(providerId, chain, token0Address, token1Address, ethersProvider) {
+  const stubCache = { isValid: () => false, get: () => ({ valid: false }) };
+  const { specs, keys } = getChainlinkPriceSpecs(providerId, chain, token0Address, token1Address, stubCache);
+  if (specs.length === 0) return {};
+
+  const { values } = await multicall(ethersProvider, specs, { context: `${providerId}:chainlinkPrices`, logErrors: false });
+  const cache = { isValid: () => false, get: (key) => values[key] != null ? { valid: true, value: values[key] } : { valid: false } };
+
+  const t0Config = getChainlinkFeedConfig(chain, token0Address);
+  const t1Config = getChainlinkFeedConfig(chain, token1Address);
+  const prices = {};
+  const t0Price = parseChainlinkUsdPrice(cache, keys.collFeed1, keys.collFeed2, t0Config?.decimals1 ?? 8, t0Config?.decimals2 ?? 8);
+  const t1Price = parseChainlinkUsdPrice(cache, keys.loanFeed1, keys.loanFeed2, t1Config?.decimals1 ?? 8, t1Config?.decimals2 ?? 8);
+  if (t0Price > 0) prices[token0Address.toLowerCase()] = t0Price;
+  if (t1Price > 0) prices[token1Address.toLowerCase()] = t1Price;
+  return prices;
 }

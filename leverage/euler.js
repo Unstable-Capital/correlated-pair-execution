@@ -14,12 +14,14 @@ import { calculateTargetLtv } from "./utils.js";
 import { createProviderId } from "./providers/base.js";
 import { EulerLendingProvider } from "./providers/eulerProvider.js";
 import { EulerEarningProvider } from "./providers/eulerEarningProvider.js";
+import { isBlacklisted, MIN_TVL_USD } from "../config/blacklist.js";
+import { fetchTokenUsdPrices } from "./providers/chainlinkPriceHelper.js";
 
 // ─── Contract Addresses (Ethereum Mainnet) ──────────────────
 
 const EULER_CONTRACTS = {
   mainnet: {
-    perspective: '0xB30f23bc5F93F097B3A699f71B0b1718Fc82e182',
+    perspective: '0xC0121817FF224a018840e4D15a864747d36e6Eb2', // GovernedPerspective (governance-whitelisted vaults)
     utilsLens: '0x1B6E0b25Fef3131f5F461B000cC69d2611Af2D95',
   },
 };
@@ -37,7 +39,9 @@ const EVAULT_ABI = [
   'function LTVList() external view returns (address[])',
   'function LTVFull(address collateral) external view returns (uint16 borrowLTV, uint16 liquidationLTV, uint16 initialLiquidationLTV, uint48 targetTimestamp, uint32 rampDuration)',
   'function oracle() external view returns (address)',
+  'function unitOfAccount() external view returns (address)',
   'function decimals() external view returns (uint8)',
+  'function configFlags() external view returns (uint32)',
 ];
 
 const ERC20_ABI = [
@@ -47,6 +51,7 @@ const ERC20_ABI = [
 
 // LTV values are uint16 scaled by 10000 (basis points)
 const CONFIG_SCALE = 10000;
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
 // Maximum vaults to process (safety valve)
 const MAX_VAULTS = 800;
@@ -166,6 +171,9 @@ export async function createEulerLendingProviders({
       return [];
     }
 
+    // Fetch Chainlink USD prices for TVL filtering (shared across all vaults)
+    const tokenUsdPrices = await fetchTokenUsdPrices('euler-init', chain, token0Address, token1Address, provider);
+
     // Step 5: Fetch LTV data for all pairs
     const ltvCalls = pairs.map((pair) => ({
       name: `ltv_${pair.borrowVault}_${pair.collateralVault}`,
@@ -199,13 +207,22 @@ export async function createEulerLendingProviders({
     for (const pair of pairs) {
       if (!borrowVaultsWithOracle.has(pair.borrowVault)) {
         borrowVaultsWithOracle.add(pair.borrowVault);
-        oracleCalls.push({
-          name: `oracle_${pair.borrowVault}`,
-          target: pair.borrowVault,
-          abi: EVAULT_ABI,
-          method: 'oracle',
-          args: [],
-        });
+        oracleCalls.push(
+          {
+            name: `oracle_${pair.borrowVault}`,
+            target: pair.borrowVault,
+            abi: EVAULT_ABI,
+            method: 'oracle',
+            args: [],
+          },
+          {
+            name: `unitOfAccount_${pair.borrowVault}`,
+            target: pair.borrowVault,
+            abi: EVAULT_ABI,
+            method: 'unitOfAccount',
+            args: [],
+          },
+        );
       }
     }
 
@@ -223,6 +240,23 @@ export async function createEulerLendingProviders({
     const providers = [];
 
     for (const pair of pairs) {
+      if (isBlacklisted('euler', pair.borrowVault)) {
+        console.log(`[Euler] Skipping blacklisted vault ${pair.borrowVault}`);
+        continue;
+      }
+      if (pair.borrowInfo.configFlags == null || pair.borrowInfo.configFlags !== 0) {
+        if (pair.borrowInfo.configFlags != null) console.log(`[Euler] Skipping vault ${pair.borrowVault} — configFlags=${pair.borrowInfo.configFlags}`);
+        continue;
+      }
+      if (pair.collateralInfo.configFlags == null || pair.collateralInfo.configFlags !== 0) {
+        if (pair.collateralInfo.configFlags != null) console.log(`[Euler] Skipping collateral vault ${pair.collateralVault} — configFlags=${pair.collateralInfo.configFlags}`);
+        continue;
+      }
+      const borrowTotalAssets = BigInt(pair.borrowInfo.totalAssets ?? 0);
+      if (borrowTotalAssets === 0n) {
+        continue;
+      }
+
       const ltvKey = `ltv_${pair.borrowVault}_${pair.collateralVault}`;
       const ltvResult = ltvValues[ltvKey];
       if (!ltvResult) continue;
@@ -238,6 +272,18 @@ export async function createEulerLendingProviders({
         continue;
       }
 
+      const borrowMeta = tokenMeta.get(pair.borrowAsset.toLowerCase());
+      const collMeta = tokenMeta.get(pair.collateralAsset.toLowerCase());
+      const borrowDecimals = borrowMeta?.decimals ?? 18;
+
+      const loanUsdPrice = tokenUsdPrices[pair.borrowAsset.toLowerCase()] ?? 0;
+      if (loanUsdPrice > 0) {
+        const totalAssetsUsd = Number(ethers.formatUnits(borrowTotalAssets, borrowDecimals)) * loanUsdPrice;
+        if (totalAssetsUsd < MIN_TVL_USD) {
+          continue;
+        }
+      }
+
       const collateralSlot = pair.collateralTokenSlot;
       const id = createProviderId("euler", [
         chain,
@@ -245,16 +291,13 @@ export async function createEulerLendingProviders({
         pair.collateralVault,
       ]);
 
-      const borrowMeta = tokenMeta.get(pair.borrowAsset.toLowerCase());
-      const collMeta = tokenMeta.get(pair.collateralAsset.toLowerCase());
       const borrowSymbol = borrowMeta?.symbol ?? 'UNKNOWN';
       const collateralSymbol = collMeta?.symbol ?? 'UNKNOWN';
-      const borrowDecimals = borrowMeta?.decimals ?? 18;
       const collateralDecimals = collMeta?.decimals ?? 18;
 
-      // Oracle address from borrow vault
+      // Oracle address and unitOfAccount from borrow vault
       const oracleAddress = oracleValues[`oracle_${pair.borrowVault}`] ?? null;
-      const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
+      const unitOfAccount = oracleValues[`unitOfAccount_${pair.borrowVault}`] ?? null;
       const effectiveOracle = (oracleAddress && oracleAddress !== ZERO_ADDRESS) ? oracleAddress : null;
 
       const eulerProvider = new EulerLendingProvider({
@@ -274,9 +317,10 @@ export async function createEulerLendingProviders({
         targetLtv,
         decimals,
         oracleAddress: effectiveOracle,
+        unitOfAccount,
         tokenData: { lltv: borrowLTV },
         marketMetrics: {
-          totalAssets: BigInt(pair.borrowInfo.totalAssets ?? 0),
+          totalAssets: borrowTotalAssets,
           totalBorrows: BigInt(pair.borrowInfo.totalBorrows ?? 0),
           loanDecimals: borrowDecimals,
         },
@@ -351,6 +395,8 @@ export async function createEulerEarningProviders({ chain, tokenService }) {
       return [];
     }
 
+    const tokenUsdPrices = await fetchTokenUsdPrices('euler-init', chain, token0Address, token1Address, provider);
+
     // Fetch share decimals for matched vaults
     const decimalsCalls = matchedVaults.map(({ vaultAddr }) => ({
       name: `decimals_${vaultAddr}`,
@@ -375,8 +421,30 @@ export async function createEulerEarningProviders({ chain, tokenService }) {
     const tokenMeta = await _fetchTokenMetadata([...uniqueAssets], provider);
 
     for (const { vaultAddr, info, assetLower } of matchedVaults) {
+      if (isBlacklisted('euler', vaultAddr)) {
+        console.log(`[Euler] Skipping blacklisted earning vault ${vaultAddr}`);
+        continue;
+      }
+      if (info.configFlags == null || info.configFlags !== 0) {
+        if (info.configFlags != null) console.log(`[Euler] Skipping earning vault ${vaultAddr} — configFlags=${info.configFlags}`);
+        continue;
+      }
+      const totalAssets = BigInt(info.totalAssets ?? 0);
+      if (totalAssets === 0n) {
+        continue;
+      }
+
       const assetSlot = assetLower === token0Address ? 'token0' : 'token1';
       const assetDecimals = assetSlot === 'token0' ? token0Decimals : token1Decimals;
+
+      const assetUsdPrice = tokenUsdPrices[assetLower] ?? 0;
+      if (assetUsdPrice > 0) {
+        const totalAssetsUsd = Number(ethers.formatUnits(totalAssets, assetDecimals)) * assetUsdPrice;
+        if (totalAssetsUsd < MIN_TVL_USD) {
+          continue;
+        }
+      }
+
       const shareDecimals = decimalsValues[`decimals_${vaultAddr}`] != null
         ? Number(decimalsValues[`decimals_${vaultAddr}`])
         : 18;
@@ -457,6 +525,7 @@ async function _fetchVaultInfo(vaultAddresses, provider) {
       { name: `totalAssets_${vault}`, target: vault, abi: EVAULT_ABI, method: 'totalAssets', args: [] },
       { name: `totalBorrows_${vault}`, target: vault, abi: EVAULT_ABI, method: 'totalBorrows', args: [] },
       { name: `LTVList_${vault}`, target: vault, abi: EVAULT_ABI, method: 'LTVList', args: [] },
+      { name: `configFlags_${vault}`, target: vault, abi: EVAULT_ABI, method: 'configFlags', args: [] },
     );
   }
 
@@ -485,6 +554,7 @@ async function _fetchVaultInfo(vaultAddresses, provider) {
       totalAssets: allValues[`totalAssets_${vault}`] ?? null,
       totalBorrows: allValues[`totalBorrows_${vault}`] ?? null,
       ltvList: ltvList ? [...ltvList] : [],
+      configFlags: allValues[`configFlags_${vault}`] != null ? Number(allValues[`configFlags_${vault}`]) : null,
     });
   }
 

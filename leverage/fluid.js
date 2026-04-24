@@ -18,6 +18,8 @@ import {
   CF_PRECISION,
 } from "./providers/fluidLendingProvider.js";
 import { createProviderId } from "./providers/base.js";
+import { isBlacklisted, MIN_TVL_USD } from "../config/blacklist.js";
+import { fetchTokenUsdPrices } from "./providers/chainlinkPriceHelper.js";
 
 // ─── ABIs ────────────────────────────────────────────────────
 
@@ -208,6 +210,9 @@ export async function createFluidLendingProviders({ chain, tokenService, signing
 
   const { values: vaultValues } = await mc.execute();
 
+  // Fetch Chainlink USD prices for TVL filtering (shared across all vaults)
+  const tokenUsdPrices = await fetchTokenUsdPrices('fluid-init', chain, token0Address, token1Address, provider);
+
   // Step 3: Filter vaults and match to token pair
   const providers = [];
 
@@ -259,6 +264,27 @@ export async function createFluidLendingProviders({ chain, tokenService, signing
 
     const collateralFactor = Number(configs.collateralFactor ?? configs[2] ?? 0);
     if (collateralFactor === 0) continue; // Vault not active
+
+    if (isBlacklisted('fluid', addr)) {
+      console.log(`[${context}] Skipping blacklisted vault ${addr}`);
+      continue;
+    }
+
+    const totals = data.totalSupplyAndBorrow ?? data[5];
+    const totalSupplyWei = BigInt(totals?.totalSupplyVault ?? totals?.[0] ?? 0);
+    if (totalSupplyWei === 0n) {
+      console.log(`[${context}] Skipping vault ${addr} — zero TVL`);
+      continue;
+    }
+
+    const supplyUsdPrice = tokenUsdPrices[normalizedSupply] ?? 0;
+    if (supplyUsdPrice > 0) {
+      const supplyUsd = Number(ethers.formatUnits(totalSupplyWei, decimals[collateralSlot])) * supplyUsdPrice;
+      if (supplyUsd < MIN_TVL_USD) {
+        console.log(`[${context}] Skipping vault ${addr} — TVL $${supplyUsd.toFixed(0)} < $${MIN_TVL_USD}`);
+        continue;
+      }
+    }
 
     // Calculate LTV: collateralFactor / 10000 gives 0-1 decimal
     const lltv = collateralFactor / CF_PRECISION;

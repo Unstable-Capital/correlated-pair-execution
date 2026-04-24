@@ -88,9 +88,9 @@ export const chainlinkAssetFeeds = {
       feed1: '0xB88BAc61a4Ca37C43a3725912B1f472c9A5bc061', decimals1: 18,
       feed2: '0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70', decimals2: 8,
     },
-    // cbETH: cbETH/ETH (18 dec) * ETH/USD (8 dec)
+    // cbETH: cbETH/ETH (8 dec) * ETH/USD (8 dec)
     '0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22': {
-      feed1: '0xd7818272B9e248357d13057AAb0B417aF31E817d', decimals1: 18,
+      feed1: '0xd7818272B9e248357d13057AAb0B417aF31E817d', decimals1: 8,
       feed2: '0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70', decimals2: 8,
     },
     // USDC: USDC/USD direct (8 dec)
@@ -111,9 +111,9 @@ export const chainlinkAssetFeeds = {
     '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2': {
       feed1: '0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419', decimals1: 8,
     },
-    // wstETH: wstETH/ETH (18 dec) * ETH/USD (8 dec)
+    // wstETH: wstETH/ETH (8 dec) * ETH/USD (8 dec)
     '0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0': {
-      feed1: '0x4F67e4d9BD67eFa28236013288737D39AeF48e79', decimals1: 18,
+      feed1: '0x4F67e4d9BD67eFa28236013288737D39AeF48e79', decimals1: 8,
       feed2: '0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419', decimals2: 8,
     },
     // USDC: USDC/USD direct (8 dec)
