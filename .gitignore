@@ -45,3 +45,4 @@ autodolist-results/
 !config/wsteth_rseth_test_commands.json
 !config/new_pairs_test_commands.json
 !config/fluid_test_commands.json
+.fork-env-*

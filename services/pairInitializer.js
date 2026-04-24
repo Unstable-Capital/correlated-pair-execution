@@ -775,6 +775,7 @@ export async function initializePair(config, i, runRootDir, registerExecutor = n
               token1: cfg.tokenService.getContract('token1'),
             },
             lendingProviderManager: cfg.lendingProviderManager,
+            borrowDirection: cfg.borrowDirection,
           });
         }
       } catch (err) {

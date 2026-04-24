@@ -247,7 +247,7 @@ export class FlashLoanExecutor {
         (debtToken.toLowerCase() === '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2' ||  // mainnet WETH
          debtToken.toLowerCase() === '0x4200000000000000000000000000000000000006' ||  // Base/OP WETH
          debtToken.toLowerCase() === '0x82af49447d8a07e3bd95bd0d56f35241523fbab1');   // Arbitrum WETH
-      const skipSimulation = quote.protocol === 'Odos' || isFluidNativeEth;
+      const skipSimulation = quote.protocol === 'Odos' || isFluidNativeEth || process.env.SKIP_SIMULATION === '1';
 
       if (!skipSimulation) {
         try {
@@ -258,9 +258,9 @@ export class FlashLoanExecutor {
           if (isRpcError) {
             console.warn(`[FlashLoan Executor] Simulation RPC error for ${label}, proceeding without validation: ${simErr.message}`);
           } else {
-            const revertData = simErr.data ?? simErr.error?.data ?? '';
+            const revertData = simErr.data ?? simErr.error?.data ?? simErr.info?.error?.data ?? '';
             const selector = typeof revertData === 'string' && revertData.length >= 10 ? revertData.slice(0, 10) : 'unknown';
-            console.warn(`[FlashLoan Executor] Simulation failed for ${label}: ${selector} — ${simErr.shortMessage ?? simErr.message}`);
+            console.warn(`[FlashLoan Executor] Simulation failed for ${label}: ${selector} — ${simErr.shortMessage ?? simErr.message}${revertData && revertData.length > 10 ? ` (data: ${revertData.slice(0, 74)})` : ''}`);
             logMilestone('SIMULATION_FAIL', { adapter: quote.protocol, operation, revertSelector: selector });
             if (i < quotes.length - 1) {
               console.log(`[FlashLoan Executor] Trying next quote...`);

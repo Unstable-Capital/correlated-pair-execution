@@ -209,6 +209,7 @@ export async function preApproveFlashLoan({
   aavePoolAddress,
   tokenContracts = null,
   lendingProviderManager = null,
+  borrowDirection = null,
 }) {
   const HALF_MAX = ethers.MaxUint256 / 2n;
   const MAX_UINT = ethers.MaxUint256;
@@ -380,37 +381,127 @@ export async function preApproveFlashLoan({
     }
   }
 
-  // Pre-approve Euler V2: set executor as account operator via EVC
-  // TODO: Verify EVC address per chain and exact ABI. The EVC address below is for mainnet.
-  // The owner needs to call evc.setAccountOperator(ownerAddress, executorAddress, true).
+  // Pre-approve Euler V2: set executor as account operator + enable controller/collateral via EVC
   if (lendingProviderManager) {
     const EVC_ABI = [
       'function isAccountOperatorAuthorized(address account, address operator) view returns (bool)',
       'function setAccountOperator(address account, address operator, bool authorized) external',
+      'function enableController(address account, address vault) external payable',
+      'function enableCollateral(address account, address vault) external payable',
+      'function isControllerEnabled(address account, address vault) view returns (bool)',
+      'function isCollateralEnabled(address account, address vault) view returns (bool)',
+      'function batch((address targetContract, address onBehalfOfAccount, uint256 value, bytes data)[] items) external payable',
     ];
-    // TODO: EVC address may differ per chain — verify before deploying to non-mainnet chains
     const EVC_ADDRESS = '0x0C9a3dd6b8F28529d72d7f9cE918D493519EE383';
     const bestBorrow = lendingProviderManager.bestMarkets?.bestBorrow;
-    let eulerApproved = false;
     if (bestBorrow) {
-      for (const slot of ['token0', 'token1']) {
-        if (eulerApproved) break;
-        const market = bestBorrow[slot];
-        if (!market?.id) continue;
-        const provider = lendingProviderManager.providerMap[market.id];
-        if (provider?.protocol === 'euler') {
-          const evc = new ethers.Contract(EVC_ADDRESS, EVC_ABI, wallet);
-          const isAuthorized = await retry(
-            () => evc.isAccountOperatorAuthorized(wallet.address, executorAddress),
-            { label: `[FlashLoan Pre-Approval] euler EVC isAccountOperatorAuthorized` }
+      // Euler EVC constraint: only one controller vault per account, and a vault cannot be
+      // both controller and collateral. For a pair like wstETH/WETH, Euler uses the same two
+      // vaults in opposite roles for each direction (borrow wstETH → controller=wstETH vault,
+      // collateral=WETH vault; borrow WETH → reversed). Setting up both directions would try
+      // to make the same vault both controller and collateral, which the EVC rejects.
+      const t0Provider = bestBorrow.token0?.id ? lendingProviderManager.providerMap[bestBorrow.token0.id] : null;
+      const t1Provider = bestBorrow.token1?.id ? lendingProviderManager.providerMap[bestBorrow.token1.id] : null;
+      const t0IsEuler = t0Provider?.protocol === 'euler';
+      const t1IsEuler = t1Provider?.protocol === 'euler';
+
+      let eulerProvider = null;
+      if (t0IsEuler && t1IsEuler) {
+        if (borrowDirection === 'token0') {
+          eulerProvider = t0Provider;
+        } else if (borrowDirection === 'token1') {
+          eulerProvider = t1Provider;
+        } else {
+          console.error(`[FlashLoan Pre-Approval] FATAL: Both borrow directions selected Euler with borrowDirection=${borrowDirection}. Euler EVC only allows one controller per account. Set borrowDirection=token0 or token1.`);
+          process.exit(1);
+        }
+      } else {
+        eulerProvider = t0IsEuler ? t0Provider : t1IsEuler ? t1Provider : null;
+      }
+
+      if (eulerProvider) {
+        const evc = new ethers.Contract(EVC_ADDRESS, EVC_ABI, wallet);
+        const borrowVault = eulerProvider.borrowVaultAddress;
+        const collateralVault = eulerProvider.collateralVaultAddress;
+
+        // 1. Set executor as EVC account operator
+        const isAuthorized = await retry(
+          () => evc.isAccountOperatorAuthorized(wallet.address, executorAddress),
+          { label: `[FlashLoan Pre-Approval] euler EVC isAccountOperatorAuthorized` }
+        );
+        if (!isAuthorized) {
+          console.log(`[FlashLoan Pre-Approval] Setting executor as EVC account operator...`);
+          const tx = await evc.setAccountOperator(wallet.address, executorAddress, true);
+          await tx.wait();
+          console.log(`[FlashLoan Pre-Approval] Euler EVC account operator set`);
+        }
+
+        // 2. Enable controller + collateral via EVC batch (defers status checks until both are set)
+        const batchItems = [];
+
+        const controllerEnabled = await retry(
+          () => evc.isControllerEnabled(wallet.address, borrowVault),
+          { label: `[FlashLoan Pre-Approval] euler EVC isControllerEnabled` }
+        );
+        if (!controllerEnabled) {
+          batchItems.push({
+            targetContract: EVC_ADDRESS,
+            onBehalfOfAccount: ethers.ZeroAddress,
+            value: 0n,
+            data: evc.interface.encodeFunctionData('enableController', [wallet.address, borrowVault]),
+          });
+        }
+
+        const collateralEnabled = await retry(
+          () => evc.isCollateralEnabled(wallet.address, collateralVault),
+          { label: `[FlashLoan Pre-Approval] euler EVC isCollateralEnabled` }
+        );
+        if (!collateralEnabled) {
+          batchItems.push({
+            targetContract: EVC_ADDRESS,
+            onBehalfOfAccount: ethers.ZeroAddress,
+            value: 0n,
+            data: evc.interface.encodeFunctionData('enableCollateral', [wallet.address, collateralVault]),
+          });
+        }
+
+        if (batchItems.length > 0) {
+          console.log(`[FlashLoan Pre-Approval] Batching ${batchItems.length} Euler EVC setup call(s) for borrow=${borrowVault} collateral=${collateralVault}...`);
+          const batchCalldata = evc.interface.encodeFunctionData('batch', [batchItems]);
+          const tx = await wallet.sendTransaction({ to: EVC_ADDRESS, data: batchCalldata, gasLimit: 300_000 });
+          await tx.wait();
+          console.log(`[FlashLoan Pre-Approval] Euler EVC controller/collateral enabled`);
+        }
+
+        // 3. Approve debt token from wallet to borrow vault (for repay via EVC)
+        const debtToken = eulerProvider.loanSlot === 'token0' ? token0Address : token1Address;
+        const debtTokenContract = new ethers.Contract(debtToken, ERC20_ABI, wallet);
+        const vaultAllowance = await retry(
+          () => debtTokenContract.allowance(wallet.address, borrowVault),
+          { label: `[FlashLoan Pre-Approval] euler debt token allowance` }
+        );
+        if (vaultAllowance < HALF_MAX) {
+          console.log(`[FlashLoan Pre-Approval] Approving debt token to Euler borrow vault ${borrowVault}...`);
+          const tx = await debtTokenContract.approve(borrowVault, MAX_UINT);
+          await tx.wait();
+          console.log(`[FlashLoan Pre-Approval] Euler debt token approved`);
+        }
+
+        // 4. Approve Euler vault shares from wallet to executor (for withdrawFromSupply via ERC4626 redeem)
+        // After deleverage+supply, excess tokens are deposited into the Euler earning vault (borrow vault).
+        // On the next leverage cycle (WITHDRAW_AND_LEVERAGE), the executor needs to redeem those shares.
+        for (const vault of [borrowVault, collateralVault]) {
+          const vaultContract = new ethers.Contract(vault, ERC20_ABI, wallet);
+          const shareAllowance = await retry(
+            () => vaultContract.allowance(wallet.address, executorAddress),
+            { label: `[FlashLoan Pre-Approval] euler vault share allowance` }
           );
-          if (!isAuthorized) {
-            console.log(`[FlashLoan Pre-Approval] Setting executor as EVC account operator...`);
-            const tx = await evc.setAccountOperator(wallet.address, executorAddress, true);
+          if (shareAllowance < HALF_MAX) {
+            console.log(`[FlashLoan Pre-Approval] Approving Euler vault shares ${vault} to executor...`);
+            const tx = await vaultContract.approve(executorAddress, MAX_UINT);
             await tx.wait();
-            console.log(`[FlashLoan Pre-Approval] Euler EVC account operator set`);
+            console.log(`[FlashLoan Pre-Approval] Euler vault shares approved`);
           }
-          eulerApproved = true; // EVC authorization is per-account, not per-vault
         }
       }
     }
