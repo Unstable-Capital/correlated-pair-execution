@@ -75,6 +75,25 @@ export const RATE_TOKENS = {
       decimals: 18,
     },
   },
+  weETH: {
+    // REDEMPTION RATE. getRate() = amountForShare(1e18) = totalPooledEther / totalShares.
+    // Pure on-chain accounting from EtherFi LiquidityPool. Monotonically increasing.
+    // Updates every ~8.5h on mainnet (MembershipManager.rebase). Base: Chainlink relay (~24h heartbeat).
+    mainnet: {
+      rateSource: '0xCd5fE23C85820F7B72D0926FC9b05b43E359b7ee',
+      method: 'getRate',
+      abi: ['function getRate() view returns (uint256)'],
+      decimals: 18,
+    },
+    base: {
+      rateSource: '0x35e9D7001819Ea3B39Da906aE6b06A62cfe2c181',
+      tokenAddress: '0x04C0599Ae5A44757c0af6F9eC3b93da8976c150A',
+      method: 'latestRoundData',
+      abi: ['function latestRoundData() view returns (uint80, int256, uint256, uint256, uint80)'],
+      decimals: 18,
+      answerIndex: 1,
+    },
+  },
   cbETH: {
     // REDEMPTION RATE. exchangeRate() returns ETH per cbETH from Coinbase internal accounting.
     // Base: Chainlink "cbETH-ETH Exchange Rate" feed relays the mainnet redemption rate.
@@ -108,6 +127,7 @@ export const RATE_TOKENS = {
   syrupUSDC: {
     // REDEMPTION RATE (ERC-4626). convertToAssets(1e6) returns underlying USDC per 1 syrupUSDC.
     // On-chain accounting from Maple Finance. Continuous linear accrual via issuanceRate.
+    // Base: bridged CCIP ERC677 — no vault methods. Uses mainnet rate via sourceChain override.
     mainnet: {
       rateSource: '0x80ac24aA929eaF5013f6436cdA2a7ba190f5Cc0b',
       method: 'convertToAssets',
@@ -115,19 +135,45 @@ export const RATE_TOKENS = {
       args: [BigInt('1000000')],
       decimals: 6,
     },
+    base: {
+      rateSource: '0x80ac24aA929eaF5013f6436cdA2a7ba190f5Cc0b',
+      tokenAddress: '0x660975730059246a68521a3e2fbd4740173100f5',
+      method: 'convertToAssets',
+      abi: ['function convertToAssets(uint256) view returns (uint256)'],
+      args: [BigInt('1000000')],
+      decimals: 6,
+      sourceChain: 'mainnet',
+    },
   },
-  LBTC: {
-    // ⚠ MARKET PRICE (NOT redemption rate). RedStone oracle feed for LBTC/BTC.
-    // LBTC (Lombard) wraps BTC; the redemption rate should be ~1.0 but this feed
-    // reflects DEX market prices which can deviate.
-    // TODO: Verify if a LBTC redemption rate oracle exists.
+  savUSD: {
+    // REDEMPTION RATE. Chainlink "SAVUSD / AVUSD Exchange Rate" relays the Avalanche
+    // StakedAvUSDV2 vault rate (fork of Ethena's StakedUSDeV2). avUSD ≈ USDC (1:1 redeemable).
+    // Ethereum savUSD is a bridged CCIP ERC-20 — no vault methods on-chain.
     mainnet: {
-      rateSource: '0xb415eAA355D8440ac7eCB602D3fb67ccC1f0bc81',
-      tokenAddress: '0x8236a87084f8B84306f72007F36F2618A5634494',
+      rateSource: '0x9fBb7D07ae32B3F75c2a5805C2153243A2532589',
+      tokenAddress: '0xb8D89678E75a973E74698c976716308abB8a46A4',
       method: 'latestRoundData',
       abi: ['function latestRoundData() view returns (uint80, int256, uint256, uint256, uint80)'],
-      decimals: 8,
+      decimals: 18,
       answerIndex: 1,
+    },
+  },
+  LBTC: {
+    // REDEMPTION RATE. StakedLBTCOracle getRate() = BTC per LBTC (consortium-attested).
+    // Same contract address on mainnet and Base. ~0.5-1% APY from Babylon staking.
+    mainnet: {
+      rateSource: '0x1De9fcfeDF3E51266c188ee422fbA1c7860DA0eF',
+      tokenAddress: '0x8236a87084f8B84306f72007F36F2618A5634494',
+      method: 'getRate',
+      abi: ['function getRate() view returns (uint256)'],
+      decimals: 18,
+    },
+    base: {
+      rateSource: '0x1De9fcfeDF3E51266c188ee422fbA1c7860DA0eF',
+      tokenAddress: '0xecAc9C5F704e954931349Da37F60E39f515c11c1',
+      method: 'getRate',
+      abi: ['function getRate() view returns (uint256)'],
+      decimals: 18,
     },
   },
 };
