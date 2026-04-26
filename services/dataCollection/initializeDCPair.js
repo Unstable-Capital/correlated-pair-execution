@@ -56,12 +56,6 @@ export async function initializeDCPair(config, i, runRootDir, registerFn = null,
   // Parse DC-specific config (windowBlocks already derived from max(dcWindowBlocks) by configParser)
   const dcBpsValues = config.dcBpsValues[i].split(',').map(s => Number(s.trim()));
   const dcWindowBlocks = config.dcWindowBlocks[i].split(',').map(s => Number(s.trim()));
-  const dcOutputFileRaw = config.dcOutputFile[i];
-  // Non-live/dc runs write to _test.ndjson to avoid clobbering live session state
-  const isMainRun = config.runType === 'live' || config.runType === 'dc';
-  const dcOutputFile = isMainRun
-    ? dcOutputFileRaw
-    : dcOutputFileRaw.replace(/\.ndjson$/, '_test.ndjson');
   // Parse human-readable amounts (will be converted to wei after fetching decimals)
   const dcDisplayAmountsToken0 = config.dcQuoteAmountsToken0[i]
     ? config.dcQuoteAmountsToken0[i].split(',').map(s => s.trim()).filter(Boolean)
@@ -78,22 +72,35 @@ export async function initializeDCPair(config, i, runRootDir, registerFn = null,
   // Use read-only provider (no signer needed for DC)
   const provider = config.provider[i];
 
-  // Fetch token decimals for human-readable → wei conversion
-  // Always fetch for non-Uniswap pools (Curve/Fluid need decimals for midPrice)
+  // Fetch token decimals + symbols
   const dex = config.dex?.[i] ?? 'uniswap-v3';
-  let token0Decimals = 18;
-  let token1Decimals = 18;
-  if (dex !== 'uniswap-v3' || dcDisplayAmountsToken0.length > 0 || dcDisplayAmountsToken1.length > 0) {
-    const token0Contract = new ethers.Contract(token0, erc20Abi, provider);
-    const token1Contract = new ethers.Contract(token1, erc20Abi, provider);
-    [token0Decimals, token1Decimals] = await Promise.all([
+  const symbolAbi = ['function symbol() view returns (string)'];
+  const token0Contract = new ethers.Contract(token0, [...erc20Abi, ...symbolAbi], provider);
+  const token1Contract = new ethers.Contract(token1, [...erc20Abi, ...symbolAbi], provider);
+  const needDecimals = dex !== 'uniswap-v3' || dcDisplayAmountsToken0.length > 0 || dcDisplayAmountsToken1.length > 0;
+  const [token0Symbol, token1Symbol, ...decResults] = await Promise.all([
+    retry(() => token0Contract.symbol(), { label: `${pairPrefix} token0.symbol` }),
+    retry(() => token1Contract.symbol(), { label: `${pairPrefix} token1.symbol` }),
+    ...(needDecimals ? [
       retry(() => token0Contract.decimals(), { label: `${pairPrefix} token0.decimals` }),
       retry(() => token1Contract.decimals(), { label: `${pairPrefix} token1.decimals` }),
-    ]);
-    token0Decimals = Number(token0Decimals);
-    token1Decimals = Number(token1Decimals);
+    ] : []),
+  ]);
+  let token0Decimals = needDecimals ? Number(decResults[0]) : 18;
+  let token1Decimals = needDecimals ? Number(decResults[1]) : 18;
+  if (needDecimals) {
     console.log(`${pairPrefix} Token decimals: token0=${token0Decimals}, token1=${token1Decimals}`);
   }
+
+  // Resolve DC output file path: use config value or auto-generate from token symbols
+  const dexShortName = dex.replace('uniswap-v3', 'univ3').replace('aerodrome-slipstream', 'aerodrome').replace('fluid-dex', 'fluid').replace('pancakeswap-v3', 'pancake');
+  const chainPrefix = chain === 'mainnet' ? 'ethereum' : chain;
+  const autoFileName = `dc_output/${chainPrefix}_${token0Symbol.toLowerCase()}_${token1Symbol.toLowerCase()}_${dexShortName}.ndjson`;
+  const dcOutputFileRaw = config.dcOutputFile[i] || autoFileName;
+  const isMainRun = config.runType === 'live' || config.runType === 'dc';
+  const dcOutputFile = isMainRun
+    ? dcOutputFileRaw
+    : dcOutputFileRaw.replace(/\.ndjson$/, '_test.ndjson');
 
   // Convert human-readable amounts to wei strings
   let dcQuoteAmountsToken0, dcQuoteAmountsToken1;
@@ -194,6 +201,7 @@ export async function initializeDCPair(config, i, runRootDir, registerFn = null,
   let historicalRates = {};
   if (requireDetrend) {
     const { ensureRateCached, readCachedRate } = await import('../rawDataCache/rateCache.js');
+    const { getRateTokenConfig } = await import('../../config/rateTokens.js');
     const currentBlock = await retry(() => provider.getBlockNumber(), {
       label: `${pairPrefix} getBlockNumber (rates)`
     });
@@ -201,9 +209,25 @@ export async function initializeDCPair(config, i, runRootDir, registerFn = null,
     const endBlock = currentBlock;
 
     for (const sym of [detrendSymbols.token0, detrendSymbols.token1].filter(Boolean)) {
-      await ensureRateCached(sym, startBlock, endBlock, chain, provider);
-      historicalRates[sym] = await readCachedRate(sym, startBlock, endBlock, chain);
-      console.log(`${pairPrefix} Loaded ${historicalRates[sym].length} historical rate records for ${sym}`);
+      const tc = getRateTokenConfig(sym, chain);
+      const srcChain = tc?.sourceChain || chain;
+      const crossChainProvider = srcChain !== chain
+        ? sharedRateFetcher?._pendingCrossChainProviders?.get(srcChain)
+        : null;
+      if (srcChain !== chain && !crossChainProvider) {
+        console.warn(`${pairPrefix} No cross-chain provider for ${srcChain} — skipping historical rates for ${sym}`);
+        continue;
+      }
+      const srcProvider = crossChainProvider || provider;
+      const srcStartBlock = srcChain !== chain
+        ? await retry(() => srcProvider.getBlockNumber(), { label: `${pairPrefix} getBlockNumber (${srcChain})` }) - maxWindowBlocks
+        : startBlock;
+      const srcEndBlock = srcChain !== chain
+        ? srcStartBlock + maxWindowBlocks
+        : endBlock;
+      await ensureRateCached(sym, srcStartBlock, srcEndBlock, srcChain, srcProvider);
+      historicalRates[sym] = await readCachedRate(sym, srcStartBlock, srcEndBlock, srcChain);
+      console.log(`${pairPrefix} Loaded ${historicalRates[sym].length} historical rate records for ${sym}${srcChain !== chain ? ` (via ${srcChain})` : ''}`);
     }
   }
 
@@ -267,7 +291,7 @@ export async function initializeDCPair(config, i, runRootDir, registerFn = null,
 
   // Pre-initialize shared RateFetcher with a provider (DCExecutor requires it to be initialized)
   if (requireDetrend && sharedRateFetcher && !sharedRateFetcher.isInitialized()) {
-    await sharedRateFetcher.initialize(provider);
+    await sharedRateFetcher.initialize(provider, sharedRateFetcher._pendingCrossChainProviders);
     console.log(`${pairPrefix} Pre-initialized shared RateFetcher with provider`);
   }
 

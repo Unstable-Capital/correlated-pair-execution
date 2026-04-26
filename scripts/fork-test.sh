@@ -134,11 +134,11 @@ for cmd in forge anvil cast python3; do
 done
 
 # ── Step 1: Build contracts ──────────────────────────────────
-echo "=== [1/5] Building FlashLoanExecutor ==="
+echo "=== [1/7] Building FlashLoanExecutor ==="
 forge build 2>&1 | tail -3
 
 # ── Step 2: Start Anvil ─────────────────────────────────────
-echo "=== [2/5] Starting Anvil fork of $CHAIN (port $PORT, block-time ${BLOCK_TIME}s) ==="
+echo "=== [2/7] Starting Anvil fork of $CHAIN (port $PORT, block-time ${BLOCK_TIME}s) ==="
 
 # Kill any Anvil on our port
 if lsof -ti ":${PORT}" &>/dev/null; then
@@ -176,36 +176,44 @@ FORK_BLOCK=$(cast block-number --rpc-url "$ANVIL_RPC")
 CHAIN_ID=$(cast chain-id --rpc-url "$ANVIL_RPC")
 echo "Anvil ready: chainId=$CHAIN_ID block=$FORK_BLOCK PID=$ANVIL_PID"
 
-# ── Step 3: Deploy FlashLoanExecutor ─────────────────────────
-echo "=== [3/5] Deploying FlashLoanExecutor ==="
+# ── Step 3: Deploy FlashLoanExecutor (per wallet) ────────────
+echo "=== [3/7] Deploying FlashLoanExecutor per wallet ==="
 
-# Deploy with the wallet from the CSV so that owner == the trading wallet.
-# Extract walletIndex from the first data row of the CSV.
-WALLET_INDEX=$(awk -F, 'NR==2 { for(i=1;i<=NF;i++) if($i ~ /^[0-9]+$/ && header[i]=="walletIndex") print $i } NR==1 { for(i=1;i<=NF;i++) header[i]=$i }' "$CSV")
-WALLET_INDEX="${WALLET_INDEX:-0}"
-DEPLOY_KEY=$(echo "$WALLETS_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin)[${WALLET_INDEX}]['sk'])")
-DEPLOY_ADDR=$(echo "$WALLETS_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin)[${WALLET_INDEX}]['pk'])")
-echo "Deployer: $DEPLOY_ADDR (wallet index $WALLET_INDEX)"
+# FlashLoanExecutor has owner = msg.sender, so each wallet needs its own.
+ANVIL_DEFAULT_KEY="${ANVIL_TEST_PRIVATE_KEY:?Supply a disposable local Anvil test key}"
+DEPLOY_WALLET_INDICES=$(echo "$WALLETS_JSON" | python3 -c "
+import json, sys, csv
+wallets = json.load(sys.stdin)
+seen = set()
+with open('$CSV') as f:
+    reader = csv.DictReader(f)
+    for row in reader:
+        idx = int(row.get('walletIndex', 0))
+        if idx not in seen and idx < len(wallets):
+            seen.add(idx)
+            sk = wallets[idx].get('sk') or wallets[idx].get('privateKey')
+            pk = wallets[idx].get('pk', '')
+            print(f'{idx}:{sk}:{pk}')
+")
 
-# Fund the deployer wallet with ETH for deployment gas
-cast send "$DEPLOY_ADDR" --value 1ether \
-  --private-key "${ANVIL_TEST_PRIVATE_KEY:?Supply a disposable local Anvil test key}" \
-  --rpc-url "$ANVIL_RPC" > /dev/null 2>&1
+for entry in $DEPLOY_WALLET_INDICES; do
+  W_IDX="${entry%%:*}"
+  rest="${entry#*:}"
+  W_SK="${rest%%:*}"
+  W_ADDR="${rest##*:}"
 
-PRIVATE_KEY="$DEPLOY_KEY" forge script \
-  leverage/flashLoan/scripts/Deploy.s.sol \
-  --rpc-url "$ANVIL_RPC" \
-  --broadcast 2>&1 | grep -E '(Deploying|deployed|Constructor|Deployer|Chain)' || true
+  echo "  Deploying for wallet $W_IDX ($W_ADDR)..."
 
-# Parse address from broadcast artifact
-ARTIFACT="broadcast/Deploy.s.sol/${CHAIN_ID}/run-latest.json"
-if [[ ! -f "$ARTIFACT" ]]; then
-  echo "ERROR: Broadcast artifact not found: $ARTIFACT"
-  echo "Check forge output above for errors."
-  exit 1
-fi
+  # Fund wallet for deployment gas
+  cast rpc anvil_setBalance "$W_ADDR" "0x56BC75E2D63100000" --rpc-url "$ANVIL_RPC" >/dev/null 2>&1
 
-EXECUTOR_ADDRESS=$(python3 -c "
+  PRIVATE_KEY="$W_SK" forge script \
+    leverage/flashLoan/scripts/Deploy.s.sol \
+    --rpc-url "$ANVIL_RPC" \
+    --broadcast 2>&1 | grep -i 'deployed' || true
+
+  ARTIFACT="broadcast/Deploy.s.sol/${CHAIN_ID}/run-latest.json"
+  W_EXECUTOR=$(python3 -c "
 import json, sys
 with open('$ARTIFACT') as f:
     data = json.load(f)
@@ -213,19 +221,19 @@ for tx in data.get('transactions', []):
     if tx.get('transactionType') == 'CREATE':
         print(tx['contractAddress'])
         sys.exit(0)
-print('', file=sys.stderr)
 sys.exit(1)
-") || { echo "ERROR: No CREATE tx in broadcast artifact"; exit 1; }
+") || { echo "ERROR: Deploy failed for wallet $W_IDX"; exit 1; }
 
-echo "Executor deployed: $EXECUTOR_ADDRESS"
+  # Verify
+  CODE_SIZE=$(cast codesize "$W_EXECUTOR" --rpc-url "$ANVIL_RPC")
+  echo "  Wallet $W_IDX: executor=$W_EXECUTOR ($CODE_SIZE bytes)"
 
-# Verify deployment
-CODE_SIZE=$(cast codesize "$EXECUTOR_ADDRESS" --rpc-url "$ANVIL_RPC")
-echo "Contract code size: $CODE_SIZE bytes"
-[[ "$CODE_SIZE" == "0" ]] && { echo "ERROR: No code at executor address"; exit 1; }
+  # Export per-wallet env var
+  export "FLASH_LOAN_EXECUTOR_ADDRESS_${CHAIN_UPPER}_WALLET${W_IDX}=$W_EXECUTOR"
+done
 
-# ── Step 4: Fund wallets with ETH for gas ────────────────────
-echo "=== [4/5] Funding wallets with ETH for gas ==="
+# ── Step 4: Fund wallets ───────────────────────────────────────
+echo "=== [4/7] Funding wallets with ETH for gas ==="
 
 WALLET_ADDRS=$(echo "$WALLETS_JSON" | python3 -c "
 import json, sys, csv
@@ -253,12 +261,62 @@ for entry in $WALLET_ADDRS; do
   fi
 done
 
-# ── Step 5: Launch pipeline ──────────────────────────────────
-echo "=== [5/5] Launching pipeline ==="
+# ── Step 5: Seed wallet 0 (funding wallet) with ETH + WETH ────
+echo "=== [5/7] Seeding wallet 0 with ETH + WETH ==="
+
+SEED_WALLET=$(echo "$WALLETS_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin)[0]['pk'])")
+SEED_SK=$(echo "$WALLETS_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin)[0]['sk'])")
+
+# Give wallet 0 a large ETH balance for gas + wrapping
+cast rpc anvil_setBalance "$SEED_WALLET" "0x152D02C7E14AF6800000" --rpc-url "$ANVIL_RPC" >/dev/null 2>&1  # 100000 ETH
+echo "  ETH: 100000 ($SEED_WALLET)"
+
+# Wrap ETH → WETH so prepare-wallets can fund ETH-derivative pairs
+WETH_ADDR=$(python3 -c "
+tokens = {'mainnet': '0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2', 'base': '0x4200000000000000000000000000000000000006', 'arbitrum': '0x82aF49447D8a07e3bd95BD0d56f35241523fBab1'}
+print(tokens.get('$CHAIN', ''))
+")
+if [[ -n "$WETH_ADDR" ]]; then
+  cast send "$WETH_ADDR" "deposit()" --value 100ether --private-key "$SEED_SK" --rpc-url "$ANVIL_RPC" >/dev/null 2>&1
+  echo "  WETH: 100 (wrapped)"
+fi
+
+# Note: non-ETH tokens (USDC, WBTC, etc.) come from wallet 0's forked mainnet balance.
+# If wallet 0 lacks a token, prepare-wallets will skip funding for that pair.
+# To test USD/BTC pairs, ensure wallet 0 has those tokens on mainnet before forking.
+
+# ── Step 6: Run prepare-wallets ────────────────────────────────
+echo "=== [6/7] Running prepare-wallets ==="
+
+# Write fork env BEFORE prepare-wallets so it uses the fork RPC + executors
+FORK_ENV="$PROJECT_ROOT/.fork-env-${CHAIN}"
+cat > "$FORK_ENV" <<ENVEOF
+export RPC_URL_${CHAIN_UPPER}="$ANVIL_RPC"
+export WS_RPC_URL_${CHAIN_UPPER}="$ANVIL_WS"
+export RPC_URL_${CHAIN_UPPER}_SEND="$ANVIL_RPC"
+ENVEOF
+
+# Save per-wallet executor addresses (deployed in step 3)
+env | grep "^FLASH_LOAN_EXECUTOR_ADDRESS_${CHAIN_UPPER}_WALLET" | while read -r line; do
+  echo "export $line" >> "$FORK_ENV"
+done || true
+
+# Append extra env overrides
+for env_var in "${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}"; do
+  echo "export $env_var" >> "$FORK_ENV"
+done
+
+source "$FORK_ENV"
+
+node scripts/prepare-wallets.js --config-csv "$CSV" --chain "$CHAIN" --skip-scan 2>&1 | tail -40
+echo ""
+
+# ── Step 7: Launch pipeline ──────────────────────────────────
+echo "=== [7/7] Launching pipeline ==="
 echo ""
 echo "  Chain:      $CHAIN (Anvil fork, block $FORK_BLOCK)"
 echo "  Anvil:      $ANVIL_RPC (PID $ANVIL_PID)"
-echo "  Executor:   $EXECUTOR_ADDRESS"
+echo "  Executors:  (per-wallet, see .fork-env-${CHAIN})"
 echo "  CSV:        $CSV"
 echo "  Block time: ${BLOCK_TIME}s"
 echo ""
@@ -268,32 +326,7 @@ echo "  signal arm TOKEN1_BUY     — leverage: borrow token0, buy token1"
 echo "  signal inject 15          — inject at +15 BPS (no block wait)"
 echo "  signal inject -10         — inject at -10 BPS"
 echo ""
-
-# Write fork env file — source this to resume against the same fork
-FORK_ENV="$PROJECT_ROOT/.fork-env-${CHAIN}"
-cat > "$FORK_ENV" <<ENVEOF
-export RPC_URL_${CHAIN_UPPER}="$ANVIL_RPC"
-export WS_RPC_URL_${CHAIN_UPPER}="$ANVIL_WS"
-export RPC_URL_${CHAIN_UPPER}_SEND="$ANVIL_RPC"
-export FLASH_LOAN_EXECUTOR_ADDRESS_${CHAIN_UPPER}="$EXECUTOR_ADDRESS"
-ENVEOF
-
-# Override per-wallet executor addresses to use the fork-deployed executor.
-# dotenv/config re-reads .env and would restore old per-wallet addresses after unset,
-# so we must export them to the new executor address (not just unset).
-env | grep "^FLASH_LOAN_EXECUTOR_ADDRESS_${CHAIN_UPPER}_WALLET" | cut -d= -f1 | while read -r var; do
-  echo "export $var=\"$EXECUTOR_ADDRESS\"" >> "$FORK_ENV"
-done || true
-
-# Append extra env overrides
-for env_var in "${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}"; do
-  echo "export $env_var" >> "$FORK_ENV"
-done
-
 echo "Fork env saved to .fork-env-${CHAIN}"
 echo ""
-
-# Apply overrides
-source "$FORK_ENV"
 
 node index.js --config-csv "$CSV" --run-type test "${NODE_ARGS[@]+"${NODE_ARGS[@]}"}"

@@ -6,7 +6,7 @@
  * and funds underfunded wallets from a designated funding wallet.
  *
  * Usage:
- *   node scripts/prepare-wallets.js --config-csv combinedconfig_test.csv [--funding-wallet 0] [--chain mainnet] [--withdraw-supply]
+ *   node scripts/prepare-wallets.js --config-csv combinedconfig_test.csv [--funding-wallet 0] [--chain mainnet] [--withdraw-supply] [--skip-scan]
  *
  * Flow:
  *   1. Parse CSV → extract unique (chain, walletIndex, token0, token1) for trade pairs
@@ -106,7 +106,7 @@ const TOKEN_DECIMALS = {
 
 function parseArgs() {
   const args = process.argv.slice(2);
-  const opts = { configCsv: 'combinedconfig_test.csv', fundingWalletIndex: 0, chain: null, dryRun: false, withdrawSupply: false, targetUsd: 1.00 };
+  const opts = { configCsv: 'combinedconfig_test.csv', fundingWalletIndex: 0, chain: null, dryRun: false, withdrawSupply: false, targetUsd: 1.00, skipScan: false };
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--config-csv' && args[i + 1]) opts.configCsv = args[++i];
@@ -115,6 +115,7 @@ function parseArgs() {
     else if (args[i] === '--dry-run') opts.dryRun = true;
     else if (args[i] === '--withdraw-supply') opts.withdrawSupply = true;
     else if (args[i] === '--target-usd' && args[i + 1]) opts.targetUsd = parseFloat(args[++i]);
+    else if (args[i] === '--skip-scan') opts.skipScan = true;
   }
 
   return opts;
@@ -283,27 +284,33 @@ async function main() {
       if (execAddr) executorAddresses.push({ executorAddress: execAddr, walletAddress: w.address });
     }
 
-    const scanResults = await scanWallets({
-      chain,
-      provider,
-      wallets: wallets.map(w => ({ index: w.index, address: w.address })),
-      pairs: uniquePairs,
-      ethPriceUsd,
-      executorAddresses,
-    });
+    let scanResults = new Map();
+    if (opts.skipScan) {
+      console.log('  --skip-scan: skipping position scan, unwind, and withdraw');
+    } else {
+      scanResults = await scanWallets({
+        chain,
+        provider,
+        wallets: wallets.map(w => ({ index: w.index, address: w.address })),
+        pairs: uniquePairs,
+        ethPriceUsd,
+        executorAddresses,
+      });
 
-    // Display scan results
-    for (const w of wallets) {
-      const result = scanResults.get(w.address.toLowerCase());
-      if (!result) { console.log(`  Wallet ${w.index} (${w.address.slice(0, 10)}): no scan data`); continue; }
-      const leverageStatus = result.isLeveraged ? '⚠ LEVERAGED' : '✓ No leverage';
-      console.log(`  Wallet ${w.index} (${w.address.slice(0, 10)}): ${leverageStatus}, ~$${result.totalUsdEstimate.toFixed(2)}, gas=${result.gasEth.toFixed(4)} ETH`);
+      // Display scan results
+      for (const w of wallets) {
+        const result = scanResults.get(w.address.toLowerCase());
+        if (!result) { console.log(`  Wallet ${w.index} (${w.address.slice(0, 10)}): no scan data`); continue; }
+        const leverageStatus = result.isLeveraged ? '⚠ LEVERAGED' : '✓ No leverage';
+        console.log(`  Wallet ${w.index} (${w.address.slice(0, 10)}): ${leverageStatus}, ~$${result.totalUsdEstimate.toFixed(2)}, gas=${result.gasEth.toFixed(4)} ETH`);
+      }
     }
 
     const fundingTokens = FUNDING_TOKENS[chain] || {};
     const gasAmount = GAS_ETH[chain] ?? 0.005;
     const gasThreshold = gasAmount / 2;
 
+    if (!opts.skipScan) {
     // Step 2: Fund gas ETH to leveraged wallets that lack gas (before deleverage)
     for (const w of wallets) {
       if (w.index === fundIdx) continue;
@@ -475,26 +482,43 @@ async function main() {
       }
     }
 
+    } // end if (!opts.skipScan) — steps 2-4b
+
     // Step 5: Re-scan wallets after unwind/withdraw to get accurate balances
-    console.log(`\n  Re-scanning wallets...`);
-    const rescanResults = await scanWallets({
-      chain,
-      provider,
-      wallets: wallets.map(w => ({ index: w.index, address: w.address })),
-      pairs: uniquePairs,
-      ethPriceUsd,
-      executorAddresses,
-    });
+    let rescanResults;
+    if (opts.skipScan) {
+      rescanResults = new Map();
+    } else {
+      console.log(`\n  Re-scanning wallets...`);
+      rescanResults = await scanWallets({
+        chain,
+        provider,
+        wallets: wallets.map(w => ({ index: w.index, address: w.address })),
+        pairs: uniquePairs,
+        ethPriceUsd,
+        executorAddresses,
+      });
+    }
 
     // Step 6: Determine funding tokens using post-unwind scan data
+    // Build reverse address→symbol map from FUNDING_TOKENS for skip-scan fallback
+    const addrToSymbol = new Map();
+    for (const [sym, addr] of Object.entries(FUNDING_TOKENS[chain] || {})) {
+      addrToSymbol.set(addr.toLowerCase(), sym);
+    }
+
     const walletFundingTokens = new Map();
     const neededFundingSymbols = new Set();
     for (const w of wallets) {
       if (w.index === fundIdx) continue;
       const result = rescanResults.get(w.address.toLowerCase());
       const p = w.tokenPairs[0];
-      const t0Sym = result ? Object.entries(result.tokenBalances).find(([, v]) => v.address?.toLowerCase() === p.token0.toLowerCase())?.[0] : null;
-      const t1Sym = result ? Object.entries(result.tokenBalances).find(([, v]) => v.address?.toLowerCase() === p.token1.toLowerCase())?.[0] : null;
+      const t0Sym = result
+        ? Object.entries(result.tokenBalances).find(([, v]) => v.address?.toLowerCase() === p.token0.toLowerCase())?.[0]
+        : addrToSymbol.get(p.token0.toLowerCase()) || null;
+      const t1Sym = result
+        ? Object.entries(result.tokenBalances).find(([, v]) => v.address?.toLowerCase() === p.token1.toLowerCase())?.[0]
+        : addrToSymbol.get(p.token1.toLowerCase()) || null;
       const funding = getFundingToken(t0Sym || '', t1Sym || '', chain);
       if (!funding) {
         console.error(`  ✗ Cannot determine funding token for wallet ${w.index} pair ${t0Sym || p.token0.slice(0,10)}/${t1Sym || p.token1.slice(0,10)} on ${chain}`);
@@ -577,25 +601,24 @@ async function main() {
     for (const w of wallets) {
       if (w.index === fundIdx) continue;
       const result = rescanResults.get(w.address.toLowerCase());
-      if (!result) continue;
 
-      if (result.isLeveraged) {
-        console.warn(`  Wallet ${w.index}: still leveraged after unwind attempt`);
-        continue;
+      if (!opts.skipScan) {
+        if (!result) continue;
+        if (result.isLeveraged) {
+          console.warn(`  Wallet ${w.index}: still leveraged after unwind attempt`);
+          continue;
+        }
       }
 
-      // Fund gas ETH if below threshold
-      if (result.gasEth < gasThreshold) {
+      // Fund gas ETH if below threshold (skip-scan: always fund since we don't know)
+      if (opts.skipScan || (result && result.gasEth < gasThreshold)) {
         const gasWei = ethers.parseEther(String(gasAmount));
-        console.log(`  Wallet ${w.index}: gas ${result.gasEth.toFixed(6)} < ${gasThreshold} ETH, funding ${gasAmount} ETH...`);
         if (!opts.dryRun) {
           try {
             await fundWallet(fundingSigner, w.address, 'ETH', gasWei, fundingTokens);
           } catch (err) {
             console.error(`    ✗ Gas funding failed: ${err.message}`);
           }
-        } else {
-          console.log(`  [DRY RUN] Would send ${gasAmount} ETH → ${w.address.slice(0, 10)}`);
         }
       }
 
@@ -614,11 +637,11 @@ async function main() {
       const dec = TOKEN_DECIMALS[fundToken] ?? 18;
       const pricePerUnit = assetClass === 'USD' ? 1 : assetClass === 'BTC' ? ethPriceUsd * 25 : ethPriceUsd;
 
-      const tokenBal = result.tokenBalances[fundToken];
+      const tokenBal = result?.tokenBalances?.[fundToken];
       const walletUsd = tokenBal ? Number(tokenBal.balance) / Math.pow(10, tokenBal.decimals || dec) * pricePerUnit : 0;
 
       let aaveUsd = 0;
-      for (const pos of (result.aavePositions || [])) {
+      for (const pos of (result?.aavePositions || [])) {
         if (pos.symbol === fundToken && pos.collateral > 0n) {
           const posDec = TOKEN_DECIMALS[pos.symbol] ?? dec;
           aaveUsd = Number(pos.collateral) / Math.pow(10, posDec) * pricePerUnit;
@@ -626,7 +649,7 @@ async function main() {
       }
 
       let morphoUsd = 0;
-      for (const pos of (result.morphoPositions || [])) {
+      for (const pos of (result?.morphoPositions || [])) {
         if (pos.collateral > 0n && pos.collSymbol === fundToken) {
           morphoUsd += Number(pos.collateral) / Math.pow(10, pos.collDecimals || dec) * pricePerUnit;
         }
