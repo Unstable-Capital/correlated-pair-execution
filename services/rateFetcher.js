@@ -56,9 +56,10 @@ export class RateFetcher {
 
   /**
    * Initialize provider and validate all tokens exist in RATE_TOKENS.
-   * @param {import('ethers').Provider} provider
+   * @param {import('ethers').Provider} provider - Primary provider for this chain
+   * @param {Map<string, import('ethers').Provider>} [crossChainProviders] - Providers for other chains (for sourceChain overrides)
    */
-  async initialize(provider) {
+  async initialize(provider, crossChainProviders) {
     if (this.initialized) return;
 
     if (!provider) {
@@ -82,9 +83,12 @@ export class RateFetcher {
     }
 
     this.provider = provider;
+    this._crossChainProviders = crossChainProviders ?? new Map();
     this.initialized = true;
+    const crossChainTokens = this.tokens.filter(s => getRateTokenConfig(s, this.chain)?.sourceChain);
     console.log(
-      `[RateFetcher] Initialized for chain=${this.chain}, tokens=[${this.tokens.join(', ')}]`
+      `[RateFetcher] Initialized for chain=${this.chain}, tokens=[${this.tokens.join(', ')}]` +
+      (crossChainTokens.length ? ` (cross-chain: ${crossChainTokens.join(', ')})` : '')
     );
   }
 
@@ -97,22 +101,30 @@ export class RateFetcher {
       throw new Error('[RateFetcher] Not initialized. Call initialize() first.');
     }
 
-    // Build multicall batch: one call per token + one for block timestamp
-    const calls = [];
+    // Split tokens by provider: local chain vs cross-chain (sourceChain override)
+    const localCalls = [];
+    const crossChainGroups = new Map(); // sourceChain -> calls[]
 
     for (const [symbol, tokenConfig] of this.tokenConfigs) {
-      calls.push({
+      const call = {
         name: symbol,
         target: tokenConfig.rateSource,
         abi: tokenConfig.abi,
         method: tokenConfig.method,
         args: tokenConfig.args || [],
         allowFailure: true,
-      });
+      };
+      if (tokenConfig.sourceChain && tokenConfig.sourceChain !== this.chain) {
+        const sc = tokenConfig.sourceChain;
+        if (!crossChainGroups.has(sc)) crossChainGroups.set(sc, []);
+        crossChainGroups.get(sc).push(call);
+      } else {
+        localCalls.push(call);
+      }
     }
 
-    // Include getCurrentBlockTimestamp in the batch for an atomic timestamp
-    calls.push({
+    // Local multicall (this chain's provider)
+    localCalls.push({
       name: '__blockTimestamp',
       target: MULTICALL3_ADDRESS,
       abi: MULTICALL3_TIMESTAMP_ABI,
@@ -121,10 +133,45 @@ export class RateFetcher {
       allowFailure: false,
     });
 
-    const { values, errors, blockNumber } = await retry(
-      () => multicall(this.provider, calls, { context: 'RateFetcher' }),
-      { retries: 3, delayMs: 1000, factor: 2, label: '[RateFetcher] multicall' },
-    );
+    const fetchPromises = [
+      retry(
+        () => multicall(this.provider, localCalls, { context: 'RateFetcher' }),
+        { retries: 3, delayMs: 1000, factor: 2, label: '[RateFetcher] multicall' },
+      ),
+    ];
+
+    // Cross-chain multicalls (other chain providers)
+    for (const [sourceChain, calls] of crossChainGroups) {
+      const ccProvider = this._crossChainProviders?.get(sourceChain);
+      if (!ccProvider) {
+        console.warn(`[RateFetcher] No provider for sourceChain=${sourceChain}, skipping: ${calls.map(c => c.name).join(', ')}`);
+        continue;
+      }
+      calls.push({
+        name: `__blockTimestamp_${sourceChain}`,
+        target: MULTICALL3_ADDRESS,
+        abi: MULTICALL3_TIMESTAMP_ABI,
+        method: 'getCurrentBlockTimestamp',
+        args: [],
+        allowFailure: false,
+      });
+      fetchPromises.push(
+        retry(
+          () => multicall(ccProvider, calls, { context: `RateFetcher:${sourceChain}` }),
+          { retries: 3, delayMs: 1000, factor: 2, label: `[RateFetcher] multicall:${sourceChain}` },
+        ),
+      );
+    }
+
+    const results_arr = await Promise.all(fetchPromises);
+    const values = {};
+    const errors = {};
+    let blockNumber;
+    for (const r of results_arr) {
+      Object.assign(values, r.values);
+      Object.assign(errors, r.errors);
+      if (!blockNumber) blockNumber = r.blockNumber;
+    }
 
     const timestamp = values.__blockTimestamp != null
       ? Number(values.__blockTimestamp)

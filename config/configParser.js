@@ -227,10 +227,7 @@ function enforceModeParams(config, i) {
       console.error(`Error: dcBpsValues must be comma-separated positive numbers for pair ${i} (got: ${config.dcBpsValues[i]})`);
       process.exit(1);
     }
-    if (!config.dcOutputFile[i]) {
-      console.error(`Error: dcOutputFile is required for pair ${i} (mode=dataCollection)`);
-      process.exit(1);
-    }
+    // dcOutputFile is optional — auto-generated from token symbols if omitted
     if (config.thresholdMethod[i] !== 'bps') {
       console.warn(`[Config] Warning: forcing thresholdMethod=bps for pair ${i} (mode=dataCollection)`);
       config.thresholdMethod[i] = 'bps';

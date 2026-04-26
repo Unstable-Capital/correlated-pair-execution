@@ -238,7 +238,7 @@ export class Executor extends EventEmitter {
       if (!this.rateFetcher.isInitialized()) {
         const provider = this.config.signer?.provider;
         if (!provider) throw new Error('[Executor] No provider available for RateFetcher initialization');
-        await this.rateFetcher.initialize(provider);
+        await this.rateFetcher.initialize(provider, this.rateFetcher._pendingCrossChainProviders);
       }
 
       const rateMap = await this.rateFetcher.fetchCurrentOnce();

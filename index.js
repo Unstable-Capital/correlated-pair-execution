@@ -268,12 +268,28 @@ async function main() {
   }
   if (chainDetrendSymbols.size > 0) {
     const { RateFetcher } = await import('./services/rateFetcher.js');
+    const { getRateTokenConfig } = await import('./config/rateTokens.js');
+    // Build cross-chain provider map for tokens with sourceChain overrides
+    const providerByChain = new Map();
+    for (let i = 0; i < pairCount; i++) {
+      const c = config.chain[i];
+      if (!providerByChain.has(c)) providerByChain.set(c, config.provider[i]);
+    }
     for (const [chain, symbols] of chainDetrendSymbols) {
       const chainSymbols = [...symbols];
-      rateFetchersByChain.set(chain, new RateFetcher({ tokens: chainSymbols, chain }));
-      console.log(`[Main] Created RateFetcher for chain=${chain}, tokens=[${chainSymbols.join(', ')}]`);
+      const crossChainProviders = new Map();
+      for (const sym of chainSymbols) {
+        const tc = getRateTokenConfig(sym, chain);
+        if (tc?.sourceChain && tc.sourceChain !== chain && providerByChain.has(tc.sourceChain)) {
+          crossChainProviders.set(tc.sourceChain, providerByChain.get(tc.sourceChain));
+        }
+      }
+      const fetcher = new RateFetcher({ tokens: chainSymbols, chain });
+      fetcher._pendingCrossChainProviders = crossChainProviders.size > 0 ? crossChainProviders : null;
+      rateFetchersByChain.set(chain, fetcher);
+      const ccInfo = crossChainProviders.size > 0 ? ` (cross-chain providers: ${[...crossChainProviders.keys()].join(', ')})` : '';
+      console.log(`[Main] Created RateFetcher for chain=${chain}, tokens=[${chainSymbols.join(', ')}]${ccInfo}`);
     }
-    // RateFetcher.initialize() requires a provider, which is done in pairInitializer/executor
   }
 
   // Create REPL terminal (pairs will be registered as they initialize)
