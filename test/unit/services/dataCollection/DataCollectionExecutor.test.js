@@ -250,8 +250,8 @@ if (await testAsync('runDCPipeline skips when no position change (same signal zo
   const lines = fs.readFileSync(outputFile, 'utf8').trim().split(os.EOL);
   // legend + 1 signal + 1 threshold_entry + 1 in_threshold (first cycle)
   // Second cycle: no position change, no new threshold crossing (already above), no sample (period not elapsed)
-  // + 2 session_stop records (one per flush)
-  assert.strictEqual(lines.length, 6);
+  // + 1 session_stop record (flush is idempotent)
+  assert.strictEqual(lines.length, 5);
 
   executor.stop();
 })) passed++; else failed++;

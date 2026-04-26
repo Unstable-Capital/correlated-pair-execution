@@ -244,6 +244,37 @@ export class DataCollectionExecutor extends EventEmitter {
 
               this.cleanDataManager.updateClean();
 
+              // // For detrended pairs, rewrite the injected block's midPrice so the
+              // // detrended value lands exactly at bpsDiff from the detrended mean.
+              // // The arm phase used a rate from getThresholdInfo to reverse-detrend,
+              // // but updateClean may assign a slightly different rate to the injected
+              // // block (yield accrual between rate samples). Recompute the detrended
+              // // mean from the sweep's window, then set midPrice = target * rate0 / rate1.
+              // if (this.requireDetrend) {
+              //   const cd = this.cleanDataManager.getCleanData();
+              //   const lastIdx = cd.length - 1;
+              //   if (lastIdx >= 0 && cd.blockNumbers[lastIdx] === blockNumber) {
+              //     const r0 = cd.rate0[lastIdx];
+              //     const r1 = cd.rate1[lastIdx];
+              //     if (r0 > 0 && r1 > 0) {
+              //       const refWindow = this.dcWindowBlocks[0];
+              //       const cutoff = blockNumber - refWindow;
+              //       const startIdx = searchBlock(cd, cutoff);
+              //       let sum = 0, count = 0;
+              //       for (let j = startIdx; j < lastIdx; j++) {
+              //         if (cd.midPrices[j] > 0 && cd.rate0[j] > 0) {
+              //           sum += cd.midPrices[j] * cd.rate1[j] / cd.rate0[j];
+              //           count++;
+              //         }
+              //       }
+              //       if (count > 0) {
+              //         const mu = sum / count;
+              //         cd.midPrices[lastIdx] = mu * (1 + bpsDiff / 10000) * r0 / r1;
+              //       }
+              //     }
+              //   }
+              // }
+
               // Write inject record
               const totalCombos = this.dcWindowBlocks.length * this.dcBpsValues.length;
               const injectRecord = {
@@ -509,7 +540,7 @@ export class DataCollectionExecutor extends EventEmitter {
     logMilestone('SIGNAL_SWEEP_START');
 
     // Try multi-window path: single WASM call for all windows (one pass over data)
-    const comboConfig = { ...this.pairConfig, thresholdMethod: 'bps' };
+    const comboConfig = { ...this.pairConfig, thresholdMethod: 'bps', detrend: this.pairConfig.detrendSymbols };
     const multiWindowResults = this.signalExecutor.meanStrategy?.computeThresholdsBatchMultiWindow?.(
       cleanData, comboConfig, this.dcWindowBlocks, this.dcBpsValues, latestBlock
     );
@@ -1369,6 +1400,9 @@ export class DataCollectionExecutor extends EventEmitter {
 
   /** Flush pending NDJSON writes and write session_stop record (for clean shutdown). */
   async flush() {
+    if (this._flushed) return;
+    this._flushed = true;
+
     // Write session_stop with full state before flushing
     try {
       this.ndjsonLogger.log({
