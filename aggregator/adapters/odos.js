@@ -67,6 +67,7 @@ export function approvalAddress(chain) {
  * @param {Partial<ExtraData>} extra
  */
 export async function getQuote(chain, from, to, amount, extra) {
+	const isDC = !extra.userAddress || extra.userAddress === zeroAddress;
 	const quoteResponse = await axios.post(`https://api.odos.xyz/sor/quote/v2`, {
 		chainId: chainToId[chain],
 		inputTokens: [
@@ -86,7 +87,8 @@ export async function getQuote(chain, from, to, amount, extra) {
 		referralCode,
 		// optional:
 		disableRFQs: true,
-		compact: true
+		compact: !isDC,
+		...(isDC && { pathViz: true }),
 	}, {
 		headers: { 'Content-Type': 'application/json' },
 		...(extra.httpsAgent && { httpsAgent: extra.httpsAgent }),
@@ -96,12 +98,14 @@ export async function getQuote(chain, from, to, amount, extra) {
 	extra.onPriceComplete?.();
 
 	// Skip assemble (BUILD phase) when using zeroAddress — quote-only flow for data collection
-	if (!extra.userAddress || extra.userAddress === zeroAddress) {
+	if (isDC) {
+		const { pathVizImage, traceId, ...routeData } = quote;
 		return {
 			amountReturned: quote.outAmounts[0],
 			estimatedGas: quote.gasEstimate,
 			rawQuote: null,
-			tokenApprovalAddress: routers[chain]
+			tokenApprovalAddress: routers[chain],
+			routeData,
 		};
 	}
 

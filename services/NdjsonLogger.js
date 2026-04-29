@@ -29,7 +29,13 @@ export class NdjsonLogger {
    * @param {Object} record - Data collection record to log
    */
   log(record) {
-    const line = JSON.stringify(record) + '\n';
+    let line;
+    try {
+      line = JSON.stringify(record) + '\n';
+    } catch (err) {
+      console.error('[NdjsonLogger] Serialization failed:', err.message);
+      return;
+    }
     const prev = this._pendingWrite ?? Promise.resolve();
     const thisWrite = prev.then(() =>
       fs.promises.appendFile(this.outputPath, line, 'utf8')

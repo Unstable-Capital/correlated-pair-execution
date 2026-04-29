@@ -143,11 +143,13 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 		throw new Error('KyberSwap: Failed to build transaction - no tx data returned despite userAddress being provided.');
 	}
 
+	const isDC = !extra.userAddress || extra.userAddress === zeroAddress;
 	return {
 		amountReturned: tx?.data?.amountOut ?? quote.data.routeSummary.amountOut,
 		estimatedGas: gas,
 		tokenApprovalAddress: routers[chain],
 		rawQuote: tx?.data ?? null,
+		...(isDC && { routeData: quote.data.routeSummary }),
 	};
 }
 

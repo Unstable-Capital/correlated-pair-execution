@@ -106,13 +106,20 @@ export async function getQuote(chain, from, to, amount, extra = {}) {
 		throw new Error("Approval address doesn't match")
 	}
 	const tokenApprovalAddress = data.priceRoute.tokenTransferProxy;
+	const isDC = !extra.userAddress || extra.userAddress === zeroAddress;
+	let routeData = null;
+	if (isDC) {
+		const { hmac, ...priceRoute } = data.priceRoute;
+		routeData = priceRoute;
+	}
 	return {
 		amountReturned: data.priceRoute.destAmount,
 		amountIn: data.priceRoute.srcAmount || 0,
 		estimatedGas: gas,
 		tokenApprovalAddress,
 		rawQuote: { ...dataSwap, gasLimit: gas , tokenApprovalAddress},
-		logo: 'https://assets.coingecko.com/coins/images/20403/small/ep7GqM19_400x400.jpg?1636979120'
+		logo: 'https://assets.coingecko.com/coins/images/20403/small/ep7GqM19_400x400.jpg?1636979120',
+		...(isDC && { routeData }),
 	};
 }
 

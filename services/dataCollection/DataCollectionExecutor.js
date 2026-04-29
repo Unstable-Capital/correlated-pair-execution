@@ -447,6 +447,7 @@ export class DataCollectionExecutor extends EventEmitter {
         estimatedGas: r.estimatedGas.toString(),
         fetchDurationMs: r.fetchDurationMs ?? null,
         ...(r.usedIp && { ip: r.usedIp }),
+        routeData: r.quote?.routeData ?? null,
       }));
     }
     if (quoteResult?.failedAdapters && quoteResult.failedAdapters.length > 0) {
