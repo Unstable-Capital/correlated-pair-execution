@@ -2,6 +2,26 @@
 
 Automated mean-reversion trading system for multi-DEX pools (Uniswap V3, Curve, Fluid, Aerodrome Slipstream, PancakeSwap V3) with leveraged lending positions. Monitors pool prices via WebSocket Swap events, computes mean-reversion signals from historical data, and executes leveraged trades through DeFi lending protocols (Aave, Morpho, Compound V3, Euler, Fluid) and DEX aggregators (ParaSwap, KyberSwap, Odos). Uses atomic flash loans (Balancer, Morpho) to combine withdraw/supply and leverage/deleverage in a single transaction.
 
+## Try the offline tests
+
+From the repository root, with Node.js 20 or later, run:
+
+```sh
+node --test \
+  test/unit/services/asyncUtils.test.js \
+  test/unit/services/serialQueue.test.js \
+  test/unit/services/constants.test.js \
+  test/unit/services/rawDataCache/helpers.test.js
+```
+
+These tests exercise parallel task execution, serialized scheduling, position and action constants, and historical-data cache helpers. They use Node's built-in test modules and local fixtures. No dependency installation, accounts, RPC endpoints or signing keys are required for this command.
+
+## Portfolio configuration
+
+The code retains the historical execution engine, protocol adapters and backtesting pipeline. Production portfolio rows, calibrated slippage values and operational telemetry were removed. The corresponding CSVs contain only their column headers. Synthetic test fixtures and public token or protocol contract identifiers remain. Local data-path examples are relative to the repository root.
+
+Blockchain RPC, indexers and aggregator APIs are optional integrations beyond the offline tests. A fork test that signs must use a disposable key for its local Anvil instance via `ANVIL_TEST_PRIVATE_KEY`. The Solidity integrations use the public, pinned OpenZeppelin Contracts and forge-std submodules.
+
 ## Requirements
 
 - Node.js 18+ (ESM, `"type": "module"`)
@@ -519,7 +539,3 @@ Key runtime dependencies (see `package.json` for exact versions):
 | `jstat` | Statistical fallback (WASM module is the fast path) |
 | `dotenv` | Environment variable loading |
 | `evm-maths` | EVM precision math (used by Morpho SDK) |
-
-## Sample configuration and offline tests
-
-Portfolio copy. Trading CSVs outside the test fixtures contain column headers only. Supply your own configuration and endpoints for the operations you intend to run. Research paths are relative to the repository root. Local fork tests that use a signer read a disposable local Anvil key from `ANVIL_TEST_PRIVATE_KEY`. Never supply a funded key to local test suites.

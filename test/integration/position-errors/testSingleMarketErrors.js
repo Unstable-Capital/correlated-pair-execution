@@ -128,7 +128,6 @@ async function testSingleMarketErrors(filter = null) {
       const result = await testSingleErrorPosition({
         errorPosition,
         tokenService,
-        tokenService,
         signer,
         lendingProviderManager,
         aaveProvider,
@@ -222,7 +221,6 @@ function getExpectedResult(errorPosition, signal) {
 async function testSingleErrorPosition({
   errorPosition,
   tokenService,
-  tokenService,
   signer,
   lendingProviderManager,
   aaveProvider,
@@ -230,7 +228,6 @@ async function testSingleErrorPosition({
   // Step 1: Initialize to clean state
   console.log("\n[Test] Initializing to clean state...");
   const initialPosition = await cleanupAllPositions({
-    tokenService,
     tokenService,
     userAddress: signer.address,
     lendingProviderManager,
